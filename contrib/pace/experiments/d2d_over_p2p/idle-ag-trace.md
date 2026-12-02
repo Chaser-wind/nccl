@@ -6,7 +6,7 @@
 
 Each experiment used four GB300s on one tray with NV18 between every pair; driver 580.173.02, CUDA 13.5, PyTorch 2.15.0a0, NCCL 2.32.6. Same PACE extension (base `351f33fd` plus the default-off staging patch). No SM pressure, concurrent D2H, or other application on these GPUs. Tests are out-of-place: 1 GiB input and 4 GiB output per rank. **Useful busbw = 3 GiB / time per rank**, in decimal GB/s. Do not add Rx and Tx to compare a bidirectional wire rate to this metric.
 
-- **Trace:** four-process, common-clock Nsight Systems 2026.5.2 trace, separate unprofiled runs, and the native [PACE FP32 benchmark](../test/test_ag.py).
+- **Trace:** four-process, common-clock Nsight Systems 2026.5.2 trace, separate unprofiled runs, and the [native PACE FP32 benchmark snapshot](native/ag.py).
 - **Slot sweep:** interleaved slot-size/depth sweep; separate NVLink Data Rx/Tx counter windows; unprofiled CUDA IPC copy-only tests.
 - **Link calibration:** matched IPC tests of peer order and copy size; per-port counters for each pattern. These three experiments used different trays with the same topology: compare configurations within an experiment, not tenths of a percent across trays.
 
@@ -41,7 +41,7 @@ Configurations were interleaved, with the same input, preallocated output, and v
 | 256 MiB | 4 | — | 621.7 |
 | 512 MiB | 2 | 634.5 | — |
 
-The four-local-rank [recommended configuration](../pace/ag/agcomm.py) is 128 MiB/R2, not 16 MiB/R4. Gains from larger slots cost symmetric memory: the data ring is `slot_bytes × depth` per rank (plus signals, plus an optional stage slot). Here 128 MiB/R2 used 256 MiB of data ring; 512 MiB/R2 used 1 GiB. These settings are not a recommendation for small messages or for multi-LSA traffic.
+The four-local-rank [recommended configuration](../../pace/ag/agcomm.py) is 128 MiB/R2, not 16 MiB/R4. Gains from larger slots cost symmetric memory: the data ring is `slot_bytes × depth` per rank (plus signals, plus an optional stage slot). Here 128 MiB/R2 used 256 MiB of data ring; 512 MiB/R2 used 1 GiB. These settings are not a recommendation for small messages or for multi-LSA traffic.
 
 ## What really traversed NVLink?
 
@@ -71,15 +71,15 @@ The link calibration used the same mapped CUDA IPC addresses, one nonblocking st
 
 This last row is a measured **single-pair one-direction** reference, not an AG target that the other rows must attain. Endpoint switching/order has a measurable cost in this four-party pattern even **without** PACE synchronization. In the slot sweep the no-signal, same-copy-order control with two local copies and three pulls reached only 379.0 GB/s with full immutable peer sources, or 382.1 with repeated immutable 64 MiB peer windows; local-only ran at 2.95 TB/s for its two copies. Removing synchronization changes peer alignment and memory locality; subtracting these times from PACE is **not** a valid estimate of wait cost. In particular, do not remove the waits on the real, changing ring. The order comparison isolates the software issue order, not which of peer alignment, locality or hardware scheduling explains the difference.
 
-**Implication:** for idle throughput, try larger slots first. If 16 MiB slots are a hard constraint, a worthwhile next experiment is a *correct* grouped-peer schedule over several ready slots, with readiness and buffer-reuse dependencies preserved, or a preregistered output path. The 594.2 GB/s copy-only counterfactual is evidence to attempt it, not a measured speedup for a modified PACE operator. The repository's [published 722 GB/s NVL4 result](../../../docs/perf/v2.32.3-1.md#ce-kernels---bus-bw-in-gbs-messagesize8gb) is NCCL's CE AG, not a measurement of this PACE schedule. An earlier PACE build, topology, or rank count would need its own trace for a historical comparison.
+**Implication:** for idle throughput, try larger slots first. If 16 MiB slots are a hard constraint, a worthwhile next experiment is a *correct* grouped-peer schedule over several ready slots, with readiness and buffer-reuse dependencies preserved, or a preregistered output path. The 594.2 GB/s copy-only counterfactual is evidence to attempt it, not a measured speedup for a modified PACE operator. The repository's [published 722 GB/s NVL4 result](../../../../docs/perf/v2.32.3-1.md#ce-kernels---bus-bw-in-gbs-messagesize8gb) is NCCL's CE AG, not a measurement of this PACE schedule. An earlier PACE build, topology, or rank count would need its own trace for a historical comparison.
 
 ## Inspect or reproduce
 
-The [capture workload](../test/idle_ag_trace/probe.py) and [SQLite analysis](../test/idle_ag_trace/analyze_trace.py) reproduce the four-rank trace and the GPU period breakdown above. The large binary traces are not required from the repository. Start in `contrib/pace` with PACE built, four local NVLink-connected GPUs and Nsight Systems:
+The [capture workload](idle_ag_trace/probe.py) and [SQLite analysis](idle_ag_trace/analyze_trace.py) reproduce the four-rank trace and the GPU period breakdown above. The large binary traces are not required from the repository. Start in `contrib/pace` with PACE built, four local NVLink-connected GPUs and Nsight Systems:
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-scripts="$PWD/test/idle_ag_trace"
+scripts="$PWD/experiments/d2d_over_p2p/idle_ag_trace"
 run_dir=$(mktemp -d) && cd "$run_dir"
 # Independent timing, including warmup and full output validation for each route.
 torchrun --standalone --nproc-per-node=4 "$scripts/probe.py" --out idle.jsonl

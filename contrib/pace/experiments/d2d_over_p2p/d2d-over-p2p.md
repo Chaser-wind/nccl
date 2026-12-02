@@ -44,10 +44,13 @@ Under compute, the direct staged run retained **272.2 GB/s busbw**, versus 114.7
 
 The [four-rank idle GPU trace and link-counter analysis](idle-ag-trace.md) explains the ~405 GB/s result and separates slot size, ring depth and peer issue order.
 
-Reproduce from `contrib/pace` (add `--graph` for the second run):
+Reproduce from `contrib/pace`, after building PACE (add `--graph` for the second run):
 
 ```bash
-torchrun --standalone --nproc-per-node=4 test/bench_ag_d2d_over_p2p.py \
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+exp="$PWD/experiments/d2d_over_p2p"
+cd "$(mktemp -d)"  # keep results outside the checkout
+torchrun --standalone --nproc-per-node=4 "$exp/bench_ag_d2d_over_p2p.py" \
     --mib 1024 --unroll 1024 --ring 4 --warmup 5 --repeats 20 --batch-iters 8 \
     --verify-payload --out direct-1g-r4.jsonl
 ```
@@ -61,18 +64,20 @@ torchrun --standalone --nproc-per-node=4 test/bench_ag_d2d_over_p2p.py \
 
 ## Reproduce
 
-From `contrib/pace` in a supported build environment, rebuild the extension as described in the [README](../README.md), then run:
+From `contrib/pace` in a supported build environment, rebuild the extension as described in the [PACE README](../../README.md), then run:
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-torchrun --standalone --nproc-per-node=1 test/bench_ag_d2d_over_p2p.py --check-only
-torchrun --standalone --nproc-per-node=4 test/bench_ag_d2d_over_p2p.py \
+exp="$PWD/experiments/d2d_over_p2p"
+cd "$(mktemp -d)"  # keep results outside the checkout
+torchrun --standalone --nproc-per-node=1 "$exp/bench_ag_d2d_over_p2p.py" --check-only
+torchrun --standalone --nproc-per-node=4 "$exp/bench_ag_d2d_over_p2p.py" \
     --mib 64 --unroll 8192 --warmup 5 --repeats 20 --out direct.jsonl
-torchrun --standalone --nproc-per-node=4 test/bench_ag_d2d_over_p2p.py \
+torchrun --standalone --nproc-per-node=4 "$exp/bench_ag_d2d_over_p2p.py" \
     --graph --mib 64 --unroll 256 --warmup 5 --repeats 20 --out graph.jsonl
 
 # Optional: requires NCCL window/GIN support and two effective LSA teams.
-PACE_USE_DEVICE_ID=1 NCCL_LSA_TEAM_SIZE=2 python test/test_ag.py \
+PACE_USE_DEVICE_ID=1 NCCL_LSA_TEAM_SIZE=2 python "$exp/native/ag.py" \
     --num-processes 4 --num-sms 0 --split-intra 2 --use-ring --unroll 2 \
     --nvl-ring 2 --rdma-ring 2 --seq-len 4096 65537 --no-bench --d2d-over-p2p
 ```

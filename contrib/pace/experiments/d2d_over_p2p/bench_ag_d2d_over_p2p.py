@@ -1,7 +1,8 @@
 """Compare both real PACE 0-SM AG routes on one NVLink/P2P-connected host.
 
-  torchrun --standalone --nproc-per-node=4 contrib/pace/test/bench_ag_d2d_over_p2p.py --mib 64 --out ag.jsonl
-  torchrun --standalone --nproc-per-node=1 contrib/pace/test/bench_ag_d2d_over_p2p.py --check-only
+From this experiment directory, with PACE importable:
+  torchrun --standalone --nproc-per-node=4 bench_ag_d2d_over_p2p.py --mib 64 --out ag.jsonl
+  torchrun --standalone --nproc-per-node=1 bench_ag_d2d_over_p2p.py --check-only
 
 Correctness always covers direct submission AND repeated, cache-eligible graph
 launches. To independently verify hits (there is no public hit counter), profile
@@ -300,7 +301,7 @@ def main():
     if args.batch_iters < 0:
         p.error('--batch-iters must be nonnegative')
     if os.environ['WORLD_SIZE'] != os.environ['LOCAL_WORLD_SIZE']:
-        p.error('single-host torchrun required; use test_ag.py for GIN/multi-node testing')
+        p.error('single-host torchrun required; use the adjacent native/ag.py runner for GIN/multi-node testing')
     torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('gloo')
     args_json = dict(vars(args), out=str(args.out) if args.out else None)

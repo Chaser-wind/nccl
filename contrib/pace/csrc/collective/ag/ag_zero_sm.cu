@@ -59,15 +59,16 @@ static int ag_zero_sm_send_times(uint64_t* args_cpu, int num_tensors, int unroll
 //        2 c1 copies       (input -> send buffer; input -> local output)
 //      + (num_local_ranks - 1) c2 copies (NVL peer's send buffer -> output)
 //      + num_local_ranks * (num_nodes - 1) c3 copies (peer's RDMA recv -> output)
-//     i.e. (num_ranks + 1) memcpys per piece, multi-node;
-//          (num_local_ranks + 1) for single-node (no c3 fan-out).
+//     i.e. (num_ranks + 1) memcpys per piece. With peer scratch, c1
+//     adds one push shared by the two reads back; c3 adds one push for
+//     each source node other than our own (only for its local-GPU recv slot).
 //
 // `pieces` is the total number of WorkPieces emitted by slot packing — equals
 // num_tensors when no tensor straddles a slot boundary, and bumps by one per
 // boundary crossing thereafter.
 static int estimate_ag_zero_sm_graph_nodes(uint64_t* args_cpu, int num_tensors,
                                    int unroll, int num_local_ranks, int num_ranks,
-                                   int send_times) {
+                                   int send_times, bool d2d_over_p2p) {
     const bool is_single_node = (num_local_ranks == num_ranks);
     const size_t slot_bytes = ag_zero_sm_slot_bytes(unroll);
 
@@ -99,8 +100,7 @@ static int estimate_ag_zero_sm_graph_nodes(uint64_t* args_cpu, int num_tensors,
     }
 
     const int batch_per_slot = is_single_node ? 4 : 6;
-    const int memcpys_per_piece = is_single_node ? (num_local_ranks + 1)
-                                                  : (num_ranks + 1);
+    const int memcpys_per_piece = num_ranks + 1 + (d2d_over_p2p ? num_ranks / num_local_ranks : 0);
     const int cord = is_single_node ? 0 : 1;
     return cord + send_times * batch_per_slot + pieces * memcpys_per_piece;
 }
@@ -112,6 +112,7 @@ static int estimate_ag_zero_sm_graph_nodes(uint64_t* args_cpu, int num_tensors,
 // pointers) are patched in via cuGraphExecUpdate, so they are not in the key.
 struct AGZeroSmGraphKey {
     void* signal_buffer;            // comm identity; addresses baked into nodes
+    void* peer_scratch;             // non-null also changes the memcpy node topology
     int num_tensors;
     int unroll;
     int nvl_ring;
@@ -123,6 +124,7 @@ struct AGZeroSmGraphKey {
 
     bool operator==(const AGZeroSmGraphKey& o) const {
         return signal_buffer == o.signal_buffer
+            && peer_scratch == o.peer_scratch
             && num_tensors == o.num_tensors
             && unroll == o.unroll
             && nvl_ring == o.nvl_ring
@@ -140,6 +142,7 @@ struct AGZeroSmGraphKeyHash {
     }
     size_t operator()(const AGZeroSmGraphKey& k) const {
         size_t h = std::hash<void*>()(k.signal_buffer);
+        mix(h, std::hash<void*>()(k.peer_scratch));
         mix(h, std::hash<int>()(k.num_tensors));
         mix(h, std::hash<int>()(k.unroll));
         mix(h, std::hash<int>()(k.nvl_ring));
@@ -194,8 +197,9 @@ static std::mutex g_ag_zero_sm_graph_cache_mutex;
 // Helper: create cache key from parameters
 static AGZeroSmGraphKey make_ag_zero_sm_graph_key(uint64_t* args_cpu, int num_tensors, void* signal_buffer,
                                     int unroll, int nvl_ring, int rdma_ring,
-                                    int num_local_ranks, int num_ranks, bool use_ring) {
+                                    int num_local_ranks, int num_ranks, bool use_ring, void* peer_scratch) {
     AGZeroSmGraphKey key;
+    key.peer_scratch = peer_scratch;
     key.signal_buffer = signal_buffer;
     key.num_tensors = num_tensors;
     key.unroll = unroll;
@@ -213,7 +217,7 @@ static AGZeroSmGraphKey make_ag_zero_sm_graph_key(uint64_t* args_cpu, int num_te
 
 // Forward declarations
 static void execute_ag_zero_sm_without_graph(uint64_t* args_cpu, int num_tensors,
-    ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    ncclWindow_t gin_win, void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks,
     CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring);
 
@@ -504,24 +508,24 @@ __global__ void __launch_bounds__(128, 1) allgather_zero_sm_cord_kernel(ncclWind
 }
 
 static AGZeroSmGraphCache* capture_ag_zero_sm_graph(uint64_t* args_cpu, int num_tensors,
-    ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    ncclWindow_t gin_win, void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks,
     CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring);
 
 static CUresult update_ag_zero_sm_exec(uint64_t* args_cpu, int num_tensors,
-    void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t base_slot, int send_times, int capture_round_n,
     int rank, int num_local_ranks, int num_ranks,
     ncclWindow_t gin_win, ncclDevComm dev_comm, bool use_ring,
     AGZeroSmGraphCache* cache, CUcontext ctx,
     CUstreamBatchMemOpParams* mparam);
 
-void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring, int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks, CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes) {
+void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring, int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks, CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, void* peer_scratch) {
     const int send_times = ag_zero_sm_send_times(args_cpu, num_tensors, unroll);
 
     const bool is_single_node = (num_local_ranks == num_ranks);
     const int est_nodes = estimate_ag_zero_sm_graph_nodes(args_cpu, num_tensors, unroll,
-                                                 num_local_ranks, num_ranks, send_times);
+                                                 num_local_ranks, num_ranks, send_times, peer_scratch != nullptr);
     const bool can_use_graph = use_graph && (est_nodes >= min_graph_nodes);
     AGZeroSmGraphKey key;
     std::shared_ptr<AGZeroSmGraphCache> active;
@@ -541,14 +545,14 @@ void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gi
         // Always recapture + reinstantiate; not stored in the cache. The
         // shared_ptr owns the fresh cache and frees it after launch.
         AGZeroSmGraphCache* fresh = capture_ag_zero_sm_graph(args_cpu, num_tensors, gin_win,
-            gin_buffer, signal_buffer, p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots,
+            peer_scratch, signal_buffer, p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm, stream,
             copy_stream, use_ring);
         if (!fresh) goto default_call;
         active.reset(fresh);
     } else {
         key = make_ag_zero_sm_graph_key(args_cpu, num_tensors, signal_buffer, unroll, nvl_ring, rdma_ring,
-                                num_local_ranks, num_ranks, use_ring);
+                                num_local_ranks, num_ranks, use_ring, peer_scratch);
         {
             std::lock_guard<std::mutex> lock(g_ag_zero_sm_graph_cache_mutex);
             auto it = g_ag_zero_sm_graph_cache.find(key);
@@ -559,7 +563,7 @@ void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gi
             // Cache miss: capture + instantiate, then publish — or pick up
             // a concurrent insert if one landed first.
             AGZeroSmGraphCache* fresh = capture_ag_zero_sm_graph(args_cpu, num_tensors, gin_win,
-                gin_buffer, signal_buffer, p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots,
+                peer_scratch, signal_buffer, p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm, stream,
                 copy_stream, use_ring);
             if (!fresh) goto default_call;
@@ -577,7 +581,7 @@ void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gi
             CUcontext cur_ctx = nullptr;
             CUresult res = cuCtxGetCurrent(&cur_ctx);
             if (res == CUDA_SUCCESS) {
-                res = update_ag_zero_sm_exec(args_cpu, num_tensors, gin_buffer, signal_buffer,
+                res = update_ag_zero_sm_exec(args_cpu, num_tensors, peer_scratch, signal_buffer,
                     p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots, send_times,
                     capture_round_n, rank, num_local_ranks, num_ranks, gin_win, dev_comm,
                     use_ring, active.get(), cur_ctx, mparam);
@@ -612,7 +616,7 @@ void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gi
     return;
 
 default_call:
-    execute_ag_zero_sm_without_graph(args_cpu, num_tensors, gin_win, gin_buffer,
+    execute_ag_zero_sm_without_graph(args_cpu, num_tensors, gin_win, peer_scratch,
         signal_buffer, p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots, capture_round_n,
         rank, num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream, use_ring);
 }
@@ -811,7 +815,7 @@ struct AgZeroSmPatch {
 template <class B>
 static CUresult ag_zero_sm_walk_schedule(B& b, uint64_t* args_cpu, int num_tensors,
     int unroll, int nvl_ring, int rdma_ring, size_t base_slot, int send_times,
-    int rank, int num_local_ranks, int num_ranks, void** p2p_ptrs) {
+    int rank, int num_local_ranks, int num_ranks, void** p2p_ptrs, void* peer_scratch) {
 
     const size_t slot_bytes = ag_zero_sm_slot_bytes(unroll);
     const int local_rank = rank % num_local_ranks;
@@ -844,9 +848,18 @@ static CUresult ag_zero_sm_walk_schedule(B& b, uint64_t* args_cpu, int num_tenso
         }
         if (r != CUDA_SUCCESS) return r;
         for (const auto& w : slot_work[st]) {
-            r = b.copy(layout.local_rdma_send_ptr<uint8_t>(gslot) + w.slot_offset, w.input_ptr, w.bytes);
+            // Push once; both local destinations can read the same staged input.
+            // No extra handshake: only this comm/rank's copy stream touches this
+            // peer scratch, and it consumes each piece before staging the next.
+            const void* src = w.input_ptr;
+            if (peer_scratch) {
+                r = b.copy(peer_scratch, src, w.bytes);
+                if (r != CUDA_SUCCESS) return r;
+                src = peer_scratch;
+            }
+            r = b.copy(layout.local_rdma_send_ptr<uint8_t>(gslot) + w.slot_offset, src, w.bytes);
             if (r != CUDA_SUCCESS) return r;
-            r = b.copy(out_ptr(rank, w.tensor_idx, w.offset_in_tensor), w.input_ptr, w.bytes);
+            r = b.copy(out_ptr(rank, w.tensor_idx, w.offset_in_tensor), src, w.bytes);
             if (r != CUDA_SUCCESS) return r;
         }
         r = b.write_single(D(layout.c1_done_rw(local_rank)), gslot + 1);
@@ -878,8 +891,15 @@ static CUresult ag_zero_sm_walk_schedule(B& b, uint64_t* args_cpu, int num_tenso
                 for (int node = 0; node < num_nodes; ++node) {
                     if (node == node_id) continue;
                     int target_rank = node * num_local_ranks + peer;
-                    r = b.copy(out_ptr(target_rank, w.tensor_idx, w.offset_in_tensor),
-                               layout.peer_rdma_recv_ptr<uint8_t>(node, peer, gslot) + w.slot_offset, w.bytes);
+                    const void* src = layout.peer_rdma_recv_ptr<uint8_t>(node, peer, gslot) + w.slot_offset;
+                    if (peer_scratch && peer == local_rank) {
+                        // The remote node's rail data landed on this GPU: this is
+                        // the only local D2D in c3. Other rails are already P2P.
+                        r = b.copy(peer_scratch, src, w.bytes);
+                        if (r != CUDA_SUCCESS) return r;
+                        src = peer_scratch;
+                    }
+                    r = b.copy(out_ptr(target_rank, w.tensor_idx, w.offset_in_tensor), src, w.bytes);
                     if (r != CUDA_SUCCESS) return r;
                 }
             }
@@ -936,7 +956,7 @@ static CUresult ag_zero_sm_walk_schedule(B& b, uint64_t* args_cpu, int num_tenso
 //
 // Output pointers are read from args_cpu[4*i+2].
 static void execute_ag_zero_sm_core(uint64_t* args_cpu, int num_tensors,
-    ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    ncclWindow_t gin_win, void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t base_slot, int send_times, int capture_round_n, int rank, int num_local_ranks, int num_ranks,
     CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool launch_cord_kernel, bool use_ring) {
 
@@ -955,7 +975,7 @@ static void execute_ag_zero_sm_core(uint64_t* args_cpu, int num_tensors,
     // cannot return an error here.
     AgZeroSmEmit backend{copy_stream, mparam};
     (void)ag_zero_sm_walk_schedule(backend, args_cpu, num_tensors, unroll, nvl_ring, rdma_ring,
-        base_slot, send_times, rank, num_local_ranks, num_ranks, p2p_ptrs);
+        base_slot, send_times, rank, num_local_ranks, num_ranks, p2p_ptrs, peer_scratch);
 }
 
 // Cache-hit fast path: patch per-call params onto a previously-instantiated
@@ -965,7 +985,7 @@ static void execute_ag_zero_sm_core(uint64_t* args_cpu, int num_tensors,
 // topological/insertion order — line up with the operations generated
 // here. Each op site dispatches to cuGraphExec*NodeSetParams.
 static CUresult update_ag_zero_sm_exec(uint64_t* args_cpu, int num_tensors,
-    void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t base_slot, int send_times, int capture_round_n,
     int rank, int num_local_ranks, int num_ranks,
     ncclWindow_t gin_win, ncclDevComm dev_comm, bool use_ring,
@@ -1011,7 +1031,7 @@ static CUresult update_ag_zero_sm_exec(uint64_t* args_cpu, int num_tensors,
     // on copy_nodes.size() — any mismatch means the cached topology drifted.
     AgZeroSmPatch backend{cache->exec, &cache->copy_nodes, 0, ctx, mparam};
     CUresult r = ag_zero_sm_walk_schedule(backend, args_cpu, num_tensors, unroll, nvl_ring,
-        rdma_ring, base_slot, send_times, rank, num_local_ranks, num_ranks, p2p_ptrs);
+        rdma_ring, base_slot, send_times, rank, num_local_ranks, num_ranks, p2p_ptrs, peer_scratch);
     if (r != CUDA_SUCCESS) return r;
     if (backend.copy_idx != cache->copy_nodes.size()) return CUDA_ERROR_INVALID_VALUE;
 
@@ -1031,7 +1051,7 @@ static CUresult update_ag_zero_sm_exec(uint64_t* args_cpu, int num_tensors,
 // launch_stream errors with "stream is capturing". So we must capture the
 // cord kernel on launch_stream *first*.
 static AGZeroSmGraphCache* capture_ag_zero_sm_graph(uint64_t* args_cpu, int num_tensors,
-    ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    ncclWindow_t gin_win, void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks,
     CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring) {
 
@@ -1067,7 +1087,7 @@ static AGZeroSmGraphCache* capture_ag_zero_sm_graph(uint64_t* args_cpu, int num_
     // Call execute_ag_zero_sm_core directly (rather than execute_ag_zero_sm_without_graph) so
     // we can pass launch_cord_kernel=false: the cord kernel is already in
     // cord_graph, so we don't want execute_ag_zero_sm_core to re-launch it.
-    execute_ag_zero_sm_core(args_cpu, num_tensors, gin_win, gin_buffer, signal_buffer,
+    execute_ag_zero_sm_core(args_cpu, num_tensors, gin_win, peer_scratch, signal_buffer,
         p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots, send_times, capture_round_n,
         rank, num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream,
         false /* launch_cord_kernel */, use_ring);
@@ -1104,13 +1124,13 @@ void clear_ag_zero_sm_graph_cache() {
 
 // Implementation without graph
 static void execute_ag_zero_sm_without_graph(uint64_t* args_cpu, int num_tensors,
-    ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
+    ncclWindow_t gin_win, void *peer_scratch, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring,
     int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks,
     CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring) {
 
     const int send_times = ag_zero_sm_send_times(args_cpu, num_tensors, unroll);
 
-    execute_ag_zero_sm_core(args_cpu, num_tensors, gin_win, gin_buffer, signal_buffer,
+    execute_ag_zero_sm_core(args_cpu, num_tensors, gin_win, peer_scratch, signal_buffer,
         p2p_ptrs, unroll, nvl_ring, rdma_ring, total_send_slots, send_times, capture_round_n,
         rank, num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream,
         true /* launch cord kernel */, use_ring);

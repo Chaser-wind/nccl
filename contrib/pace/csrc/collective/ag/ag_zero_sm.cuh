@@ -8,7 +8,7 @@
 
 namespace pace {
 
-void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring, int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks, CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring = false, bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32);
+void allgather_zero_sm_func(uint64_t* args_cpu, int num_tensors, ncclWindow_t gin_win, void *gin_buffer, void *signal_buffer, void **p2p_ptrs, int unroll, int nvl_ring, int rdma_ring, size_t& total_send_slots, int capture_round_n, int rank, int num_local_ranks, int num_ranks, CUstreamBatchMemOpParams *mparam, ncclDevComm dev_comm, cudaStream_t stream, cudaStream_t copy_stream, bool use_ring = false, bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, void* peer_scratch = nullptr);
 
 // Clear AllGather CUDA graph cache (call when AGComm is destroyed)
 void clear_ag_zero_sm_graph_cache();

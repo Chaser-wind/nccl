@@ -135,29 +135,13 @@ def test_main(args: argparse.Namespace, num_local_ranks: int, num_ranks: int, ra
                         'allgather_ring_kernel' : 1,
                     }
                 else:
-                    if num_local_ranks != num_ranks:
-                        k2p = {
-                            'allgather_zero_sm_cord_kernel' : 1,
-                        }
-                    else:
-                        use_slots = buffer.get_comm_slots(input_tensor)
-                        k2p = {
-                            'Memcpy DtoD (Device -> Device)' : use_slots * 2,
-                            'Memcpy PtoP (Device -> Device)' : (num_local_ranks - 1) * use_slots,
-                        }
-                def tfunc(bundle):
-                    if num_local_ranks != num_ranks:
-                        send_t = sum(bundle)
-                    else:
-                        send_t = (sum(bundle[0]) + sum(bundle[1])) / 2 # it is not accurate actually, they are on two different streams
-                    recv_t = 0
-                    return send_t, recv_t, send_t + recv_t
+                    k2p = {'allgather_zero_sm_cord_kernel': 1}
                 with nvtx.range('pace_allgather'):
                     ret = bench_kineto(test_func, kernel_names=tuple(k2p.keys()), barrier_comm_profiling=True, suppress_kineto_output=True, num_kernels_per_period=k2p, trace_path=f'kineto_{rank}.json' if args.save_kineto and seed == 0 else None)
                 if all([v is None for v in ret]):
                     print(f'[rank {rank}]: kineto failed, it is normal if you launch program with nsys')
                 else:
-                    send_t, recv_t, total_t = tfunc(ret)
+                    total_t = sum(ret)
                     if rank == 0 or True:
                         print(f'[rank {rank}]: allgather : total time {total_t * 1e6:.2f} us, bandwidth: {total_bytes / total_t / 1e9:.2f} GBps')
 
@@ -198,6 +182,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     config = CommConfig(slot_unroll=args.unroll, nvl_ring_size=args.nvl_ring, rdma_ring_size=args.rdma_ring, num_sms=args.num_sms)
     config.ag_zero_sm.use_ring = args.use_ring
+    config.ag_zero_sm.d2d_over_p2p = args.d2d_over_p2p
     assert num_local_ranks % args.split_intra == 0
     num_local_ranks = num_local_ranks // args.split_intra
     buffer = AGComm(group, num_local_ranks=num_local_ranks, config=config)
@@ -241,6 +226,7 @@ if __name__ == '__main__':
     parser.add_argument("--lid", type=int, default=0, help='local id for direct launch')
     parser.add_argument("--nlid", type=int, default=0, help='number of local processes for direct launch')
     parser.add_argument("--use-ring", action='store_true', help='cord inter-node ring-forward flag (only meaningful when --num-sms 0; num_sms>0 always uses the ring kernel)')
+    parser.add_argument('--d2d-over-p2p', action='store_true', help='route local 0-SM copies through a peer when available')
     args = parser.parse_args()
 
     if args.nlid > 0:

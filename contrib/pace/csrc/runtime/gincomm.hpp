@@ -62,6 +62,7 @@ struct Transport {
 struct CommBuffer {
     void *data_buffer = nullptr, *signal_buffer = nullptr;
     size_t buffer_bytes = 0;
+    size_t scratch_bytes = 0;  // optional trailing area after signals; does not move ring or signal offsets
     ncclWindow_t gin_win = nullptr;
     void **p2p_ptrs = nullptr;
     size_t send_slots = 0;
@@ -113,12 +114,8 @@ public:
     // reconstructs a torch.cuda.Stream from these fields.
     std::tuple<int64_t, int64_t, int64_t> GetStream() const;
 
-    // Total shared symmetric memory this comm allocates per rank: the data
-    // ring buffer (buffer.buffer_bytes) plus the fixed signal buffer
-    // (SIGNAL_BYTES). Allocated once in Connect() via a single ncclMemAlloc /
-    // cudaMalloc — nothing is allocated after that, so this is the comm's
-    // whole shared-memory footprint.
-    size_t GetSharedMemoryBytes() const { return buffer.buffer_bytes + SIGNAL_BYTES; }
+    // Single symmetric allocation per rank: [data rings | signals | optional scratch].
+    size_t GetSharedMemoryBytes() const { return buffer.buffer_bytes + SIGNAL_BYTES + buffer.scratch_bytes; }
 
     int Connect(pybind11::bytearray head_info);
 
@@ -191,7 +188,7 @@ public:
     // launch streams.
     std::mutex lock;
 
-    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key);
+    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false);
     ~AGComm();
 
     std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping);

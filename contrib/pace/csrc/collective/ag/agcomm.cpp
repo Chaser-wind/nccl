@@ -32,7 +32,7 @@
 
 namespace pace {
 
-AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key)), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key)), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
     // The 0SM mem_layout aliases the local send buffer onto recv_area[node_id]
     // using a single ring-depth dimension R. The Python AGComm wrapper already
     // equalizes nvl_ring_size / rdma_ring_size to their max before constructing
@@ -56,7 +56,7 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // the authoritative value post-Connect) — would set gin_sigs non-zero
     // (conservative num_nodes>1) for a hypernode where gdaki isn't set up.
     const int eng = std::max(1, num_sms);
-    comm.post_connect_fn = [this, unroll, num_sms, eng, R]() {
+    comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         const size_t slot_bytes = sizeof(int4) * GIN_CTA_THREADS * unroll;
         // Buffer layout: num_sms==0 → cord path (single R×num_nodes data block,
@@ -65,6 +65,10 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         if (num_sms == 0) {
             const size_t per_node = slot_bytes * static_cast<size_t>(R);
             comm.buffer.buffer_bytes = per_node * static_cast<size_t>(num_nodes);
+            if (d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
+                // Exclusively used by our predecessor's serial copy stream.
+                comm.buffer.scratch_bytes = slot_bytes;
+            }
         } else {
             const size_t send_area = slot_bytes * static_cast<size_t>(R);
             const size_t recv_area = (num_nodes == 1)
@@ -205,12 +209,18 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
     //   num_sms > 0 → allgather_ring_func (SM-resident ring kernel).
     if (comm.launch.num_sms == 0) {
         const bool eff_use_ring = use_ring && (comm.topo.nvl_local_ranks != comm.topo.num_ranks);
+        void* peer_scratch = nullptr;
+        if (comm.buffer.scratch_bytes != 0) {
+            const int next = (comm.topo.rank + 1) % comm.topo.nvl_local_ranks;
+            peer_scratch = static_cast<uint8_t*>(comm.buffer.p2p_ptrs[next])
+                         + comm.buffer.buffer_bytes + SIGNAL_BYTES;
+        }
         allgather_zero_sm_func(args_data, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,
                       comm.buffer.signal_buffer, comm.buffer.p2p_ptrs, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring,
                       comm.buffer.send_slots, capture_round_n,
                       comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.launch.mparam, comm.transport.dev_comm,
                       launch_stream, comm.launch.c1_stream,
-                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes);
+                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes, peer_scratch);
     } else {
         if (comm.topo.nvl_local_ranks != comm.topo.num_ranks) stream_wait(comm.launch.c2_stream, launch_stream);
         allgather_ring_func(args_data, comm.launch.args_gpu, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,

@@ -158,6 +158,9 @@ class AGZeroSMConfig:
     # (few memcpys) pay the capture+instantiate tax without recouping it from
     # cached launches, so they fall back to direct submission.
     min_graph_nodes: int = 32
+    # Stage local copies through the next NVLink peer instead of doing D2D.
+    # Collective setting; ignored when there is no peer in the local LSA team.
+    d2d_over_p2p: bool = False
 
 
 @dataclass

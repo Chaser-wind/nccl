@@ -153,7 +153,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
         // (gin_sigs will be 0 since num_nodes==1 — no gdaki needed.)
         if (post_connect_fn) post_connect_fn();
 
-        CUDACHECK(cudaMalloc(&buffer.data_buffer, buffer.buffer_bytes + signal_bytes));
+        CUDACHECK(cudaMalloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
             printf("[rank %d]: Pace Communicator (IPC path) allocates %lu bytes at %p\n", topo.rank, buffer.buffer_bytes, buffer.data_buffer);
@@ -265,13 +265,13 @@ int Comm::Connect(pybind11::bytearray head_info) {
         // size buffers correctly for the hypernode case — this deferral fixes
         // the buffer-vs-kernel-view mismatch.)
         if (post_connect_fn) post_connect_fn();
-        NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, buffer.buffer_bytes + signal_bytes));
+        NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
             printf("[rank %d]: Pace Communicator allocates %lu bytes at %p (nvl_local_ranks=%d, n_lsa_teams=%d, nccl_n_lsa_teams=%d)\n",
                    topo.rank, buffer.buffer_bytes, buffer.data_buffer, topo.nvl_local_ranks, topo.n_lsa_teams, props.nLsaTeams);
         }
-        NCCLCHECK(ncclCommWindowRegister(transport.global_comm, buffer.data_buffer, buffer.buffer_bytes + signal_bytes, &buffer.gin_win, NCCL_WIN_COLL_SYMMETRIC));
+        NCCLCHECK(ncclCommWindowRegister(transport.global_comm, buffer.data_buffer, GetSharedMemoryBytes(), &buffer.gin_win, NCCL_WIN_COLL_SYMMETRIC));
 
         // Per-peer pointers within this rank's effective NVL group
         // [(rank / nvl_local_ranks) * nvl_local_ranks, ...]. The downstream
@@ -279,14 +279,14 @@ int Comm::Connect(pybind11::bytearray head_info) {
         // point to the i-th peer in THIS rank's effective group, not LSA-local
         // rank i globally.
         buffer.p2p_ptrs = (void**)malloc(sizeof(void*) * topo.nvl_local_ranks);
-        const int effective_group_base = (topo.rank / topo.nvl_local_ranks) * topo.nvl_local_ranks;
-        const int effective_local_rank = topo.rank - effective_group_base;
+        const int effective_local_rank = topo.rank % topo.nvl_local_ranks;
         for (int i = 0; i < topo.nvl_local_ranks; ++i) {
             if (i == effective_local_rank) {
                 buffer.p2p_ptrs[i] = buffer.data_buffer;
                 continue;
             }
-            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, effective_group_base + i, buffer.p2p_ptrs + i));
+            // The API takes an LSA-team rank, not the global rank of this peer.
+            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, i, buffer.p2p_ptrs + i));
         }
 
         if (topo.n_lsa_teams > 1) {

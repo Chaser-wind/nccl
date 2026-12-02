@@ -140,6 +140,34 @@ RS-only, and SG always uses the data-ring.
 | `use_graph` | `False` | Capture the 0-SM AG into a CUDA graph; off = direct submission each call. |
 | `force_graph_capture` | `False` | Re-capture + re-instantiate the graph on every call instead of using the cache. |
 | `min_graph_nodes` | `32` | Minimum estimated graph-node count before graph mode is used (tiny ops fall back to direct submission). |
+| `d2d_over_p2p` | `False` | Route local copies through the next P2P peer instead of using local D2D. Set it identically on all ranks before constructing `AGComm`. |
+
+For example, with `cfg = AGComm.get_recommended_config(local_size, world_size, num_sms=0)`,
+set `cfg.ag_zero_sm.d2d_over_p2p = True` before passing `config=cfg` to `AGComm`.
+On one NVLink team, rank `r` stages each input piece on `(r + 1) % world_size`,
+then copies it back to its own send slot and output. Each rank lends its predecessor
+one private slot (`16 KiB × slot_unroll`) at the end of the shared allocation;
+no extra per-call allocation or synchronization is needed. With multiple LSA teams,
+the neighbor wraps **within the local team**; local copies out of RDMA receive
+slots take the same route. Copies that already cross GPUs are unchanged. An LSA team
+of size one uses local D2D; `num_sms > 0` ignores the option. Neither case allocates
+the extra slot.
+
+This trades NVLink traffic for avoiding the local D2D path, which can contend
+with compute or D2H depending on the GPU and driver. Benchmark the actual
+workload before enabling; a faster standalone D2D workaround does not guarantee
+a faster AllGather. To compare both routes, check the gathered values and measure
+idle, concurrent compute and pinned D2H on a single NVLink host:
+
+```bash
+# Run from contrib/pace with the rebuilt extension on PYTHONPATH.
+torchrun --standalone --nproc-per-node=4 test/bench_ag_d2d_over_p2p.py --mib 64
+```
+
+See the [GB300 measurements and reproduction commands](docs/d2d-over-p2p.md) for
+idle, full-SM and concurrent D2H results, including the verified memcpy routes.
+The [four-rank Nsight analysis](docs/idle-ag-trace.md) breaks down the idle time and compares
+16–512 MiB slots against measured NVLink traffic.
 
 ## Usage
 

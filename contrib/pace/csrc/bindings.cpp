@@ -51,7 +51,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("num_sms", &pace::SGComm::num_sms);
 
     pybind11::class_<pace::AGComm>(m, "AGComm")
-        .def(pybind11::init<int, int, int, int, int, int, int, bool, bool, bool, int, std::vector<int>>())
+        .def(pybind11::init<int, int, int, int, int, int, int, bool, bool, bool, int, std::vector<int>, bool>(),
+             pybind11::arg("rank"), pybind11::arg("num_ranks"), pybind11::arg("num_local_ranks"), pybind11::arg("unroll"),
+             pybind11::arg("nvl_ring"), pybind11::arg("rdma_ring"), pybind11::arg("num_sms"), pybind11::arg("use_ring"),
+             pybind11::arg("use_graph"), pybind11::arg("force_graph_capture"), pybind11::arg("min_graph_nodes"),
+             pybind11::arg("topo_key"), pybind11::arg("d2d_over_p2p") = false)
         .def("get_head_info", [](pace::AGComm& s) { return s.comm.GenHeadInfo(); })
         .def("get_stream", [](pace::AGComm& s) { return s.comm.GetStream(); })
         .def("get_shared_memory_bytes", [](pace::AGComm& s) { return s.comm.GetSharedMemoryBytes(); })

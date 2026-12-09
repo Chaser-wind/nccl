@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 from typing import Any, Optional, Tuple, Union
@@ -134,6 +135,31 @@ class EventOverlap:
             self.event.current_stream_wait()
         self.extra_tensors = None
 
+_ZERO_SM_RDMA_BACKEND_CODES = {
+    "auto": 0,
+    "ib_verbs": 1,
+    "gin_cord": 2,
+}
+
+
+def resolve_zero_sm_rdma_backend_code(rdma_backend: str) -> int:
+    """Validate and resolve 0SM RDMA backend code, honoring PACE_ZERO_SM_RDMA_BACKEND."""
+    if rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+        raise ValueError(
+            f"Invalid rdma_backend={rdma_backend!r}; "
+            f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+        )
+    env_val = os.environ.get("PACE_ZERO_SM_RDMA_BACKEND", "").strip()
+    if env_val:
+        if env_val not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid PACE_ZERO_SM_RDMA_BACKEND={env_val!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+        return _ZERO_SM_RDMA_BACKEND_CODES[env_val]
+    return _ZERO_SM_RDMA_BACKEND_CODES[rdma_backend]
+
+
 @dataclass
 class AGZeroSMConfig:
     """Knobs for the 0-SM (``num_sms == 0``) All-Gather cord path.
@@ -161,6 +187,19 @@ class AGZeroSMConfig:
     # Stage local copies through the next NVLink peer instead of doing D2D.
     # Collective setting; ignored when there is no peer in the local LSA team.
     d2d_over_p2p: bool = False
+    # Multi-node 0-SM RDMA transport backend: "auto", "ib_verbs", or "gin_cord".
+    # Overridable at runtime via PACE_ZERO_SM_RDMA_BACKEND.
+    rdma_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid rdma_backend={self.rdma_backend!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+
+    def rdma_backend_code(self) -> int:
+        return resolve_zero_sm_rdma_backend_code(self.rdma_backend)
 
 
 @dataclass
@@ -171,6 +210,19 @@ class SGZeroSMConfig:
     force_graph_capture: bool = False
     min_graph_nodes: int = 32
     d2d_over_p2p: bool = False
+    # Multi-node 0-SM RDMA transport backend: "auto", "ib_verbs", or "gin_cord".
+    # Overridable at runtime via PACE_ZERO_SM_RDMA_BACKEND.
+    rdma_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.rdma_backend not in _ZERO_SM_RDMA_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid rdma_backend={self.rdma_backend!r}; "
+                f"expected one of {tuple(_ZERO_SM_RDMA_BACKEND_CODES)}"
+            )
+
+    def rdma_backend_code(self) -> int:
+        return resolve_zero_sm_rdma_backend_code(self.rdma_backend)
 
 
 _KERNEL_BACKEND_CODES = {

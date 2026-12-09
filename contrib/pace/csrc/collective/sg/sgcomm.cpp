@@ -43,7 +43,8 @@
 
 namespace pace {
 
-SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
+SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend, int zero_sm_rdma_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
+    comm.transport.zero_sm_rdma_backend_req = static_cast<ZeroSmRdmaBackend>(zero_sm_rdma_backend);
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
@@ -57,6 +58,10 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         const size_t send_area = batch_slot_bytes * R * num_nodes;
         const size_t recv_area = (num_nodes == 1) ? 0 : batch_slot_bytes * R * num_nodes;
         comm.buffer.buffer_bytes = send_area + recv_area;
+        if (num_sms == 0) {
+            comm.transport.host_cord_mode = ZeroSmHostCordMode::SG;
+            comm.transport.host_cord_slot_bytes = slot_bytes;
+        }
         if (num_sms == 0 && d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
             comm.buffer.scratch_bytes = slot_bytes;
         }
@@ -223,7 +228,9 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             capture_round_n, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
             comm.launch.mparam, comm.transport.dev_comm, comm.launch.num_sms,
             launch_stream, comm.launch.c1_stream, comm.launch.c2_stream, src_row_strides,
-            use_graph, force_graph_capture, min_graph_nodes, peer_scratch);
+            use_graph, force_graph_capture, min_graph_nodes, peer_scratch,
+            comm.transport.zero_sm_uses_ib_verbs ? comm.transport.host_cord.get() : nullptr,
+            comm.launch.host_sync_stream, comm.launch.c2_ack_relay_stream);
         stream_wait(launch_stream, comm.launch.c1_stream);
         if (peer_scratch == nullptr) {
             stream_wait(launch_stream, comm.launch.c2_stream);

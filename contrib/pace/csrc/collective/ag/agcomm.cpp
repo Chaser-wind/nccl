@@ -32,7 +32,8 @@
 
 namespace pace {
 
-AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p, int kernel_backend, int zero_sm_rdma_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+    comm.transport.zero_sm_rdma_backend_req = static_cast<ZeroSmRdmaBackend>(zero_sm_rdma_backend);
     // The 0SM mem_layout aliases the local send buffer onto recv_area[node_id]
     // using a single ring-depth dimension R. The Python AGComm wrapper already
     // equalizes nvl_ring_size / rdma_ring_size to their max before constructing
@@ -71,6 +72,9 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         if (num_sms == 0) {
             const size_t per_node = slot_bytes * static_cast<size_t>(R);
             comm.buffer.buffer_bytes = per_node * static_cast<size_t>(num_nodes);
+            comm.transport.host_cord_mode = ZeroSmHostCordMode::AG;
+            comm.transport.host_cord_slot_bytes = slot_bytes;
+            comm.transport.host_cord_ag_use_ring = this->use_ring && (num_nodes > 1);
             if (d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
                 // Exclusively used by our predecessor's serial copy stream.
                 comm.buffer.scratch_bytes = slot_bytes;
@@ -233,7 +237,9 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
                       comm.buffer.send_slots, capture_round_n,
                       comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.launch.mparam, comm.transport.dev_comm,
                       launch_stream, comm.launch.c1_stream,
-                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes, peer_scratch);
+                      eff_use_ring, use_graph, force_graph_capture, min_graph_nodes, peer_scratch,
+                      comm.transport.zero_sm_uses_ib_verbs ? comm.transport.host_cord.get() : nullptr,
+                      comm.launch.host_sync_stream, comm.launch.ack_relay_stream, comm.launch.c2_ack_relay_stream);
     } else {
         allgather_ring_func(args_data, comm.launch.args_gpu, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,
                             comm.buffer.signal_buffer, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring,

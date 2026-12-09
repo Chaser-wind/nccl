@@ -102,6 +102,8 @@ def get_extension_gin_cpp():
         'csrc/jit/pace_jit.cpp',
         'csrc/services/event.cpp',
         'csrc/runtime/commoncomm.cpp',
+        'csrc/runtime/ib_verbs_transport.cpp',
+        'csrc/runtime/zero_sm_host_cord.cpp',
         'csrc/services/nccl_comm_cache.cpp',
         'csrc/collective/sg/sgcomm.cpp',
         'csrc/collective/sg/sg.cpp',

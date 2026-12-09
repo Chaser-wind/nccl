@@ -18,6 +18,7 @@
 
 #include "collective/sg/tensor_layout.hpp"
 #include "jit/pace_jit.hpp"
+#include "runtime/zero_sm_host_cord.hpp"
 #include "util/error.hpp"
 #include "util/math.hpp"
 
@@ -659,15 +660,65 @@ struct SGZeroSmCount {
     }
 };
 
+template <class B>
+static CUresult sg_walk_host_sync(
+    B& b,
+    const SGZeroSmSchedule& s,
+    const SgHostMemLayout& ml,
+    ZeroSmHostCord* host_cord,
+    size_t base_gslot) {
+    auto D = [](void* p) { return reinterpret_cast<CUdeviceptr>(p); };
+    for (int st = 0; st < s.send_times; ++st) {
+        const uint64_t val = base_gslot + static_cast<size_t>(st) + 1;
+        for (int N = 0; N < s.num_nodes; ++N) {
+            if (N == s.node_id) continue;
+            CUresult r = b.wait_batch(
+                s.num_local_ranks,
+                [&](int src) { return D(ml.c2_got_ld_ptr(N, src)); },
+                val);
+            if (r != CUDA_SUCCESS) return r;
+            r = b.write_single(static_cast<CUdeviceptr>(host_cord->dev_sg_c2_all_got(N)), val);
+            if (r != CUDA_SUCCESS) return r;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+template <class B>
+static CUresult sg_walk_c2_ack_relay(
+    B& b,
+    const SGZeroSmSchedule& s,
+    const SgHostMemLayout& ml,
+    ZeroSmHostCord* host_cord,
+    size_t base_gslot) {
+    auto D = [](void* p) { return reinterpret_cast<CUdeviceptr>(p); };
+    for (int st = 0; st < s.send_times; ++st) {
+        const uint64_t val = base_gslot + static_cast<size_t>(st) + 1;
+        for (int N = 0; N < s.num_nodes; ++N) {
+            if (N == s.node_id) continue;
+            CUresult r = b.wait_single(static_cast<CUdeviceptr>(host_cord->dev_sg_c2_ack(N)), val);
+            if (r != CUDA_SUCCESS) return r;
+            r = b.write_batch(
+                s.num_local_ranks,
+                [&](int src) { return D(ml.c2_ack_st_ptr(N, src)); },
+                val);
+            if (r != CUDA_SUCCESS) return r;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 // Walk c1_stream ops (all ops if !dual_stream; c1-only ops if dual_stream).
 template <class B>
 static CUresult sg_walk_c1_stream(
     B& b,
     const SGZeroSmSchedule& s,
     const SgHostMemLayout& ml,
-    size_t base_gslot) {
+    size_t base_gslot,
+    ZeroSmHostCord* host_cord) {
     auto D = [](void* p) { return reinterpret_cast<CUdeviceptr>(p); };
     const int R = s.R;
+    const bool use_host_cord = (host_cord != nullptr) && !s.is_single_node;
 
     if (s.dual_stream) {
         if (s.is_single_node) {
@@ -701,7 +752,11 @@ static CUresult sg_walk_c1_stream(
                 CUresult r = b.wait_batch(
                     n_remote_entries,
                     [&](int idx) {
-                        return D(ml.c1_picked_ld_ptr(remote_node_of(idx / s.num_local_ranks), idx % s.num_local_ranks));
+                        const int N = remote_node_of(idx / s.num_local_ranks);
+                        if (use_host_cord && s.num_local_ranks == 1) {
+                            return static_cast<CUdeviceptr>(host_cord->dev_sg_c2_ack(N));
+                        }
+                        return D(ml.c1_picked_ld_ptr(N, idx % s.num_local_ranks));
                     },
                     wait_val);
                 if (r != CUDA_SUCCESS) return r;
@@ -712,7 +767,11 @@ static CUresult sg_walk_c1_stream(
                 r = b.write_batch(
                     n_remote_entries,
                     [&](int idx) {
-                        return D(ml.c1_done_st_ptr(remote_node_of(idx / s.num_local_ranks), idx % s.num_local_ranks));
+                        const int N = remote_node_of(idx / s.num_local_ranks);
+                        if (use_host_cord && s.num_local_ranks == 1) {
+                            return static_cast<CUdeviceptr>(host_cord->dev_sg_c2_all_got(N));
+                        }
+                        return D(ml.c1_done_st_ptr(N, idx % s.num_local_ranks));
                     },
                     gslot + 1);
                 if (r != CUDA_SUCCESS) return r;
@@ -747,7 +806,9 @@ static CUresult sg_walk_c1_stream(
             n_remote,
             [&](int idx) {
                 const int N = (idx < s.node_id) ? idx : (idx + 1);
-                return D(ml.c3_signal_ptr(N));
+                return use_host_cord
+                    ? static_cast<CUdeviceptr>(host_cord->dev_sg_c3_signal(N))
+                    : D(ml.c3_signal_ptr(N));
             },
             c3_gslot + 1);
         if (r != CUDA_SUCCESS) return r;
@@ -759,7 +820,9 @@ static CUresult sg_walk_c1_stream(
             n_remote,
             [&](int idx) {
                 const int N = (idx < s.node_id) ? idx : (idx + 1);
-                return D(ml.c3_ack_ptr(N));
+                return use_host_cord
+                    ? static_cast<CUdeviceptr>(host_cord->dev_sg_c3_ack(N))
+                    : D(ml.c3_ack_ptr(N));
             },
             c3_gslot + 1);
     };
@@ -814,7 +877,13 @@ static CUresult sg_walk_c1_stream(
             const int n_entries = s.num_nodes * s.num_local_ranks;
             r = b.wait_batch(
                 n_entries,
-                [&](int idx) { return D(ml.c1_picked_ld_ptr(idx / s.num_local_ranks, idx % s.num_local_ranks)); },
+                [&](int idx) {
+                    const int N = idx / s.num_local_ranks;
+                    if (use_host_cord && s.num_local_ranks == 1 && N != s.node_id) {
+                        return static_cast<CUdeviceptr>(host_cord->dev_sg_c2_ack(N));
+                    }
+                    return D(ml.c1_picked_ld_ptr(N, idx % s.num_local_ranks));
+                },
                 wait_val);
             if (r != CUDA_SUCCESS) return r;
             for (const auto& op : s.c1_ops[st]) {
@@ -823,7 +892,13 @@ static CUresult sg_walk_c1_stream(
             }
             r = b.write_batch(
                 n_entries,
-                [&](int idx) { return D(ml.c1_done_st_ptr(idx / s.num_local_ranks, idx % s.num_local_ranks)); },
+                [&](int idx) {
+                    const int N = idx / s.num_local_ranks;
+                    if (use_host_cord && s.num_local_ranks == 1 && N != s.node_id) {
+                        return static_cast<CUdeviceptr>(host_cord->dev_sg_c2_all_got(N));
+                    }
+                    return D(ml.c1_done_st_ptr(N, idx % s.num_local_ranks));
+                },
                 gslot + 1);
             if (r != CUDA_SUCCESS) return r;
             r = b.wait_batch(
@@ -864,9 +939,11 @@ static CUresult sg_walk_c2_stream(
     B& b,
     const SGZeroSmSchedule& s,
     const SgHostMemLayout& ml,
-    size_t base_gslot) {
+    size_t base_gslot,
+    ZeroSmHostCord* host_cord) {
     if (!s.dual_stream) return CUDA_SUCCESS;
     auto D = [](void* p) { return reinterpret_cast<CUdeviceptr>(p); };
+    const bool use_host_cord = (host_cord != nullptr) && !s.is_single_node;
 
     // Issue self-copy right at the start to overlap with slot-0 c1 NVL pushes.
     for (const auto& op : s.self_ops) {
@@ -900,7 +977,9 @@ static CUresult sg_walk_c2_stream(
             n_remote,
             [&](int idx) {
                 const int N = (idx < s.node_id) ? idx : (idx + 1);
-                return D(ml.c3_signal_ptr(N));
+                return use_host_cord
+                    ? static_cast<CUdeviceptr>(host_cord->dev_sg_c3_signal(N))
+                    : D(ml.c3_signal_ptr(N));
             },
             c3_gslot + 1);
         if (r != CUDA_SUCCESS) return r;
@@ -912,7 +991,9 @@ static CUresult sg_walk_c2_stream(
             n_remote,
             [&](int idx) {
                 const int N = (idx < s.node_id) ? idx : (idx + 1);
-                return D(ml.c3_ack_ptr(N));
+                return use_host_cord
+                    ? static_cast<CUdeviceptr>(host_cord->dev_sg_c3_ack(N))
+                    : D(ml.c3_ack_ptr(N));
             },
             c3_gslot + 1);
     };
@@ -954,6 +1035,7 @@ struct SGZeroSmGraphKey {
     int rdma_ring = 0;
     int num_local_ranks = 0;
     int num_ranks = 0;
+    bool uses_host_cord = false;
     // Per-tensor geometry: [src_X, src_Y, src_Z, dst_X, dst_Y, dst_Z, src_row_stride]
     std::vector<size_t> geom;
 
@@ -966,6 +1048,7 @@ struct SGZeroSmGraphKey {
                rdma_ring == o.rdma_ring &&
                num_local_ranks == o.num_local_ranks &&
                num_ranks == o.num_ranks &&
+               uses_host_cord == o.uses_host_cord &&
                geom == o.geom;
     }
 };
@@ -983,6 +1066,7 @@ struct SGZeroSmGraphKeyHash {
         mix(h, std::hash<int>()(k.rdma_ring));
         mix(h, std::hash<int>()(k.num_local_ranks));
         mix(h, std::hash<int>()(k.num_ranks));
+        mix(h, std::hash<bool>()(k.uses_host_cord));
         for (size_t g : k.geom) mix(h, std::hash<size_t>()(g));
         return h;
     }
@@ -1002,6 +1086,15 @@ struct SGZeroSmGraphCache {
     CUgraphNode cord_node = nullptr;
     std::shared_ptr<deep_jit::cuda::Kernel> cord_kernel;
 
+    // Auxiliary 0SM host-coordinator relay graphs (used when ib_verbs backend & nvl > 1).
+    CUgraph host_sync_graph = nullptr;
+    CUgraphExec host_sync_exec = nullptr;
+    std::vector<CUgraphNode> host_sync_nodes;
+
+    CUgraph c2_ack_relay_graph = nullptr;
+    CUgraphExec c2_ack_relay_exec = nullptr;
+    std::vector<CUgraphNode> c2_ack_relay_nodes;
+
     ~SGZeroSmGraphCache() {
         if (c1_exec) cuGraphExecDestroy(c1_exec);
         if (c1_graph) cuGraphDestroy(c1_graph);
@@ -1009,6 +1102,10 @@ struct SGZeroSmGraphCache {
         if (c2_graph) cuGraphDestroy(c2_graph);
         if (cord_exec) cuGraphExecDestroy(cord_exec);
         if (cord_graph) cuGraphDestroy(cord_graph);
+        if (host_sync_exec) cuGraphExecDestroy(host_sync_exec);
+        if (host_sync_graph) cuGraphDestroy(host_sync_graph);
+        if (c2_ack_relay_exec) cuGraphExecDestroy(c2_ack_relay_exec);
+        if (c2_ack_relay_graph) cuGraphDestroy(c2_ack_relay_graph);
     }
 };
 
@@ -1026,7 +1123,8 @@ static SGZeroSmGraphKey make_sg_zero_sm_graph_key(
     int nvl_ring,
     int rdma_ring,
     int num_local_ranks,
-    int num_ranks) {
+    int num_ranks,
+    bool uses_host_cord) {
     SGZeroSmGraphKey key;
     key.signal_buffer = signal_buffer;
     key.peer_scratch = peer_scratch;
@@ -1036,6 +1134,7 @@ static SGZeroSmGraphKey make_sg_zero_sm_graph_key(
     key.rdma_ring = rdma_ring;
     key.num_local_ranks = num_local_ranks;
     key.num_ranks = num_ranks;
+    key.uses_host_cord = uses_host_cord;
     key.geom.reserve(static_cast<size_t>(key.num_tensors) * 7);
     for (int i = 0; i < key.num_tensors; ++i) {
         key.geom.push_back(layouts[i].get_X());
@@ -1111,11 +1210,15 @@ static SGZeroSmGraphCache* capture_sg_zero_sm_graph(
     CUstreamBatchMemOpParams* mparam,
     ncclDevComm dev_comm,
     cudaStream_t c1_stream,
-    cudaStream_t c2_stream) {
+    cudaStream_t c2_stream,
+    ZeroSmHostCord* host_cord,
+    cudaStream_t host_sync_stream,
+    cudaStream_t c2_ack_relay_stream) {
     auto cache = std::make_unique<SGZeroSmGraphCache>();
+    const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
 
-    // Compile cord kernel BEFORE entering CUDA stream capture.
-    if (!sched.is_single_node) {
+    // Compile cord kernel BEFORE entering CUDA stream capture (gin_cord fallback only).
+    if (!sched.is_single_node && !use_host_cord) {
         cache->cord_kernel = compile_sg_zero_sm_cord_kernel();
         static thread_local cudaStream_t cap_stream = nullptr;
         if (!cap_stream) {
@@ -1129,11 +1232,27 @@ static SGZeroSmGraphCache* capture_sg_zero_sm_graph(
         CUDACHECK(cudaStreamEndCapture(cap_stream, &cache->cord_graph));
     }
 
+    if (use_host_cord && num_local_ranks > 1) {
+        CUDACHECK(cudaStreamBeginCapture(host_sync_stream, cudaStreamCaptureModeRelaxed));
+        {
+            SGZeroSmEmit emit_sync{host_sync_stream, mparam};
+            (void)sg_walk_host_sync(emit_sync, sched, ml, host_cord, base_gslot);
+        }
+        CUDACHECK(cudaStreamEndCapture(host_sync_stream, &cache->host_sync_graph));
+
+        CUDACHECK(cudaStreamBeginCapture(c2_ack_relay_stream, cudaStreamCaptureModeRelaxed));
+        {
+            SGZeroSmEmit emit_ack{c2_ack_relay_stream, mparam};
+            (void)sg_walk_c2_ack_relay(emit_ack, sched, ml, host_cord, base_gslot);
+        }
+        CUDACHECK(cudaStreamEndCapture(c2_ack_relay_stream, &cache->c2_ack_relay_graph));
+    }
+
     // Capture c1_stream graph
     CUDACHECK(cudaStreamBeginCapture(c1_stream, cudaStreamCaptureModeRelaxed));
     {
         SGZeroSmEmit emit1{c1_stream, mparam};
-        (void)sg_walk_c1_stream(emit1, sched, ml, base_gslot);
+        (void)sg_walk_c1_stream(emit1, sched, ml, base_gslot, host_cord);
     }
     CUDACHECK(cudaStreamEndCapture(c1_stream, &cache->c1_graph));
 
@@ -1142,7 +1261,7 @@ static SGZeroSmGraphCache* capture_sg_zero_sm_graph(
         CUDACHECK(cudaStreamBeginCapture(c2_stream, cudaStreamCaptureModeRelaxed));
         {
             SGZeroSmEmit emit2{c2_stream, mparam};
-            (void)sg_walk_c2_stream(emit2, sched, ml, base_gslot);
+            (void)sg_walk_c2_stream(emit2, sched, ml, base_gslot, host_cord);
         }
         CUDACHECK(cudaStreamEndCapture(c2_stream, &cache->c2_graph));
     }
@@ -1165,13 +1284,28 @@ static SGZeroSmGraphCache* capture_sg_zero_sm_graph(
         if (n > 0) CUCHECK(cuGraphGetNodes(cache->c2_graph, cache->c2_nodes.data(), &n));
     }
 
-    if (!sched.is_single_node) {
+    if (!sched.is_single_node && !use_host_cord) {
         if (!cache->cord_graph) return nullptr;
         CUDACHECK(cudaGraphInstantiate(&cache->cord_exec, cache->cord_graph, nullptr, nullptr, 0));
         size_t cn = 0;
         CUCHECK(cuGraphGetNodes(cache->cord_graph, nullptr, &cn));
         if (cn != 1) return nullptr;
         CUCHECK(cuGraphGetNodes(cache->cord_graph, &cache->cord_node, &cn));
+    }
+
+    if (use_host_cord && num_local_ranks > 1) {
+        if (!cache->host_sync_graph || !cache->c2_ack_relay_graph) return nullptr;
+        CUDACHECK(cudaGraphInstantiate(&cache->host_sync_exec, cache->host_sync_graph, nullptr, nullptr, 0));
+        size_t hn = 0;
+        CUCHECK(cuGraphGetNodes(cache->host_sync_graph, nullptr, &hn));
+        cache->host_sync_nodes.resize(hn);
+        if (hn > 0) CUCHECK(cuGraphGetNodes(cache->host_sync_graph, cache->host_sync_nodes.data(), &hn));
+
+        CUDACHECK(cudaGraphInstantiate(&cache->c2_ack_relay_exec, cache->c2_ack_relay_graph, nullptr, nullptr, 0));
+        size_t an = 0;
+        CUCHECK(cuGraphGetNodes(cache->c2_ack_relay_graph, nullptr, &an));
+        cache->c2_ack_relay_nodes.resize(an);
+        if (an > 0) CUCHECK(cuGraphGetNodes(cache->c2_ack_relay_graph, cache->c2_ack_relay_nodes.data(), &an));
     }
 
     return cache.release();
@@ -1193,8 +1327,11 @@ static CUresult update_sg_zero_sm_exec(
     ncclDevComm dev_comm,
     SGZeroSmGraphCache* cache,
     CUcontext ctx,
-    CUstreamBatchMemOpParams* mparam) {
-    if (!sched.is_single_node && cache->cord_exec) {
+    CUstreamBatchMemOpParams* mparam,
+    ZeroSmHostCord* host_cord) {
+    const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
+
+    if (!sched.is_single_node && !use_host_cord && cache->cord_exec) {
         CUDA_KERNEL_NODE_PARAMS kp;
         CUresult r = cuGraphKernelNodeGetParams(cache->cord_node, &kp);
         if (r != CUDA_SUCCESS) return r;
@@ -1221,16 +1358,29 @@ static CUresult update_sg_zero_sm_exec(
         if (r != CUDA_SUCCESS) return r;
     }
 
+    if (use_host_cord && num_local_ranks > 1) {
+        {
+            SGZeroSmPatch ps{cache->host_sync_exec, &cache->host_sync_nodes, 0, ctx, mparam};
+            CUresult r = sg_walk_host_sync(ps, sched, ml, host_cord, base_gslot);
+            if (r != CUDA_SUCCESS || ps.idx != cache->host_sync_nodes.size()) return CUDA_ERROR_INVALID_VALUE;
+        }
+        {
+            SGZeroSmPatch pa{cache->c2_ack_relay_exec, &cache->c2_ack_relay_nodes, 0, ctx, mparam};
+            CUresult r = sg_walk_c2_ack_relay(pa, sched, ml, host_cord, base_gslot);
+            if (r != CUDA_SUCCESS || pa.idx != cache->c2_ack_relay_nodes.size()) return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+
     {
         SGZeroSmPatch patch1{cache->c1_exec, &cache->c1_nodes, 0, ctx, mparam};
-        CUresult r = sg_walk_c1_stream(patch1, sched, ml, base_gslot);
+        CUresult r = sg_walk_c1_stream(patch1, sched, ml, base_gslot, host_cord);
         if (r != CUDA_SUCCESS) return r;
         if (patch1.idx != cache->c1_nodes.size()) return CUDA_ERROR_INVALID_VALUE;
     }
 
     if (sched.dual_stream) {
         SGZeroSmPatch patch2{cache->c2_exec, &cache->c2_nodes, 0, ctx, mparam};
-        CUresult r = sg_walk_c2_stream(patch2, sched, ml, base_gslot);
+        CUresult r = sg_walk_c2_stream(patch2, sched, ml, base_gslot, host_cord);
         if (r != CUDA_SUCCESS) return r;
         if (patch2.idx != cache->c2_nodes.size()) return CUDA_ERROR_INVALID_VALUE;
     }
@@ -1255,20 +1405,34 @@ static void execute_sg_zero_sm_direct(
     ncclDevComm dev_comm,
     cudaStream_t stream,
     cudaStream_t c1_stream,
-    cudaStream_t c2_stream) {
+    cudaStream_t c2_stream,
+    ZeroSmHostCord* host_cord,
+    cudaStream_t host_sync_stream,
+    cudaStream_t c2_ack_relay_stream) {
     const size_t base_gslot = total_send_slots;
+    const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
     if (!sched.is_single_node) {
-        auto cord_kernel = compile_sg_zero_sm_cord_kernel();
-        launch_sg_zero_sm_cord_kernel(
-            cord_kernel, stream, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring,
-            base_gslot, static_cast<size_t>(sched.send_times), sched.last_slot_bytes,
-            capture_round_n, rank, num_local_ranks, num_ranks, dev_comm);
+        if (use_host_cord) {
+            host_cord->enqueue_sg_op(SgHostOp{base_gslot, sched.send_times, sched.last_slot_bytes});
+            if (num_local_ranks > 1) {
+                SGZeroSmEmit emit_sync{host_sync_stream, mparam};
+                (void)sg_walk_host_sync(emit_sync, sched, ml, host_cord, base_gslot);
+                SGZeroSmEmit emit_ack{c2_ack_relay_stream, mparam};
+                (void)sg_walk_c2_ack_relay(emit_ack, sched, ml, host_cord, base_gslot);
+            }
+        } else {
+            auto cord_kernel = compile_sg_zero_sm_cord_kernel();
+            launch_sg_zero_sm_cord_kernel(
+                cord_kernel, stream, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring,
+                base_gslot, static_cast<size_t>(sched.send_times), sched.last_slot_bytes,
+                capture_round_n, rank, num_local_ranks, num_ranks, dev_comm);
+        }
     }
     SGZeroSmEmit emit1{c1_stream, mparam};
-    (void)sg_walk_c1_stream(emit1, sched, ml, base_gslot);
+    (void)sg_walk_c1_stream(emit1, sched, ml, base_gslot, host_cord);
     if (sched.dual_stream) {
         SGZeroSmEmit emit2{c2_stream, mparam};
-        (void)sg_walk_c2_stream(emit2, sched, ml, base_gslot);
+        (void)sg_walk_c2_stream(emit2, sched, ml, base_gslot, host_cord);
     }
     total_send_slots += static_cast<size_t>(sched.send_times);
 }
@@ -1305,7 +1469,10 @@ void scattergatherfunc(
     bool use_graph,
     bool force_graph_capture,
     int min_graph_nodes,
-    void* peer_scratch) {
+    void* peer_scratch,
+    ZeroSmHostCord* host_cord,
+    cudaStream_t host_sync_stream,
+    cudaStream_t c2_ack_relay_stream) {
     (void)gin_buffer;
     if (num_sms > 0) {
         printf("[rank %d]: scattergatherfunc num_sms > 0 is not implemented yet\n", rank);
@@ -1322,11 +1489,13 @@ void scattergatherfunc(
         rank, num_local_ranks, num_ranks, peer_scratch);
     if (sched.send_times == 0) return;
 
+    const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
+
     // Count estimated graph nodes using the exact schedule walkers.
     SGZeroSmCount counter;
-    (void)sg_walk_c1_stream(counter, sched, ml, base_gslot);
+    (void)sg_walk_c1_stream(counter, sched, ml, base_gslot, host_cord);
     if (sched.dual_stream) {
-        (void)sg_walk_c2_stream(counter, sched, ml, base_gslot);
+        (void)sg_walk_c2_stream(counter, sched, ml, base_gslot, host_cord);
     }
     const int est_nodes = counter.nodes + (sched.is_single_node ? 0 : 1);
     const bool can_use_graph = use_graph && (est_nodes >= min_graph_nodes);
@@ -1335,7 +1504,7 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
         return;
     }
 
@@ -1345,7 +1514,7 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
         return;
     }
     CUDACHECK(cudaStreamIsCapturing(c1_stream, &cs_status));
@@ -1353,7 +1522,7 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
         return;
     }
     if (sched.dual_stream) {
@@ -1362,7 +1531,25 @@ void scattergatherfunc(
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            return;
+        }
+    }
+    if (use_host_cord && num_local_ranks > 1) {
+        CUDACHECK(cudaStreamIsCapturing(host_sync_stream, &cs_status));
+        if (cs_status != cudaStreamCaptureStatusNone) {
+            execute_sg_zero_sm_direct(
+                sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
+                capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            return;
+        }
+        CUDACHECK(cudaStreamIsCapturing(c2_ack_relay_stream, &cs_status));
+        if (cs_status != cudaStreamCaptureStatusNone) {
+            execute_sg_zero_sm_direct(
+                sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
+                capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
             return;
         }
     }
@@ -1372,19 +1559,19 @@ void scattergatherfunc(
         SGZeroSmGraphCache* fresh = capture_sg_zero_sm_graph(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            c1_stream, c2_stream);
+            c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
         if (!fresh) {
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
             return;
         }
         active.reset(fresh);
     } else {
         SGZeroSmGraphKey key = make_sg_zero_sm_graph_key(
             layouts, rlayouts, src_row_strides, signal_buffer, peer_scratch,
-            unroll, nvl_ring, rdma_ring, num_local_ranks, num_ranks);
+            unroll, nvl_ring, rdma_ring, num_local_ranks, num_ranks, use_host_cord);
         {
             std::lock_guard<std::mutex> lock(g_sg_zero_sm_graph_cache_mutex);
             auto it = g_sg_zero_sm_graph_cache.find(key);
@@ -1394,12 +1581,12 @@ void scattergatherfunc(
             SGZeroSmGraphCache* fresh = capture_sg_zero_sm_graph(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                c1_stream, c2_stream);
+                c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
             if (!fresh) {
                 execute_sg_zero_sm_direct(
                     sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                     capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                    stream, c1_stream, c2_stream);
+                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
                 return;
             }
             std::shared_ptr<SGZeroSmGraphCache> ours(fresh);
@@ -1414,13 +1601,13 @@ void scattergatherfunc(
                     res = update_sg_zero_sm_exec(
                         sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
                         capture_round_n, rank, num_local_ranks, num_ranks, dev_comm,
-                        active.get(), cur_ctx, mparam);
+                        active.get(), cur_ctx, mparam, host_cord);
                 }
                 if (res != CUDA_SUCCESS) {
                     execute_sg_zero_sm_direct(
                         sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                         capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                        stream, c1_stream, c2_stream);
+                        stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
                     return;
                 }
             }
@@ -1431,7 +1618,7 @@ void scattergatherfunc(
                 res = update_sg_zero_sm_exec(
                     sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
                     capture_round_n, rank, num_local_ranks, num_ranks, dev_comm,
-                    active.get(), cur_ctx, mparam);
+                    active.get(), cur_ctx, mparam, host_cord);
             }
             if (res != CUDA_SUCCESS) {
                 {
@@ -1445,13 +1632,19 @@ void scattergatherfunc(
                 execute_sg_zero_sm_direct(
                     sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                     capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                    stream, c1_stream, c2_stream);
+                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
                 return;
             }
         }
     }
 
-    if (!sched.is_single_node) {
+    if (use_host_cord) {
+        host_cord->enqueue_sg_op(SgHostOp{base_gslot, sched.send_times, sched.last_slot_bytes});
+        if (num_local_ranks > 1) {
+            CUCHECK(cuGraphLaunch(active->host_sync_exec, static_cast<CUstream>(host_sync_stream)));
+            CUCHECK(cuGraphLaunch(active->c2_ack_relay_exec, static_cast<CUstream>(c2_ack_relay_stream)));
+        }
+    } else if (!sched.is_single_node) {
         CUCHECK(cuGraphLaunch(active->cord_exec, static_cast<CUstream>(stream)));
     }
     CUCHECK(cuGraphLaunch(active->c1_exec, static_cast<CUstream>(c1_stream)));

@@ -380,7 +380,7 @@ def _write_full_stubs(stub: Path, with_ibverbs: bool):
             "struct ibv_mr { uint32_t lkey; uint32_t rkey; };\n"
             "struct ibv_device_attr {\n"
             "  uint8_t phys_port_cnt; int max_qp_wr; int max_cqe;\n"
-            "  int max_qp_rd_atomic; enum ibv_atomic_cap atomic_cap;\n"
+            "  int max_qp_rd_atom; enum ibv_atomic_cap atomic_cap;\n"
             "};\n"
             "struct ibv_port_attr { enum ibv_port_state state; enum ibv_mtu active_mtu; int gid_tbl_len; uint16_t lid; uint8_t link_layer; };\n"
             "struct ibv_global_route { union ibv_gid dgid; uint32_t flow_label; uint8_t sgid_index; uint8_t hop_limit; uint8_t traffic_class; };\n"

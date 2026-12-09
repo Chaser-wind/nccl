@@ -1059,7 +1059,7 @@ bool IbVerbsTransport::init_device(int cuda_device_id) {
             c.max_qp_wr = (dev_attr.max_qp_wr > 0)
                 ? std::min(kDefaultMaxSendWr, dev_attr.max_qp_wr)
                 : kDefaultMaxSendWr;
-            c.max_qp_rd_atomic = std::min<int>(std::max<int>(dev_attr.max_qp_rd_atomic, 1), 16);
+            c.max_qp_rd_atomic = std::min<int>(std::max<int>(dev_attr.max_qp_rd_atom, 1), 16);
             c.max_cqe = dev_attr.max_cqe;
             candidates.push_back(std::move(c));
         }

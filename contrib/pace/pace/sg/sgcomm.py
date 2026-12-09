@@ -30,7 +30,7 @@ class SGComm(BaseComm):
         )
 
     @staticmethod
-    def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: int = 32) -> CommConfig:
+    def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: Optional[int] = None) -> CommConfig:
         """
         Recommended data-ring configs, tuned per GPU, node count, and SM budget.
 
@@ -38,11 +38,11 @@ class SGComm(BaseComm):
           0-SM (num_sms == 0):
               Intranode: unroll=1024 (16 MiB/slot), nvl_ring=2, rdma_ring=0, num_sms=0.
               Multinode: unroll=256  (4 MiB/slot),  nvl_ring=4, rdma_ring=4, num_sms=0.
-          SM-resident (num_sms > 0):
+          SM-resident (num_sms > 0 or None):
               Multinode (any GPU):
-                  unroll=16, nvl_ring=4, rdma_ring=4, num_sms=num_sms.
-              Intranode (H100 sm_90): unroll=4, nvl_ring=4, rdma_ring=2, num_sms=num_sms.
-              Intranode (B300 sm_100+): unroll=16, nvl_ring=4, rdma_ring=2, num_sms=num_sms.
+                  unroll=16, nvl_ring=4, rdma_ring=4, num_sms=num_sms (default 32).
+              Intranode (H/B/R >=96 SMs): num_sms defaults to 64 (unroll=8/16).
+              Intranode (other / sm_120): num_sms defaults to 32.
         """
         is_multinode = (num_local_ranks != num_ranks)
         if num_sms == 0:
@@ -51,20 +51,28 @@ class SGComm(BaseComm):
             return CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
 
         if is_multinode:
-            return CommConfig(16, 4, 4, num_sms)
+            sms = 32 if num_sms is None else num_sms
+            return CommConfig(16, 4, 4, sms)
 
         # Detect GPU type via compute capability (sm_90 = H100, sm_100+ = Blackwell).
         # Fallback to H100 values if detection fails (e.g. no CUDA context yet).
         try:
             props = torch.cuda.get_device_properties(0)
             cc_major = props.major
+            sm_count = getattr(props, "multi_processor_count", 0)
         except Exception:
             cc_major = 9  # Assume H100.
+            sm_count = 0
         is_blackwell = cc_major >= 10
+        if num_sms is None:
+            sms = 64 if (cc_major >= 9 and cc_major != 12 and sm_count >= 96) else 32
+        else:
+            sms = num_sms
 
         if is_blackwell:
-            return CommConfig(16, 4, 2, num_sms)
-        return CommConfig(4, 4, 2, num_sms)
+            unroll = 8 if sms >= 64 else 16
+            return CommConfig(unroll, 4, 2, sms)
+        return CommConfig(4, 4, 2, sms)
 
     def scatter_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], scatter_dim = 0, gather_dim = 1, out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):
         """

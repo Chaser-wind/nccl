@@ -21,6 +21,9 @@
 #ifndef PACE_SG_UNROLL_FACTOR
 #define PACE_SG_UNROLL_FACTOR 2
 #endif
+#ifndef PACE_SG_LOG_Z
+#define PACE_SG_LOG_Z 0
+#endif
 
 namespace pace_sg_mn {
 
@@ -29,6 +32,7 @@ constexpr bool kSingleNode = (PACE_SG_SINGLE_NODE != 0);
 constexpr int kFlat = PACE_SG_FLAT;
 constexpr int kScatterDim = PACE_SG_SCATTER_DIM;
 constexpr int kUnrollFactor = PACE_SG_UNROLL_FACTOR;
+constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);
 
 }  // namespace pace_sg_mn
 
@@ -62,7 +66,6 @@ pace_sg_thread_multinode_kernel(
     const uint32_t sm_id = blockIdx.x, num_sms = gridDim.x;
     constexpr bool kSrcFlat = (kFlat & 1) != 0;
     constexpr bool kDstFlat = (kFlat & 2) != 0;
-    constexpr bool kLogZ = false;
 
     __shared__ int prefix_f4[SG_MAX_TENSORS];
     __shared__ int tensor_f4[SG_MAX_TENSORS];

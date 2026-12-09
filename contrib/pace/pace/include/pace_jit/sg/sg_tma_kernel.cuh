@@ -16,7 +16,7 @@
 #define PACE_SG_TMA_MODE 0
 #endif
 #ifndef PACE_SG_TMA_FLAT_STAGES
-#define PACE_SG_TMA_FLAT_STAGES 5
+#define PACE_SG_TMA_FLAT_STAGES 6
 #endif
 
 namespace pace_sg_tma {
@@ -26,8 +26,6 @@ constexpr int kScatterDim = PACE_SG_TMA_SCATTER_DIM;
 constexpr int kMode = PACE_SG_TMA_MODE;
 constexpr int kFlatStages = PACE_SG_TMA_FLAT_STAGES;
 constexpr int kChunkBytes = 16384;
-constexpr int kTransStages = 2;
-constexpr int kTransStageMaxBytes = 32768;
 constexpr int kMetaPadBytes = 1024;
 constexpr int kPackThreads = 128;
 constexpr int kNumThreads = (kMode == 0) ? 128 : 256;
@@ -41,29 +39,6 @@ static_assert(kFlatStages >= 2, "PACE_SG_TMA_FLAT_STAGES must be >= 2");
 
 __device__ __forceinline__ void tma_global_fence() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
-}
-
-struct alignas(8) TransMeta {
-    uint64_t in_empty[kTransStages];
-    uint64_t in_full[kTransStages];
-    uint64_t out_empty[kTransStages];
-    uint64_t out_full[kTransStages];
-};
-
-__device__ __forceinline__ void trans_meta_init(TransMeta& m) {
-    #pragma unroll
-    for (int s = 0; s < kTransStages; ++s) {
-        mbarrier_init(&m.in_empty[s], 1);
-        mbarrier_init(&m.in_full[s], 1);
-        mbarrier_init(&m.out_empty[s], 1);
-        mbarrier_init(&m.out_full[s], 1);
-    }
-    fence_barrier_init();
-    #pragma unroll
-    for (int s = 0; s < kTransStages; ++s) {
-        mbarrier_arrive(&m.in_empty[s]);
-        mbarrier_arrive(&m.out_empty[s]);
-    }
 }
 
 __device__ __forceinline__ void wait_sig_geq(
@@ -130,6 +105,157 @@ __device__ __forceinline__ void emit_direct_chunks(
                 in_row = 0;
                 ++row;
             }
+        }
+    }
+}
+
+// Vectorized self-copy for a single warp (32 threads) covering rows [row_start, row_end).
+// Runs in parallel with NVLink TMA warps from t = 0 so self-copy latency is completely hidden.
+template <int kSdim, typename VecT>
+__device__ __forceinline__ void self_copy_warp(
+    const uint8_t* in_ptr,
+    uint8_t* out_ptr,
+    size_t num_rows,
+    size_t row_start,
+    size_t sm_rows,
+    size_t row_bytes,
+    int local_rank,
+    int lane_id) {
+    constexpr int kVecShift = (sizeof(VecT) == 32) ? 5 : 4;
+    const size_t z_vec = row_bytes >> kVecShift;
+    const size_t total_vec = sm_rows * z_vec;
+    if (total_vec == 0) return;
+
+    const bool z_pow2 = (z_vec & (z_vec - 1)) == 0;
+    const int z_log2 = z_pow2 ? (__ffsll(static_cast<long long>(z_vec)) - 1) : 0;
+    const size_t z_mask = z_vec - 1;
+
+    const VecT* in_v = reinterpret_cast<const VecT*>(in_ptr);
+    VecT* out_v = reinterpret_cast<VecT*>(out_ptr);
+
+    if constexpr (kSdim == 0) {
+        // s0g1: flat src -> strided dst
+        const VecT* flat_src = in_v + (static_cast<size_t>(local_rank) * num_rows + row_start) * z_vec;
+        auto ld_fn = [&](const size_t idx) -> VecT { return ld_nc_global(flat_src + idx); };
+        if (z_pow2) {
+            auto st_fn = [&](const size_t idx, const VecT& v) {
+                const size_t r = row_start + (idx >> z_log2);
+                const size_t c = idx & z_mask;
+                st_na_global(out_v + ((r * static_cast<size_t>(kNlr) + static_cast<size_t>(local_rank)) << z_log2) + c, v);
+            };
+            UNROLLED_WARP_COPY(4, lane_id, static_cast<int>(total_vec), static_cast<size_t>(0), static_cast<size_t>(0), ld_fn, st_fn);
+        } else {
+            auto st_fn = [&](const size_t idx, const VecT& v) {
+                const size_t r_off = idx / z_vec;
+                const size_t c = idx - r_off * z_vec;
+                const size_t r = row_start + r_off;
+                st_na_global(out_v + (r * static_cast<size_t>(kNlr) + static_cast<size_t>(local_rank)) * z_vec + c, v);
+            };
+            UNROLLED_WARP_COPY(4, lane_id, static_cast<int>(total_vec), static_cast<size_t>(0), static_cast<size_t>(0), ld_fn, st_fn);
+        }
+    } else {
+        // s1g0: strided src -> flat dst
+        VecT* flat_dst = out_v + (static_cast<size_t>(local_rank) * num_rows + row_start) * z_vec;
+        auto st_fn = [&](const size_t idx, const VecT& v) { st_na_global(flat_dst + idx, v); };
+        if (z_pow2) {
+            auto ld_fn = [&](const size_t idx) -> VecT {
+                const size_t r = row_start + (idx >> z_log2);
+                const size_t c = idx & z_mask;
+                return ld_nc_global(in_v + ((r * static_cast<size_t>(kNlr) + static_cast<size_t>(local_rank)) << z_log2) + c);
+            };
+            UNROLLED_WARP_COPY(4, lane_id, static_cast<int>(total_vec), static_cast<size_t>(0), static_cast<size_t>(0), ld_fn, st_fn);
+        } else {
+            auto ld_fn = [&](const size_t idx) -> VecT {
+                const size_t r_off = idx / z_vec;
+                const size_t c = idx - r_off * z_vec;
+                const size_t r = row_start + r_off;
+                return ld_nc_global(in_v + (r * static_cast<size_t>(kNlr) + static_cast<size_t>(local_rank)) * z_vec + c);
+            };
+            UNROLLED_WARP_COPY(4, lane_id, static_cast<int>(total_vec), static_cast<size_t>(0), static_cast<size_t>(0), ld_fn, st_fn);
+        }
+    }
+}
+
+// Scatter 16 KB (or tail) smem chunk to strided out_ptr for s0g1 Recv Unpack Group (128 threads).
+template <typename VecT>
+__device__ __forceinline__ void unpack_smem_to_strided_out(
+    const uint8_t* smem_stage,
+    uint8_t* out_ptr,
+    size_t r0,
+    size_t off,
+    int step,
+    size_t row_bytes,
+    int src_peer,
+    int pack_tid) {
+    constexpr int kVecShift = (sizeof(VecT) == 32) ? 5 : 4;
+    const size_t z_vec = row_bytes >> kVecShift;
+    const int n_vec = step >> kVecShift;
+    const size_t base_vec = off >> kVecShift;
+    const bool z_pow2 = (z_vec & (z_vec - 1)) == 0;
+    const int z_log2 = z_pow2 ? (__ffsll(static_cast<long long>(z_vec)) - 1) : 0;
+    const size_t z_mask = z_vec - 1;
+
+    const VecT* src_s = reinterpret_cast<const VecT*>(smem_stage);
+    VecT* out_v = reinterpret_cast<VecT*>(out_ptr);
+
+    if (z_pow2) {
+        #pragma unroll 4
+        for (int idx = pack_tid; idx < n_vec; idx += kPackThreads) {
+            const size_t b = base_vec + static_cast<size_t>(idx);
+            const size_t r = r0 + (b >> z_log2);
+            const size_t c = b & z_mask;
+            st_na_global(out_v + ((r * static_cast<size_t>(kNlr) + static_cast<size_t>(src_peer)) << z_log2) + c, src_s[idx]);
+        }
+    } else {
+        #pragma unroll 4
+        for (int idx = pack_tid; idx < n_vec; idx += kPackThreads) {
+            const size_t b = base_vec + static_cast<size_t>(idx);
+            const size_t r_off = b / z_vec;
+            const size_t c = b - r_off * z_vec;
+            const size_t r = r0 + r_off;
+            st_na_global(out_v + (r * static_cast<size_t>(kNlr) + static_cast<size_t>(src_peer)) * z_vec + c, src_s[idx]);
+        }
+    }
+}
+
+// Gather strided in_ptr into contiguous 16 KB (or tail) smem chunk for s1g0 Send Pack Group (128 threads).
+template <typename VecT>
+__device__ __forceinline__ void pack_strided_in_to_smem(
+    const uint8_t* in_ptr,
+    uint8_t* smem_stage,
+    size_t r0,
+    size_t off,
+    int step,
+    size_t row_bytes,
+    int dst_peer,
+    int pack_tid) {
+    constexpr int kVecShift = (sizeof(VecT) == 32) ? 5 : 4;
+    const size_t z_vec = row_bytes >> kVecShift;
+    const int n_vec = step >> kVecShift;
+    const size_t base_vec = off >> kVecShift;
+    const bool z_pow2 = (z_vec & (z_vec - 1)) == 0;
+    const int z_log2 = z_pow2 ? (__ffsll(static_cast<long long>(z_vec)) - 1) : 0;
+    const size_t z_mask = z_vec - 1;
+
+    const VecT* in_v = reinterpret_cast<const VecT*>(in_ptr);
+    VecT* dst_s = reinterpret_cast<VecT*>(smem_stage);
+
+    if (z_pow2) {
+        #pragma unroll 4
+        for (int idx = pack_tid; idx < n_vec; idx += kPackThreads) {
+            const size_t b = base_vec + static_cast<size_t>(idx);
+            const size_t r = r0 + (b >> z_log2);
+            const size_t c = b & z_mask;
+            dst_s[idx] = ld_nc_global(in_v + ((r * static_cast<size_t>(kNlr) + static_cast<size_t>(dst_peer)) << z_log2) + c);
+        }
+    } else {
+        #pragma unroll 4
+        for (int idx = pack_tid; idx < n_vec; idx += kPackThreads) {
+            const size_t b = base_vec + static_cast<size_t>(idx);
+            const size_t r_off = b / z_vec;
+            const size_t c = b - r_off * z_vec;
+            const size_t r = r0 + r_off;
+            dst_s[idx] = ld_nc_global(in_v + (r * static_cast<size_t>(kNlr) + static_cast<size_t>(dst_peer)) * z_vec + c);
         }
     }
 }
@@ -202,6 +328,19 @@ pace_sg_tma_kernel(
                static_cast<size_t>(src_local) * slot_bytes;
     };
 
+    // Unified dual N-stage 16 KB TMA ring layout (96 KB send + 96 KB recv = 192 KB for N=6).
+    auto& send_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kFlatStages>*>(dyn_smem);
+    auto& recv_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kFlatStages>*>(
+        dyn_smem + align_up(sizeof(pace_jit::TmaRingMeta<kFlatStages>), static_cast<size_t>(64)));
+    uint8_t* send_smem = dyn_smem + kMetaPadBytes;
+    uint8_t* recv_smem = send_smem + static_cast<size_t>(kFlatStages) * kChunkBytes;
+
+    if (threadIdx.x == 0) {
+        pace_jit::tma_ring_init(send_meta);
+        pace_jit::tma_ring_init(recv_meta);
+    }
+    __syncthreads();
+
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
 
@@ -216,23 +355,10 @@ pace_sg_tma_kernel(
         const size_t sm_bytes = sm_byte_end - sm_byte_start;
         const int seg_batch = (sm_bytes > 0) ? static_cast<int>(ceil_div(sm_bytes, slot_bytes)) : 0;
 
-        auto& send_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kFlatStages>*>(dyn_smem);
-        auto& recv_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kFlatStages>*>(
-            dyn_smem + align_up(sizeof(pace_jit::TmaRingMeta<kFlatStages>), static_cast<size_t>(64)));
-        uint8_t* send_smem = dyn_smem + kMetaPadBytes;
-        uint8_t* recv_smem = send_smem + static_cast<size_t>(kFlatStages) * kChunkBytes;
-
-        if (threadIdx.x == 0) {
-            pace_jit::tma_ring_init(send_meta);
-            pace_jit::tma_ring_init(recv_meta);
-        }
-        __syncthreads();
-
         constexpr bool kSrcFlat = (kScatterDim == 0);
         constexpr bool kDstFlat = (kScatterDim == 1);
 
         if (warp_id == 0) {
-            // Send Load Warp: local in_ptr -> send_smem for remote peers.
             if (lane_id == 0) {
                 uint32_t send_iter = 0;
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
@@ -250,43 +376,59 @@ pace_sg_tma_kernel(
                 }
             }
         } else if (warp_id == 1) {
-            // Send Store Warp: send_smem -> peer_send_st_ptr(gslot, dst_peer) + c1_done.
             if (lane_id == 0) {
                 uint32_t send_iter = 0;
+                const bool per_peer_drain = (seg_batch <= 1);
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t slot_off = sm_byte_start + static_cast<size_t>(slot_idx) * slot_bytes;
                     const size_t slot_len = (slot_bytes < sm_byte_end - slot_off) ? slot_bytes : (sm_byte_end - slot_off);
+                    if (!per_peer_drain && slot_idx >= R) {
+                        for (int p = 0; p < kNlr - 1; ++p) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                         rank, sm_id, dst_peer, "m0_c1_picked");
+                        }
+                    }
+                    const uint32_t slot_base_iter = send_iter;
+                    uint32_t slot_local_iter = 0;
                     for (int p = 0; p < kNlr - 1; ++p) {
                         const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                        if (slot_idx >= R) {
+                        if (per_peer_drain && slot_idx >= R) {
                             wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
                                          rank, sm_id, dst_peer, "m0_c1_picked");
                         }
                         uint8_t* dst_base = peer_send_st_ptr(gslot, dst_peer);
-                        const uint32_t base_iter = send_iter;
-                        uint32_t local_iter = 0;
+                        const uint32_t peer_base_iter = send_iter;
+                        uint32_t peer_local_iter = 0;
                         emit_direct_chunks<kSrcFlat>(
                             dst_peer, slot_off, slot_len, total_bytes, row_bytes, in_ptr,
                             [&](const uint8_t*, size_t buf_off, int step) {
+                                const uint32_t loc = per_peer_drain ? peer_local_iter++ : slot_local_iter++;
                                 pace_jit::tma_ring_store_chunk<kFlatStages, 1>(
                                     send_meta, send_smem, kChunkBytes, dst_base + buf_off, step,
-                                    send_iter++, local_iter++);
+                                    send_iter++, loc);
                             });
-                        drain_store_ring_and_fence<kFlatStages, 1>(send_meta, base_iter, local_iter);
-                        st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                        if (per_peer_drain) {
+                            drain_store_ring_and_fence<kFlatStages, 1>(send_meta, peer_base_iter, peer_local_iter);
+                            st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                        }
+                    }
+                    if (!per_peer_drain) {
+                        drain_store_ring_and_fence<kFlatStages, 1>(send_meta, slot_base_iter, slot_local_iter);
+                        for (int p = 0; p < kNlr - 1; ++p) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                        }
                     }
                 }
             }
         } else if (warp_id == 2) {
-            // Recv Load Warp: self in_ptr + peers' my_send_ld_ptr -> recv_smem.
             if (lane_id == 0) {
                 uint32_t recv_iter = 0;
-                // Copy self first (immediately ready, hides slot-0 NVLink latency!).
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t slot_off = sm_byte_start + static_cast<size_t>(slot_idx) * slot_bytes;
                     const size_t slot_len = (slot_bytes < sm_byte_end - slot_off) ? slot_bytes : (sm_byte_end - slot_off);
-                    // Walk on the non-flat side so src and dst chunks align identically.
                     emit_direct_chunks<false>(
                         local_rank, slot_off, slot_len, total_bytes, row_bytes, in_ptr,
                         [&](const uint8_t* nonflat_ptr, size_t buf_off, int step) {
@@ -297,7 +439,6 @@ pace_sg_tma_kernel(
                                 recv_meta, recv_smem, kChunkBytes, src, step, recv_iter++);
                         });
                 }
-                // Drain remote peers per slot.
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t slot_off = sm_byte_start + static_cast<size_t>(slot_idx) * slot_bytes;
@@ -317,10 +458,8 @@ pace_sg_tma_kernel(
                 }
             }
         } else if (warp_id == 3) {
-            // Recv Store Warp: recv_smem -> out_ptr (continuous pipeline) + c2_ack.
             if (lane_id == 0) {
                 uint32_t recv_iter = 0;
-                // Self copy stores.
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t slot_off = sm_byte_start + static_cast<size_t>(slot_idx) * slot_bytes;
                     const size_t slot_len = (slot_bytes < sm_byte_end - slot_off) ? slot_bytes : (sm_byte_end - slot_off);
@@ -335,7 +474,6 @@ pace_sg_tma_kernel(
                             ++recv_iter;
                         });
                 }
-                // Remote peers stores + early c2_ack as soon as last chunk of peer lands in smem.
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t slot_off = sm_byte_start + static_cast<size_t>(slot_idx) * slot_bytes;
@@ -350,7 +488,6 @@ pace_sg_tma_kernel(
                                     recv_meta, recv_smem, kChunkBytes, dst, step, recv_iter, recv_iter);
                                 ++recv_iter;
                             });
-                        // Every chunk of src_peer in this slot has finished TMA load into smem.
                         tma_global_fence();
                         st_release_sys_global(c2_ack_st_ptr(src_peer), gslot + 1);
                     }
@@ -367,36 +504,26 @@ pace_sg_tma_kernel(
             st_na_global(c1_gstart_ptr(), gstart_id + static_cast<uint64_t>(seg_batch));
         }
     } else {
-        // ===== Mode 1: Small-Z Transpose 1D TMA (row_bytes < 16 KB, kNlr * row_bytes <= 32 KB) =====
+        // ===== Mode 1: Hybrid Direct-Smem + 16 KB TMA (row_bytes < 16 KB, N=6 deep rings) =====
+        // Every NVLink & peer-buffer TMA transfer is a full 16 KB chunk with N=6 ring depth;
+        // the strided local-HBM side uses 128-thread vectorized float8/float4 directly to/from smem;
+        // a dedicated Self-Copy Warp overlaps local self-copy from t=0 with zero interference.
         size_t row_start = 0, row_end = 0;
         get_work_range(num_rows, static_cast<int>(num_sms), static_cast<int>(sm_id), row_start, row_end);
         const size_t sm_rows = row_end - row_start;
         const size_t slot_rows = slot_bytes / row_bytes;
         const int seg_batch = (sm_rows > 0) ? static_cast<int>(ceil_div(sm_rows, slot_rows)) : 0;
-        const size_t row_group = static_cast<size_t>(kTransStageMaxBytes) / (static_cast<size_t>(kNlr) * row_bytes);
 
-        auto& flat_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kFlatStages>*>(dyn_smem);
-        auto& trans_meta = *reinterpret_cast<TransMeta*>(
-            dyn_smem + align_up(sizeof(pace_jit::TmaRingMeta<kFlatStages>), static_cast<size_t>(64)));
-        uint8_t* flat_smem = dyn_smem + kMetaPadBytes;
-        uint8_t* trans_in_base = flat_smem + static_cast<size_t>(kFlatStages) * kChunkBytes;
-        uint8_t* trans_out_base = trans_in_base + static_cast<size_t>(kTransStages) * kTransStageMaxBytes;
-
-        if (threadIdx.x == 0) {
-            pace_jit::tma_ring_init(flat_meta);
-            trans_meta_init(trans_meta);
-        }
-        __syncthreads();
-
-        const int Z_f4 = static_cast<int>(row_bytes >> 4);
-        const bool z_pow2 = (Z_f4 & (Z_f4 - 1)) == 0;
-        const int z_log2 = z_pow2 ? (__ffs(Z_f4) - 1) : 0;
-        const int z_mask = Z_f4 - 1;
+        const bool aligned_32 =
+            ((row_bytes & 31) == 0) &&
+            ((reinterpret_cast<uintptr_t>(in_ptr) & 31) == 0) &&
+            ((reinterpret_cast<uintptr_t>(out_ptr) & 31) == 0);
 
         if constexpr (kScatterDim == 0) {
-            // ----- s0g1: Flat Send (16 KB TMA ring) + Transpose Recv (per-peer load -> smem interleave -> 32 KB TMA store) -----
+            // ----- s0g1: Flat 16 KB TMA Send (Warps 0,1) + Independent 16 KB TMA Recv (Warp 2)
+            //             + Vectorized Unpack (Warps 4..7) + Dedicated Self-Copy (Warp 3) -----
             if (warp_id == 0) {
-                // Send Load Warp (FLAT)
+                // Send Load Warp (FLAT 16 KB TMA load in_ptr -> send_smem)
                 if (lane_id == 0) {
                     uint32_t send_iter = 0;
                     for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
@@ -410,251 +537,209 @@ pace_sg_tma_kernel(
                                 const int step = static_cast<int>(
                                     (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
                                 pace_jit::tma_ring_load_chunk<kFlatStages>(
-                                    flat_meta, flat_smem, kChunkBytes, src_base + off, step, send_iter++);
+                                    send_meta, send_smem, kChunkBytes, src_base + off, step, send_iter++);
                             }
                         }
                     }
                 }
             } else if (warp_id == 1) {
-                // Send Store Warp (FLAT -> NVL peer send buf)
+                // Send Store Warp (FLAT 16 KB TMA store send_smem -> peer_send_st_ptr)
                 if (lane_id == 0) {
                     uint32_t send_iter = 0;
+                    const bool per_peer_drain = (seg_batch <= 1);
+                    for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                        const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                        const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
+                        const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
+                        const size_t bytes = nr * row_bytes;
+                        if (!per_peer_drain && slot_idx >= R) {
+                            for (int p = 0; p < kNlr - 1; ++p) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                             rank, sm_id, dst_peer, "s0g1_c1_picked");
+                            }
+                        }
+                        const uint32_t slot_base_iter = send_iter;
+                        uint32_t slot_local_iter = 0;
+                        for (int p = 0; p < kNlr - 1; ++p) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            if (per_peer_drain && slot_idx >= R) {
+                                wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                             rank, sm_id, dst_peer, "s0g1_c1_picked");
+                            }
+                            uint8_t* dst_base = peer_send_st_ptr(gslot, dst_peer);
+                            const uint32_t peer_base_iter = send_iter;
+                            uint32_t peer_local_iter = 0;
+                            for (size_t off = 0; off < bytes; off += kChunkBytes) {
+                                const int step = static_cast<int>(
+                                    (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
+                                const uint32_t loc = per_peer_drain ? peer_local_iter++ : slot_local_iter++;
+                                pace_jit::tma_ring_store_chunk<kFlatStages, 1>(
+                                    send_meta, send_smem, kChunkBytes, dst_base + off, step,
+                                    send_iter++, loc);
+                            }
+                            if (per_peer_drain) {
+                                drain_store_ring_and_fence<kFlatStages, 1>(send_meta, peer_base_iter, peer_local_iter);
+                                st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                            }
+                        }
+                        if (!per_peer_drain) {
+                            drain_store_ring_and_fence<kFlatStages, 1>(send_meta, slot_base_iter, slot_local_iter);
+                            for (int p = 0; p < kNlr - 1; ++p) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                            }
+                        }
+                    }
+                }
+            } else if (warp_id == 2) {
+                // Recv Load Warp: poll EACH peer independently -> 16 KB TMA load into recv_smem.
+                if (lane_id == 0) {
+                    uint32_t recv_iter = 0;
                     for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                         const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                         const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
                         const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
                         const size_t bytes = nr * row_bytes;
                         for (int p = 0; p < kNlr - 1; ++p) {
-                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                            if (slot_idx >= R) {
-                                wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
-                                             rank, sm_id, dst_peer, "s0g1_c1_picked");
-                            }
-                            uint8_t* dst_base = peer_send_st_ptr(gslot, dst_peer);
-                            const uint32_t base_iter = send_iter;
-                            uint32_t local_iter = 0;
+                            const int src_peer = (local_rank + kNlr - 1 - ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            wait_sig_geq(c2_got_ld_ptr(src_peer), gslot + 1, rank, sm_id, src_peer, "s0g1_c2_got");
+                            tma_global_fence();
+                            const uint8_t* src_base = my_send_ld_ptr(gslot, src_peer);
                             for (size_t off = 0; off < bytes; off += kChunkBytes) {
                                 const int step = static_cast<int>(
                                     (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
-                                pace_jit::tma_ring_store_chunk<kFlatStages, 1>(
-                                    flat_meta, flat_smem, kChunkBytes, dst_base + off, step,
-                                    send_iter++, local_iter++);
-                            }
-                            drain_store_ring_and_fence<kFlatStages, 1>(flat_meta, base_iter, local_iter);
-                            st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
-                        }
-                    }
-                }
-            } else if (warp_id == 2) {
-                // Recv Load Warp: wait c2_got, TMA load each peer + self into trans_in[s], then c2_ack.
-                if (lane_id == 0) {
-                    uint32_t iter = 0;
-                    for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                        const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
-                        const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
-                        const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                        for (int p = 0; p < kNlr; ++p) {
-                            if (p == local_rank) continue;
-                            wait_sig_geq(c2_got_ld_ptr(p), gslot + 1, rank, sm_id, p, "s0g1_c2_got");
-                        }
-                        tma_global_fence();
-
-                        uint32_t slot_batches = 0;
-                        for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                            const size_t b_nr = (row_group < nr - b_row) ? row_group : (nr - b_row);
-                            const int peer_bytes = static_cast<int>(b_nr * row_bytes);
-                            const uint32_t s = iter & 1u;
-                            const uint32_t phase = (iter >> 1) & 1u;
-                            mbarrier_wait_parity(&trans_meta.in_empty[s], phase);
-                            mbarrier_arrive_and_expect_tx(&trans_meta.in_full[s], peer_bytes * kNlr);
-                            uint8_t* stage_in = trans_in_base + static_cast<size_t>(s) * kTransStageMaxBytes;
-                            #pragma unroll
-                            for (int p = 0; p < kNlr; ++p) {
-                                const uint8_t* src_p = (p == local_rank)
-                                    ? (in_ptr + (static_cast<size_t>(local_rank) * num_rows + r0 + b_row) * row_bytes)
-                                    : (my_send_ld_ptr(gslot, p) + b_row * row_bytes);
-                                tma_load_1d(stage_in + static_cast<size_t>(p) * peer_bytes, src_p,
-                                            &trans_meta.in_full[s], peer_bytes);
-                            }
-                            ++iter;
-                            ++slot_batches;
-                        }
-                        // Ensure all TMA loads from my_send_ld_ptr for this slot completed before c2_ack.
-                        if (slot_batches >= 2) {
-                            const uint32_t prev = iter - 2;
-                            mbarrier_wait_parity(&trans_meta.in_full[prev & 1u], (prev >> 1) & 1u);
-                        }
-                        if (slot_batches >= 1) {
-                            const uint32_t last = iter - 1;
-                            mbarrier_wait_parity(&trans_meta.in_full[last & 1u], (last >> 1) & 1u);
-                        }
-                        tma_global_fence();
-                        #pragma unroll
-                        for (int p = 0; p < kNlr; ++p) {
-                            if (p != local_rank) {
-                                st_release_sys_global(c2_ack_st_ptr(p), gslot + 1);
+                                pace_jit::tma_ring_load_chunk<kFlatStages>(
+                                    recv_meta, recv_smem, kChunkBytes, src_base + off, step, recv_iter++);
                             }
                         }
                     }
                 }
             } else if (warp_id == 3) {
-                // Recv Store Warp: coalesced 1D TMA store trans_out[s] -> out_ptr.
-                if (lane_id == 0) {
-                    uint32_t iter = 0;
-                    for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                        const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
-                        const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                        for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                            const size_t b_nr = (row_group < nr - b_row) ? row_group : (nr - b_row);
-                            const int out_bytes = static_cast<int>(b_nr * static_cast<size_t>(kNlr) * row_bytes);
-                            const uint32_t s = iter & 1u;
-                            const uint32_t phase = (iter >> 1) & 1u;
-                            mbarrier_wait_parity(&trans_meta.out_full[s], phase);
-                            const uint8_t* stage_out = trans_out_base + static_cast<size_t>(s) * kTransStageMaxBytes;
-                            uint8_t* dst = out_ptr + (r0 + b_row) * static_cast<size_t>(kNlr) * row_bytes;
-                            tma_store_1d<true>(stage_out, dst, out_bytes);
-                            tma_store_wait<1>();
-                            if (iter >= 1) {
-                                mbarrier_arrive(&trans_meta.out_empty[(iter - 1) & 1u]);
-                            }
-                            ++iter;
-                        }
+                // Dedicated Self-Copy Warp: flat in_ptr[local_rank] -> strided out_ptr[local_rank].
+                if constexpr (SG_F8_ARCH_SUPPORTED) {
+                    if (aligned_32) {
+                        self_copy_warp<0, float8>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
+                    } else {
+                        self_copy_warp<0, float4>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
                     }
-                    if (iter > 0) {
-                        tma_store_wait_complete<0>();
-                        tma_global_fence();
-                    }
+                } else {
+                    self_copy_warp<0, float4>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
                 }
             } else {
-                // Warps 4..7 (128 threads): Smem Interleave [p][r][z] -> [r][p][z].
+                // Warps 4..7 (128 threads): Unpack 16 KB recv_smem chunks -> strided out_ptr + early c2_ack.
                 const int pack_tid = threadIdx.x - 128;
-                uint32_t iter = 0;
+                uint32_t recv_iter = 0;
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
                     const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                    for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                        const int b_nr = static_cast<int>((row_group < nr - b_row) ? row_group : (nr - b_row));
-                        const uint32_t s = iter & 1u;
-                        const uint32_t phase = (iter >> 1) & 1u;
-                        if (pack_tid == 0) {
-                            mbarrier_wait_parity(&trans_meta.in_full[s], phase);
-                            mbarrier_wait_parity(&trans_meta.out_empty[s], phase);
-                        }
-                        WG_BAR_SYNC(1, kPackThreads);
+                    const size_t bytes = nr * row_bytes;
+                    for (int p = 0; p < kNlr - 1; ++p) {
+                        const int src_peer = (local_rank + kNlr - 1 - ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                        for (size_t off = 0; off < bytes; off += kChunkBytes) {
+                            const int step = static_cast<int>(
+                                (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
+                            const uint32_t stage = recv_iter % static_cast<uint32_t>(kFlatStages);
+                            const uint32_t phase = (recv_iter / static_cast<uint32_t>(kFlatStages)) & 1u;
+                            if (pack_tid == 0) {
+                                mbarrier_wait_parity(&recv_meta.full[stage], phase);
+                                if (off + static_cast<size_t>(step) == bytes) {
+                                    // All chunks of src_peer in gslot finished TMA load into smem.
+                                    tma_global_fence();
+                                    st_release_sys_global(c2_ack_st_ptr(src_peer), gslot + 1);
+                                }
+                            }
+                            WG_BAR_SYNC(1, kPackThreads);
 
-                        const float4* src_f4 = reinterpret_cast<const float4*>(
-                            trans_in_base + static_cast<size_t>(s) * kTransStageMaxBytes);
-                        float4* dst_f4 = reinterpret_cast<float4*>(
-                            trans_out_base + static_cast<size_t>(s) * kTransStageMaxBytes);
-                        const int total_f4 = b_nr * kNlr * Z_f4;
-                        if (z_pow2) {
-                            for (int idx = pack_tid; idx < total_f4; idx += kPackThreads) {
-                                const int rp = idx >> z_log2;
-                                const int z = idx & z_mask;
-                                const int r = rp / kNlr;
-                                const int p = rp - r * kNlr;
-                                dst_f4[idx] = src_f4[((p * b_nr + r) << z_log2) + z];
+                            const uint8_t* stage_ptr = recv_smem + static_cast<size_t>(stage) * kChunkBytes;
+                            if constexpr (SG_F8_ARCH_SUPPORTED) {
+                                if (aligned_32 && ((step & 31) == 0)) {
+                                    unpack_smem_to_strided_out<float8>(
+                                        stage_ptr, out_ptr, r0, off, step, row_bytes, src_peer, pack_tid);
+                                } else {
+                                    unpack_smem_to_strided_out<float4>(
+                                        stage_ptr, out_ptr, r0, off, step, row_bytes, src_peer, pack_tid);
+                                }
+                            } else {
+                                unpack_smem_to_strided_out<float4>(
+                                    stage_ptr, out_ptr, r0, off, step, row_bytes, src_peer, pack_tid);
                             }
-                        } else {
-                            for (int idx = pack_tid; idx < total_f4; idx += kPackThreads) {
-                                const int rp = idx / Z_f4;
-                                const int z = idx - rp * Z_f4;
-                                const int r = rp / kNlr;
-                                const int p = rp - r * kNlr;
-                                dst_f4[idx] = src_f4[(p * b_nr + r) * Z_f4 + z];
+                            WG_BAR_SYNC(1, kPackThreads);
+                            if (pack_tid == 0) {
+                                mbarrier_arrive(&recv_meta.empty[stage]);
                             }
+                            ++recv_iter;
                         }
-                        tma_store_fence();
-                        WG_BAR_SYNC(1, kPackThreads);
-                        if (pack_tid == 0) {
-                            mbarrier_arrive(&trans_meta.in_empty[s]);
-                            mbarrier_arrive(&trans_meta.out_full[s]);
-                        }
-                        ++iter;
                     }
                 }
             }
         } else {
-            // ----- s1g0: Transpose Send (32 KB TMA load -> smem de-interleave -> per-peer TMA store) + Flat Recv (16 KB TMA ring) -----
+            // ----- s1g0: Dedicated Self-Copy (Warp 0) + Vectorized Pack (Warps 4..7)
+            //             + 16 KB TMA Send Store (Warp 1) + Flat 16 KB TMA Recv (Warps 2,3) -----
             if (warp_id == 0) {
-                // Send Load Warp: coalesced 1D TMA load in_ptr -> trans_in[s].
-                if (lane_id == 0) {
-                    uint32_t iter = 0;
-                    for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                        const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
-                        const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                        for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                            const size_t b_nr = (row_group < nr - b_row) ? row_group : (nr - b_row);
-                            const int in_bytes = static_cast<int>(b_nr * static_cast<size_t>(kNlr) * row_bytes);
-                            const uint32_t s = iter & 1u;
-                            const uint32_t phase = (iter >> 1) & 1u;
-                            mbarrier_wait_parity(&trans_meta.in_empty[s], phase);
-                            mbarrier_arrive_and_expect_tx(&trans_meta.in_full[s], in_bytes);
-                            uint8_t* stage_in = trans_in_base + static_cast<size_t>(s) * kTransStageMaxBytes;
-                            const uint8_t* src = in_ptr + (r0 + b_row) * static_cast<size_t>(kNlr) * row_bytes;
-                            tma_load_1d(stage_in, src, &trans_meta.in_full[s], in_bytes);
-                            ++iter;
-                        }
+                // Dedicated Self-Copy Warp: strided in_ptr[local_rank] -> flat out_ptr[local_rank].
+                if constexpr (SG_F8_ARCH_SUPPORTED) {
+                    if (aligned_32) {
+                        self_copy_warp<1, float8>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
+                    } else {
+                        self_copy_warp<1, float4>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
                     }
+                } else {
+                    self_copy_warp<1, float4>(in_ptr, out_ptr, num_rows, row_start, sm_rows, row_bytes, local_rank, lane_id);
                 }
             } else if (warp_id == 1) {
-                // Send Store Warp: per-peer TMA store trans_out[s] -> peer_send_st_ptr / self out_ptr + c1_done.
+                // Send Store Warp: 16 KB TMA store send_smem -> peer_send_st_ptr + c1_done.
                 if (lane_id == 0) {
-                    uint32_t iter = 0;
+                    uint32_t send_iter = 0;
+                    const bool per_peer_drain = (seg_batch <= 1);
                     for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                         const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                         const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
                         const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                        if (slot_idx >= R) {
-                            #pragma unroll
-                            for (int p = 0; p < kNlr; ++p) {
-                                if (p == local_rank) continue;
-                                wait_sig_geq(c1_picked_ld_ptr(p), gslot + 1 - static_cast<size_t>(R),
-                                             rank, sm_id, p, "s1g0_c1_picked");
+                        const size_t bytes = nr * row_bytes;
+                        if (!per_peer_drain && slot_idx >= R) {
+                            for (int p = 0; p < kNlr - 1; ++p) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                             rank, sm_id, dst_peer, "s1g0_c1_picked");
                             }
                         }
-                        uint32_t batch_local = 0;
-                        for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                            const size_t b_nr = (row_group < nr - b_row) ? row_group : (nr - b_row);
-                            const int peer_bytes = static_cast<int>(b_nr * row_bytes);
-                            const uint32_t s = iter & 1u;
-                            const uint32_t phase = (iter >> 1) & 1u;
-                            mbarrier_wait_parity(&trans_meta.out_full[s], phase);
-                            const uint8_t* stage_out = trans_out_base + static_cast<size_t>(s) * kTransStageMaxBytes;
-                            #pragma unroll
-                            for (int pp = 0; pp < kNlr; ++pp) {
-                                const int peer = (local_rank + pp + static_cast<int>(sm_id)) % kNlr;
-                                uint8_t* dst = (peer == local_rank)
-                                    ? (out_ptr + (static_cast<size_t>(local_rank) * num_rows + r0 + b_row) * row_bytes)
-                                    : (peer_send_st_ptr(gslot, peer) + b_row * row_bytes);
-                                if (pp == kNlr - 1) {
-                                    tma_store_1d<true>(stage_out + static_cast<size_t>(peer) * peer_bytes, dst, peer_bytes);
-                                } else {
-                                    tma_store_1d<false>(stage_out + static_cast<size_t>(peer) * peer_bytes, dst, peer_bytes);
-                                }
+                        const uint32_t slot_base_iter = send_iter;
+                        uint32_t slot_local_iter = 0;
+                        for (int p = 0; p < kNlr - 1; ++p) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            if (per_peer_drain && slot_idx >= R) {
+                                wait_sig_geq(c1_picked_ld_ptr(dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                             rank, sm_id, dst_peer, "s1g0_c1_picked");
                             }
-                            tma_store_wait<1>();
-                            if (batch_local >= 1) {
-                                mbarrier_arrive(&trans_meta.out_empty[(iter - 1) & 1u]);
+                            uint8_t* dst_base = peer_send_st_ptr(gslot, dst_peer);
+                            const uint32_t peer_base_iter = send_iter;
+                            uint32_t peer_local_iter = 0;
+                            for (size_t off = 0; off < bytes; off += kChunkBytes) {
+                                const int step = static_cast<int>(
+                                    (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
+                                const uint32_t loc = per_peer_drain ? peer_local_iter++ : slot_local_iter++;
+                                pace_jit::tma_ring_store_chunk<kFlatStages, 1>(
+                                    send_meta, send_smem, kChunkBytes, dst_base + off, step,
+                                    send_iter++, loc);
                             }
-                            ++iter;
-                            ++batch_local;
+                            if (per_peer_drain) {
+                                drain_store_ring_and_fence<kFlatStages, 1>(send_meta, peer_base_iter, peer_local_iter);
+                                st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
+                            }
                         }
-                        tma_store_wait_complete<0>();
-                        tma_global_fence();
-                        if (batch_local >= 1) {
-                            mbarrier_arrive(&trans_meta.out_empty[(iter - 1) & 1u]);
-                        }
-                        #pragma unroll
-                        for (int p = 0; p < kNlr; ++p) {
-                            if (p != local_rank) {
-                                st_release_sys_global(c1_done_st_ptr(p), gslot + 1);
+                        if (!per_peer_drain) {
+                            drain_store_ring_and_fence<kFlatStages, 1>(send_meta, slot_base_iter, slot_local_iter);
+                            for (int p = 0; p < kNlr - 1; ++p) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                st_release_sys_global(c1_done_st_ptr(dst_peer), gslot + 1);
                             }
                         }
                     }
                 }
             } else if (warp_id == 2) {
-                // Recv Load Warp (FLAT): wait c2_got -> 16 KB TMA load my_send_ld_ptr -> flat_smem.
+                // Recv Load Warp (FLAT 16 KB TMA load my_send_ld_ptr -> recv_smem)
                 if (lane_id == 0) {
                     uint32_t recv_iter = 0;
                     for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
@@ -671,13 +756,13 @@ pace_sg_tma_kernel(
                                 const int step = static_cast<int>(
                                     (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
                                 pace_jit::tma_ring_load_chunk<kFlatStages>(
-                                    flat_meta, flat_smem, kChunkBytes, src_base + off, step, recv_iter++);
+                                    recv_meta, recv_smem, kChunkBytes, src_base + off, step, recv_iter++);
                             }
                         }
                     }
                 }
             } else if (warp_id == 3) {
-                // Recv Store Warp (FLAT): 16 KB TMA store flat_smem -> out_ptr[src_peer] + c2_ack.
+                // Recv Store Warp (FLAT 16 KB TMA store recv_smem -> out_ptr[src_peer] + c2_ack)
                 if (lane_id == 0) {
                     uint32_t recv_iter = 0;
                     for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
@@ -692,7 +777,7 @@ pace_sg_tma_kernel(
                                 const int step = static_cast<int>(
                                     (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
                                 pace_jit::tma_ring_store_chunk<kFlatStages, 1>(
-                                    flat_meta, flat_smem, kChunkBytes, dst_base + off, step, recv_iter, recv_iter);
+                                    recv_meta, recv_smem, kChunkBytes, dst_base + off, step, recv_iter, recv_iter);
                                 ++recv_iter;
                             }
                             tma_global_fence();
@@ -705,63 +790,45 @@ pace_sg_tma_kernel(
                     }
                 }
             } else {
-                // Warps 4..7 (128 threads): Smem De-interleave [r][p][z] -> [p][r][z].
+                // Warps 4..7 (128 threads): Gather strided in_ptr -> contiguous 16 KB send_smem chunks.
                 const int pack_tid = threadIdx.x - 128;
-                uint32_t iter = 0;
+                uint32_t send_iter = 0;
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t r0 = row_start + static_cast<size_t>(slot_idx) * slot_rows;
                     const size_t nr = (slot_rows < row_end - r0) ? slot_rows : (row_end - r0);
-                    for (size_t b_row = 0; b_row < nr; b_row += row_group) {
-                        const int b_nr = static_cast<int>((row_group < nr - b_row) ? row_group : (nr - b_row));
-                        const uint32_t s = iter & 1u;
-                        const uint32_t phase = (iter >> 1) & 1u;
-                        if (pack_tid == 0) {
-                            mbarrier_wait_parity(&trans_meta.in_full[s], phase);
-                            mbarrier_wait_parity(&trans_meta.out_empty[s], phase);
-                        }
-                        WG_BAR_SYNC(1, kPackThreads);
+                    const size_t bytes = nr * row_bytes;
+                    for (int p = 0; p < kNlr - 1; ++p) {
+                        const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                        for (size_t off = 0; off < bytes; off += kChunkBytes) {
+                            const int step = static_cast<int>(
+                                (bytes - off < static_cast<size_t>(kChunkBytes)) ? (bytes - off) : static_cast<size_t>(kChunkBytes));
+                            const uint32_t stage = send_iter % static_cast<uint32_t>(kFlatStages);
+                            const uint32_t phase = (send_iter / static_cast<uint32_t>(kFlatStages)) & 1u;
+                            if (pack_tid == 0) {
+                                mbarrier_wait_parity(&send_meta.empty[stage], phase);
+                            }
+                            WG_BAR_SYNC(1, kPackThreads);
 
-                        const float4* src_f4 = reinterpret_cast<const float4*>(
-                            trans_in_base + static_cast<size_t>(s) * kTransStageMaxBytes);
-                        float4* dst_f4 = reinterpret_cast<float4*>(
-                            trans_out_base + static_cast<size_t>(s) * kTransStageMaxBytes);
-                        const int total_f4 = b_nr * kNlr * Z_f4;
-                        const bool b_pow2 = (b_nr & (b_nr - 1)) == 0;
-                        const int b_log2 = b_pow2 ? (__ffs(b_nr) - 1) : 0;
-                        const int b_mask = b_nr - 1;
-
-                        if (z_pow2 && b_pow2) {
-                            for (int idx = pack_tid; idx < total_f4; idx += kPackThreads) {
-                                const int pr = idx >> z_log2;
-                                const int z = idx & z_mask;
-                                const int p = pr >> b_log2;
-                                const int r = pr & b_mask;
-                                dst_f4[idx] = src_f4[((r * kNlr + p) << z_log2) + z];
+                            uint8_t* stage_ptr = send_smem + static_cast<size_t>(stage) * kChunkBytes;
+                            if constexpr (SG_F8_ARCH_SUPPORTED) {
+                                if (aligned_32 && ((step & 31) == 0)) {
+                                    pack_strided_in_to_smem<float8>(
+                                        in_ptr, stage_ptr, r0, off, step, row_bytes, dst_peer, pack_tid);
+                                } else {
+                                    pack_strided_in_to_smem<float4>(
+                                        in_ptr, stage_ptr, r0, off, step, row_bytes, dst_peer, pack_tid);
+                                }
+                            } else {
+                                pack_strided_in_to_smem<float4>(
+                                    in_ptr, stage_ptr, r0, off, step, row_bytes, dst_peer, pack_tid);
                             }
-                        } else if (z_pow2) {
-                            for (int idx = pack_tid; idx < total_f4; idx += kPackThreads) {
-                                const int pr = idx >> z_log2;
-                                const int z = idx & z_mask;
-                                const int p = pr / b_nr;
-                                const int r = pr - p * b_nr;
-                                dst_f4[idx] = src_f4[((r * kNlr + p) << z_log2) + z];
+                            tma_store_fence();
+                            WG_BAR_SYNC(1, kPackThreads);
+                            if (pack_tid == 0) {
+                                mbarrier_arrive(&send_meta.full[stage]);
                             }
-                        } else {
-                            for (int idx = pack_tid; idx < total_f4; idx += kPackThreads) {
-                                const int pr = idx / Z_f4;
-                                const int z = idx - pr * Z_f4;
-                                const int p = pr / b_nr;
-                                const int r = pr - p * b_nr;
-                                dst_f4[idx] = src_f4[(r * kNlr + p) * Z_f4 + z];
-                            }
+                            ++send_iter;
                         }
-                        tma_store_fence();
-                        WG_BAR_SYNC(1, kPackThreads);
-                        if (pack_tid == 0) {
-                            mbarrier_arrive(&trans_meta.in_empty[s]);
-                            mbarrier_arrive(&trans_meta.out_full[s]);
-                        }
-                        ++iter;
                     }
                 }
             }

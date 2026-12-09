@@ -113,12 +113,20 @@ def test_sg_jit_headers():
         )
         assert kname in text, f"{fname}: expected kernel symbol {kname}"
 
-    # Verify TMA kernel PTX correctness
+    # Verify TMA kernel PTX correctness & Wave 3 hybrid N=6 architecture
     tma_text = (SG_JIT_DIR / "sg_tma_kernel.cuh").read_text(encoding="utf-8")
     assert "fence.proxy.async.global;" in tma_text
     assert "fence.proxy.async.release.global;" not in tma_text
     assert "tma_store_wait_complete<0>()" in tma_text
-    assert "tma_store_wait<1>()" in tma_text
+    assert "tma_ring_store_chunk<kFlatStages, 1>" in tma_text
+    assert "self_copy_warp" in tma_text
+    assert "unpack_smem_to_strided_out" in tma_text
+    assert "pack_strided_in_to_smem" in tma_text
+
+    # Verify multi-node kernel kLogZ support
+    mn_text = (SG_JIT_DIR / "sg_thread_multinode_kernel.cuh").read_text(encoding="utf-8")
+    assert "PACE_SG_LOG_Z" in mn_text
+    assert "constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);" in mn_text
 
     # Verify multi-node cord kernel partial-slot RDMA put fix
     cord_text = (SG_JIT_DIR / "sg_zero_sm_cord_kernel.cuh").read_text(encoding="utf-8")
@@ -456,7 +464,7 @@ def test_python_sgcomm_and_validator():
         assert (c0_sn.slot_unroll, c0_sn.nvl_ring_size, c0_sn.rdma_ring_size, c0_sn.num_sms) == (1024, 2, 0, 0)
 
         c0_mn = SGComm.get_recommended_config(8, 16, num_sms=0)
-        assert (c0_mn.slot_unroll, c0_mn.nvl_ring_size, c0_mn.rdma_ring_size, c0_mn.num_sms) == (512, 2, 2, 0)
+        assert (c0_mn.slot_unroll, c0_mn.nvl_ring_size, c0_mn.rdma_ring_size, c0_mn.num_sms) == (256, 4, 4, 0)
 
         # 3. get_recommended_config with default num_sms=32 and custom num_sms
         cur_major[0] = 10  # Blackwell

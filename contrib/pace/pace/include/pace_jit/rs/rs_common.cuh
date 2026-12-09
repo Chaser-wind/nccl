@@ -228,6 +228,78 @@ __device__ __forceinline__ void rs_wait_gin_signal_ge(
 }
 
 // =============================================================================
+// CTA-Local GIN Doorbell Spinlock & Lead-Ahead Multi-Node RDMA Scheduler
+// =============================================================================
+
+__device__ __forceinline__ void rs_gin_lock(int* lock_ptr) {
+    while (atomicCAS_block(lock_ptr, 0, 1) != 0) {}
+    __threadfence_block();
+}
+
+__device__ __forceinline__ void rs_gin_unlock(int* lock_ptr) {
+    __threadfence_block();
+    atomicExch_block(lock_ptr, 0);
+}
+
+// Unified (s_idx, _n) lead-ahead / windowed RDMA ring traversal for Mode 4:
+//   - kNumNodes == 2 && kRdmaRing >= 2: continuous lead-ahead L = min(S, kRdmaRing - 1),
+//     launching L consecutive _n=0 RDMA puts per WG before waiting on any _n=1 arrival.
+//   - kNumNodes >= 3 && kRdmaRing >= 2: windowed W = kRdmaRing - 1 schedule keeping W
+//     RDMA puts in flight per WG across every hop _n = 0 .. kNumNodes - 1.
+//   - kRdmaRing == 1 fallback: serial (s_idx, _n) order.
+// Callback signature: fn(size_t s_idx, int _n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq)
+// where rdma_push_seq / rdma_recv_seq are 0-based monotonic counters starting at
+// gstart * (kNumNodes - 1) so slot = (seq + 1) % kRdmaRing matches ThreadCopy & prior calls.
+template <int kNumNodes, int kRdmaRing, typename Fn>
+__device__ __forceinline__ void rs_for_each_sn(
+    uint64_t gstart, size_t my_segs, Fn&& fn) {
+    if (my_segs == 0) {
+        return;
+    }
+    const uint64_t rdma_base = gstart * static_cast<uint64_t>(kNumNodes - 1);
+    if constexpr (kNumNodes == 2 && kRdmaRing >= 2) {
+        const size_t lead = my_segs < static_cast<size_t>(kRdmaRing - 1)
+                                ? my_segs
+                                : static_cast<size_t>(kRdmaRing - 1);
+        for (size_t p = 0; p < lead; ++p) {
+            fn(p, 0, rdma_base + static_cast<uint64_t>(p), 0ULL);
+        }
+        for (size_t p = lead; p < my_segs; ++p) {
+            const size_t r_idx = p - lead;
+            fn(r_idx, 1, 0ULL, rdma_base + static_cast<uint64_t>(r_idx));
+            fn(p, 0, rdma_base + static_cast<uint64_t>(p), 0ULL);
+        }
+        for (size_t p = my_segs - lead; p < my_segs; ++p) {
+            fn(p, 1, 0ULL, rdma_base + static_cast<uint64_t>(p));
+        }
+    } else if constexpr (kNumNodes >= 3 && kRdmaRing >= 2) {
+        constexpr size_t kWin = static_cast<size_t>(kRdmaRing - 1);
+        uint64_t r_push = rdma_base;
+        uint64_t r_recv = rdma_base;
+        for (size_t w0 = 0; w0 < my_segs; w0 += kWin) {
+            const size_t w1 = (w0 + kWin) < my_segs ? (w0 + kWin) : my_segs;
+            for (int _n = 0; _n < kNumNodes; ++_n) {
+                for (size_t s_idx = w0; s_idx < w1; ++s_idx) {
+                    const uint64_t p_seq = (_n < kNumNodes - 1) ? r_push++ : 0ULL;
+                    const uint64_t c_seq = (_n >= 1) ? r_recv++ : 0ULL;
+                    fn(s_idx, _n, p_seq, c_seq);
+                }
+            }
+        }
+    } else {
+        uint64_t r_push = rdma_base;
+        uint64_t r_recv = rdma_base;
+        for (size_t s_idx = 0; s_idx < my_segs; ++s_idx) {
+            for (int _n = 0; _n < kNumNodes; ++_n) {
+                const uint64_t p_seq = (_n < kNumNodes - 1) ? r_push++ : 0ULL;
+                const uint64_t c_seq = (_n >= 1) ? r_recv++ : 0ULL;
+                fn(s_idx, _n, p_seq, c_seq);
+            }
+        }
+    }
+}
+
+// =============================================================================
 // Portable TMA Drain & Cross-GPU / RDMA Visibility Fence
 // =============================================================================
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

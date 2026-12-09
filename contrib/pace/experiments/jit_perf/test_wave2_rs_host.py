@@ -147,10 +147,14 @@ def test_jit_headers_and_single_kernel_rule():
     assert "<pace_jit/rs/rs_tma_ring_kernel.cuh>" in rs_cpp_text
     assert "<pace_jit/rs/rs_thread_ring_kernel.cuh>" in rs_cpp_text
 
-    # Verify TMA Mode 2 avoids redundant sys fence and Mode 4 only fences before RDMA put
+    # Verify TMA Mode 2 avoids redundant sys fence, Mode 4 only fences before RDMA put,
+    # and Mode 4 uses lead-ahead scheduler + CTA GIN spinlock
     tma_text = (RS_JIT_DIR / "rs_tma_ring_kernel.cuh").read_text(encoding="utf-8")
     assert "tma_store_step(dst_seg, seg_units, is_final_out, false);" in tma_text
     assert "tma_store_step(dst_seg, seg_units, is_final_out, writes_rdma);" in tma_text
+    assert "rs_for_each_sn<kNumNodes, kRdmaRing>" in tma_text
+    assert "rs_gin_lock(&s_gin_lock)" in tma_text
+    assert "rs_gin_unlock(&s_gin_lock)" in tma_text
 
     print(f"[PASS] RS JIT headers: zero quoted includes, acyclic graph, single-kernel rule, gin.readSignal portability verified")
 
@@ -240,7 +244,194 @@ def test_ring_walk_math():
             gstart[wg] += len(segs)
         assert tma_covered == set(range(seg_batch))
 
-    print("[PASS] Ring-walk mathematical simulation verified (CW/CCW single-node + mixed multi-node + WG partitioning)")
+    # 4. Full multi-rank event-driven simulation of rs_for_each_sn (liveness, slot non-aliasing,
+    #    exact reduction values, and GIN/NVL counter matching across multi-call sequences)
+    def gen_rs_for_each_sn(num_nodes, rdma_ring, gstart_val, my_segs):
+        if my_segs == 0:
+            return []
+        rdma_base = gstart_val * (num_nodes - 1)
+        ops = []
+        if num_nodes == 2 and rdma_ring >= 2:
+            lead = min(my_segs, rdma_ring - 1)
+            for p in range(lead):
+                ops.append((p, 0, rdma_base + p, 0))
+            for p in range(lead, my_segs):
+                r_idx = p - lead
+                ops.append((r_idx, 1, 0, rdma_base + r_idx))
+                ops.append((p, 0, rdma_base + p, 0))
+            for p in range(my_segs - lead, my_segs):
+                ops.append((p, 1, 0, rdma_base + p))
+        elif num_nodes >= 3 and rdma_ring >= 2:
+            win = rdma_ring - 1
+            r_push = rdma_base
+            r_recv = rdma_base
+            for w0 in range(0, my_segs, win):
+                w1 = min(w0 + win, my_segs)
+                for _n in range(num_nodes):
+                    for s_idx in range(w0, w1):
+                        p_seq = r_push if _n < num_nodes - 1 else 0
+                        if _n < num_nodes - 1:
+                            r_push += 1
+                        c_seq = r_recv if _n >= 1 else 0
+                        if _n >= 1:
+                            r_recv += 1
+                        ops.append((s_idx, _n, p_seq, c_seq))
+        else:
+            r_push = rdma_base
+            r_recv = rdma_base
+            for s_idx in range(my_segs):
+                for _n in range(num_nodes):
+                    p_seq = r_push if _n < num_nodes - 1 else 0
+                    if _n < num_nodes - 1:
+                        r_push += 1
+                    c_seq = r_recv if _n >= 1 else 0
+                    if _n >= 1:
+                        r_recv += 1
+                    ops.append((s_idx, _n, p_seq, c_seq))
+        return ops
+
+    for num_nodes, nlr, rdma_ring, nvl_ring in [
+        (2, 4, 4, 4),
+        (2, 2, 2, 4),
+        (3, 4, 4, 4),
+        (3, 2, 2, 2),
+        (4, 4, 4, 4),
+        (2, 4, 1, 4),
+    ]:
+        nr = num_nodes * nlr
+        # Persistent per-rank comm state across consecutive RS calls
+        gstart_val = 0
+        rdma_data_sig = [0] * nr
+        rdma_ack_sig = [0] * nr
+        nvl_data_sig = [0] * nr
+        nvl_ack_sig = [0] * nr
+        rdma_recv_buf = [[None] * rdma_ring for _ in range(nr)]
+        rdma_recv_busy = [[False] * rdma_ring for _ in range(nr)]
+        nvl_recv_buf = [[None] * nvl_ring for _ in range(nr)]
+        nvl_recv_busy = [[False] * nvl_ring for _ in range(nr)]
+
+        for call_idx, S in enumerate((1, 2, 3, 4, 5, 8)):
+            ops = gen_rs_for_each_sn(num_nodes, rdma_ring, gstart_val, S)
+            # Verify lead-ahead burst depth for 2-node
+            if num_nodes == 2 and rdma_ring >= 2:
+                lead = min(S, rdma_ring - 1)
+                assert all(_n == 0 for (_, _n, _, _) in ops[:lead]), "Expected L consecutive _n=0 puts in warmup"
+
+            # Flatten per-rank step list: (s_idx, _n, rdma_push_seq, rdma_recv_seq, _l)
+            steps = [(s_idx, _n, p_seq, c_seq, _l)
+                     for (s_idx, _n, p_seq, c_seq) in ops
+                     for _l in range(nlr)]
+            pc = [0] * nr
+            nvl_prev_sig = [gstart_val * num_nodes * (nlr - 1)] * nr
+            nvl_next_ack = [gstart_val * num_nodes * (nlr - 1)] * nr
+            inputs = [[[(call_idx + 1) * 100000 + (r + 1) * 1000 + c * 10 + s_idx
+                        for s_idx in range(S)] for c in range(nr)] for r in range(nr)]
+            outputs = [[None] * S for _ in range(nr)]
+
+            # Step ranks until all complete; deadlock fails immediately if no rank advances
+            while any(pc[r] < len(steps) for r in range(nr)):
+                progressed = False
+                for r in range(nr):
+                    if pc[r] >= len(steps):
+                        continue
+                    s_idx, _n, p_seq, c_seq, _l = steps[pc[r]]
+                    node_id = r // nlr
+                    lr = r % nlr
+                    has_rdma_in = (_n != 0)
+                    has_rdma_out = (_n != num_nodes - 1)
+                    has_nvl_in = (_l != 0)
+                    has_nvl_out = (_l != nlr - 1)
+                    reads_rdma = (not has_nvl_in) and has_rdma_in
+                    writes_rdma = (not has_nvl_out) and has_rdma_out
+                    is_final_out = (not has_nvl_out) and (not has_rdma_out)
+
+                    rdma_recv_sig = c_seq + 1
+                    rdma_read_slot = rdma_recv_sig % rdma_ring
+                    rdma_put_sig = p_seq + 1
+                    rdma_write_slot = rdma_put_sig % rdma_ring
+                    next_nvl_prev = nvl_prev_sig[r] + (1 if has_nvl_in else 0)
+                    nvl_read_slot = next_nvl_prev % nvl_ring
+                    nvl_ack_before = nvl_next_ack[r]
+                    next_nvl_ack = nvl_next_ack[r] + (1 if has_nvl_out else 0)
+                    nvl_write_slot = next_nvl_ack % nvl_ring
+
+                    # Check all wait conditions before executing step
+                    if reads_rdma and rdma_data_sig[r] < rdma_recv_sig:
+                        continue
+                    if has_nvl_in and nvl_data_sig[r] < next_nvl_prev:
+                        continue
+                    if has_nvl_out and nvl_ack_before >= nvl_ring and nvl_ack_sig[r] < (nvl_ack_before - nvl_ring + 1):
+                        continue
+                    if writes_rdma and p_seq >= rdma_ring and rdma_ack_sig[r] < (p_seq - rdma_ring + 1):
+                        continue
+
+                    # Execute step
+                    wnode = (node_id - 1 - _n + 2 * num_nodes) % num_nodes
+                    wlocal = (lr - num_nodes + _n + nr - _l) % nlr
+                    curr_rank = wnode * nlr + wlocal
+                    val = inputs[r][curr_rank][s_idx]
+                    if reads_rdma:
+                        assert rdma_recv_busy[r][rdma_read_slot], f"Reading empty RDMA slot {rdma_read_slot}"
+                        val += rdma_recv_buf[r][rdma_read_slot]
+                        rdma_recv_busy[r][rdma_read_slot] = False
+                        rdma_prev_peer = ((node_id - 1) % num_nodes) * nlr + lr
+                        rdma_ack_sig[rdma_prev_peer] += 1
+                    elif has_nvl_in:
+                        assert nvl_recv_busy[r][nvl_read_slot], f"Reading empty NVL slot {nvl_read_slot}"
+                        val += nvl_recv_buf[r][nvl_read_slot]
+                        nvl_recv_busy[r][nvl_read_slot] = False
+                        nvl_prev_peer = node_id * nlr + ((lr - 1) % nlr)
+                        nvl_ack_sig[nvl_prev_peer] = next_nvl_prev
+
+                    if has_nvl_out:
+                        nvl_next_peer = node_id * nlr + ((lr + 1) % nlr)
+                        assert not nvl_recv_busy[nvl_next_peer][nvl_write_slot], (
+                            f"NVL slot collision on peer {nvl_next_peer} slot {nvl_write_slot}"
+                        )
+                        nvl_recv_buf[nvl_next_peer][nvl_write_slot] = val
+                        nvl_recv_busy[nvl_next_peer][nvl_write_slot] = True
+                        nvl_data_sig[nvl_next_peer] = next_nvl_ack
+                    elif writes_rdma:
+                        rdma_next_peer = ((node_id + 1) % num_nodes) * nlr + lr
+                        assert not rdma_recv_busy[rdma_next_peer][rdma_write_slot], (
+                            f"RDMA slot collision on peer {rdma_next_peer} slot {rdma_write_slot} "
+                            f"(N={num_nodes}, R={rdma_ring}, S={S}, p_seq={p_seq})"
+                        )
+                        rdma_recv_buf[rdma_next_peer][rdma_write_slot] = val
+                        rdma_recv_busy[rdma_next_peer][rdma_write_slot] = True
+                        rdma_data_sig[rdma_next_peer] += 1
+                    else:
+                        assert is_final_out
+                        outputs[r][s_idx] = val
+
+                    nvl_prev_sig[r] = next_nvl_prev
+                    nvl_next_ack[r] = next_nvl_ack
+                    pc[r] += 1
+                    progressed = True
+
+                assert progressed, (
+                    f"Deadlock detected in rs_for_each_sn simulation: "
+                    f"N={num_nodes}, nlr={nlr}, R={rdma_ring}, S={S}, gstart={gstart_val}, pc={pc}"
+                )
+
+            gstart_val += S
+            expected_rdma_sig = gstart_val * (num_nodes - 1)
+            expected_nvl_sig = gstart_val * num_nodes * (nlr - 1)
+            for r in range(nr):
+                assert rdma_data_sig[r] == expected_rdma_sig
+                assert rdma_ack_sig[r] == expected_rdma_sig
+                assert nvl_data_sig[r] == expected_nvl_sig
+                assert nvl_ack_sig[r] == expected_nvl_sig
+                assert not any(rdma_recv_busy[r])
+                assert not any(nvl_recv_busy[r])
+                for s_idx in range(S):
+                    expected = sum(inputs[src][r][s_idx] for src in range(nr))
+                    assert outputs[r][s_idx] == expected, (
+                        f"Schedule output mismatch N={num_nodes} nlr={nlr} R={rdma_ring} S={S} "
+                        f"r={r} s={s_idx}: {outputs[r][s_idx]} != {expected}"
+                    )
+
+    print("[PASS] Ring-walk & lead-ahead/windowed RDMA schedule simulation verified (liveness, slot safety, exact values)")
 
 
 def test_python_rscomm():
@@ -519,6 +710,8 @@ def test_cpp20_and_jit_headers_syntax_with_stubs():
             "inline void __syncthreads() {}\n"
             "inline void __syncwarp() {}\n"
             "inline void __threadfence_block() {}\n"
+            "inline int atomicCAS_block(int* p, int c, int v) { int o = *p; if (o == c) *p = v; return o; }\n"
+            "inline int atomicExch_block(int* p, int v) { int o = *p; *p = v; return o; }\n"
             "inline void __trap() {}\n"
             "inline uint64_t clock64() { return 0; }\n"
             "inline size_t __cvta_generic_to_shared(const void*) { return 0; }\n"
@@ -586,6 +779,9 @@ def test_cpp20_and_jit_headers_syntax_with_stubs():
             (True,  True,  False, 2, 4, 8, 2, True,  2, 4, 4, 131072, 3),  # Mixed multi-node BF16 2-WG (128KB slot)
             (False, False, False, 1, 4, 8, 2, True,  2, 4, 4, 131072, 3),  # Mixed multi-node FP32 avg 2-WG (128KB slot)
             (True,  False, False, 1, 4, 8, 2, True,  2, 4, 4, 131072, 4),  # Mixed multi-node BF16->FP32 avg 2-WG
+            (True,  True,  False, 2, 4, 12, 3, True, 2, 4, 4, 131072, 3),  # Mixed 3-node windowed BF16 2-WG
+            (True,  True,  False, 2, 4, 16, 4, True, 2, 4, 4, 131072, 3),  # Mixed 4-node windowed BF16 2-WG
+            (True,  True,  False, 2, 4, 8, 2, True,  2, 4, 1, 131072, 3),  # Mixed 2-node rdma_ring=1 serial fallback
         ]
         for idx, (in_bf, w_bf, mul, om, nl, nr, nn, use_wg, twg, nvr, rr, sb, st) in enumerate(tma_configs):
             tu = stub / f"tma_tu_{idx}.cpp"

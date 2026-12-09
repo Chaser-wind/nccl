@@ -986,9 +986,9 @@ __device__ __forceinline__ void tma_store_fence() {
 template <int kFenceLevel>
 __device__ __forceinline__ void tma_store_gmem_fence() {
     if constexpr (kFenceLevel == 1) {
-        asm volatile("fence.proxy.async.release.global;");
+        asm volatile("fence.proxy.async.global;" ::: "memory");
     } else if constexpr (kFenceLevel == 2) {
-        asm volatile("fence.proxy.async.release.sys;");
+        asm volatile("fence.proxy.async.global;\n\tfence.acq_rel.sys;" ::: "memory");
     }
 }
 

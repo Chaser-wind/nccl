@@ -1,0 +1,1392 @@
+#include "runtime/ib_verbs_transport.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+#include <unistd.h>
+
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<infiniband/verbs.h>)
+#define PACE_HAS_IBV_HEADERS 1
+#include <infiniband/verbs.h>
+#endif
+#endif
+
+namespace pace {
+
+namespace {
+
+constexpr int kDefaultRecvWrPerQp = 256;
+constexpr int kRecvReplenishBatch = 32;
+constexpr int kDefaultMaxSendWr = 256;
+constexpr int kMinSendCqReserve = 16;
+
+bool pace_debug_enabled() {
+    const char* v = std::getenv("PACE_DEBUG");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+const char* getenv_pair(const char* primary, const char* fallback) {
+    const char* v = std::getenv(primary);
+    if (v != nullptr && v[0] != '\0') return v;
+    if (fallback != nullptr) {
+        v = std::getenv(fallback);
+        if (v != nullptr && v[0] != '\0') return v;
+    }
+    return nullptr;
+}
+
+int getenv_int_pair(const char* primary, const char* fallback, int default_val) {
+    const char* v = getenv_pair(primary, fallback);
+    if (v == nullptr) return default_val;
+    char* end = nullptr;
+    long parsed = std::strtol(v, &end, 10);
+    if (end == v) return default_val;
+    return static_cast<int>(parsed);
+}
+
+std::string read_trimmed_file(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return "";
+    std::string line;
+    std::getline(ifs, line);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    return line;
+}
+
+#if defined(PACE_HAS_IBV_HEADERS)
+
+struct IbvSymbols {
+    void* handle = nullptr;
+    bool loaded = false;
+
+    struct ibv_device** (*fn_get_device_list)(int* num_devices) = nullptr;
+    void (*fn_free_device_list)(struct ibv_device** list) = nullptr;
+    const char* (*fn_get_device_name)(struct ibv_device* device) = nullptr;
+    struct ibv_context* (*fn_open_device)(struct ibv_device* device) = nullptr;
+    int (*fn_close_device)(struct ibv_context* context) = nullptr;
+    int (*fn_query_device)(struct ibv_context* context, struct ibv_device_attr* device_attr) = nullptr;
+    int (*fn_query_port)(struct ibv_context* context, uint8_t port_num, struct ibv_port_attr* port_attr) = nullptr;
+    int (*fn_query_gid)(struct ibv_context* context, uint8_t port_num, int index, union ibv_gid* gid) = nullptr;
+    struct ibv_pd* (*fn_alloc_pd)(struct ibv_context* context) = nullptr;
+    int (*fn_dealloc_pd)(struct ibv_pd* pd) = nullptr;
+    struct ibv_mr* (*fn_reg_mr)(struct ibv_pd* pd, void* addr, size_t length, int access) = nullptr;
+    struct ibv_mr* (*fn_reg_mr_iova2)(struct ibv_pd* pd, void* addr, size_t length, uint64_t iova, unsigned int access) = nullptr;
+    struct ibv_mr* (*fn_reg_dmabuf_mr)(struct ibv_pd* pd, uint64_t offset, size_t length, uint64_t iova, int fd, int access) = nullptr;
+    int (*fn_dereg_mr)(struct ibv_mr* mr) = nullptr;
+    struct ibv_cq* (*fn_create_cq)(struct ibv_context* context, int cqe, void* cq_context, struct ibv_comp_channel* channel, int comp_vector) = nullptr;
+    int (*fn_destroy_cq)(struct ibv_cq* cq) = nullptr;
+    struct ibv_qp* (*fn_create_qp)(struct ibv_pd* pd, struct ibv_qp_init_attr* qp_init_attr) = nullptr;
+    int (*fn_destroy_qp)(struct ibv_qp* qp) = nullptr;
+    int (*fn_modify_qp)(struct ibv_qp* qp, struct ibv_qp_attr* attr, int attr_mask) = nullptr;
+    void (*fn_ack_cq_events)(struct ibv_cq* cq, unsigned int nevents) = nullptr;
+};
+
+const IbvSymbols& get_ibv_symbols() {
+    static IbvSymbols syms;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        syms.handle = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!syms.handle) {
+            syms.handle = dlopen("libibverbs.so", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!syms.handle) return;
+
+        auto load_sym = [](void* h, const char* name, auto& fn_ptr) -> bool {
+            void* p = dlsym(h, name);
+            if (!p) return false;
+            fn_ptr = reinterpret_cast<std::remove_reference_t<decltype(fn_ptr)>>(p);
+            return true;
+        };
+
+        bool ok = true;
+        ok &= load_sym(syms.handle, "ibv_get_device_list", syms.fn_get_device_list);
+        ok &= load_sym(syms.handle, "ibv_free_device_list", syms.fn_free_device_list);
+        ok &= load_sym(syms.handle, "ibv_get_device_name", syms.fn_get_device_name);
+        ok &= load_sym(syms.handle, "ibv_open_device", syms.fn_open_device);
+        ok &= load_sym(syms.handle, "ibv_close_device", syms.fn_close_device);
+        ok &= load_sym(syms.handle, "ibv_query_device", syms.fn_query_device);
+        ok &= load_sym(syms.handle, "ibv_query_port", syms.fn_query_port);
+        ok &= load_sym(syms.handle, "ibv_query_gid", syms.fn_query_gid);
+        ok &= load_sym(syms.handle, "ibv_alloc_pd", syms.fn_alloc_pd);
+        ok &= load_sym(syms.handle, "ibv_dealloc_pd", syms.fn_dealloc_pd);
+        ok &= load_sym(syms.handle, "ibv_dereg_mr", syms.fn_dereg_mr);
+        ok &= load_sym(syms.handle, "ibv_create_cq", syms.fn_create_cq);
+        ok &= load_sym(syms.handle, "ibv_destroy_cq", syms.fn_destroy_cq);
+        ok &= load_sym(syms.handle, "ibv_create_qp", syms.fn_create_qp);
+        ok &= load_sym(syms.handle, "ibv_destroy_qp", syms.fn_destroy_qp);
+        ok &= load_sym(syms.handle, "ibv_modify_qp", syms.fn_modify_qp);
+        load_sym(syms.handle, "ibv_ack_cq_events", syms.fn_ack_cq_events);
+        load_sym(syms.handle, "ibv_reg_mr_iova2", syms.fn_reg_mr_iova2);
+        load_sym(syms.handle, "ibv_reg_mr", syms.fn_reg_mr);
+        load_sym(syms.handle, "ibv_reg_dmabuf_mr", syms.fn_reg_dmabuf_mr);
+
+        if (ok && (syms.fn_reg_mr_iova2 != nullptr || syms.fn_reg_mr != nullptr)) {
+            syms.loaded = true;
+        }
+    });
+    return syms;
+}
+
+struct HcaFilterItem {
+    std::string name;
+    int port = -1;  // -1 = any port
+};
+
+struct HcaFilter {
+    bool active = false;
+    bool deny = false;
+    bool exact = false;
+    std::vector<HcaFilterItem> items;
+
+    static HcaFilter parse(const char* env_val) {
+        HcaFilter f;
+        if (env_val == nullptr || env_val[0] == '\0') return f;
+        f.active = true;
+        std::string s(env_val);
+        size_t pos = 0;
+        if (pos < s.size() && s[pos] == '^') {
+            f.deny = true;
+            ++pos;
+        }
+        if (pos < s.size() && s[pos] == '=') {
+            f.exact = true;
+            ++pos;
+        }
+        std::stringstream ss(s.substr(pos));
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (tok.empty()) continue;
+            HcaFilterItem item;
+            auto colon = tok.find(':');
+            if (colon != std::string::npos) {
+                item.name = tok.substr(0, colon);
+                item.port = std::atoi(tok.substr(colon + 1).c_str());
+            } else {
+                item.name = tok;
+            }
+            f.items.push_back(std::move(item));
+        }
+        if (f.items.empty()) f.active = false;
+        return f;
+    }
+
+    bool matches(const std::string& hca_name, int port_num) const {
+        if (!active) return true;
+        bool matched = false;
+        for (const auto& item : items) {
+            bool name_ok = exact
+                ? (hca_name == item.name)
+                : (hca_name.compare(0, item.name.size(), item.name) == 0);
+            bool port_ok = (item.port < 0 || item.port == port_num);
+            if (name_ok && port_ok) {
+                matched = true;
+                break;
+            }
+        }
+        return deny ? !matched : matched;
+    }
+};
+
+std::vector<std::string> split_path(const std::string& p) {
+    std::vector<std::string> parts;
+    std::stringstream ss(p);
+    std::string seg;
+    while (std::getline(ss, seg, '/')) {
+        if (!seg.empty()) parts.push_back(seg);
+    }
+    return parts;
+}
+
+int sysfs_pcie_distance(int cuda_device_id, const std::string& hca_name) {
+    char bus_id[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), cuda_device_id) != cudaSuccess) {
+        return 1000;
+    }
+    std::string bdf(bus_id);
+    for (char& c : bdf) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string gpu_link = "/sys/bus/pci/devices/" + bdf;
+    std::string nic_link = "/sys/class/infiniband/" + hca_name + "/device";
+
+    char gpu_real[PATH_MAX] = {};
+    char nic_real[PATH_MAX] = {};
+    if (!realpath(gpu_link.c_str(), gpu_real) || !realpath(nic_link.c_str(), nic_real)) {
+        return 1000;
+    }
+    auto g = split_path(gpu_real);
+    auto n = split_path(nic_real);
+    size_t common = 0;
+    while (common < g.size() && common < n.size() && g[common] == n[common]) {
+        ++common;
+    }
+    return static_cast<int>((g.size() - common) + (n.size() - common));
+}
+
+bool gid_is_zero(const union ibv_gid& g) {
+    for (int i = 0; i < 16; ++i) {
+        if (g.raw[i] != 0) return false;
+    }
+    return true;
+}
+
+bool gid_is_ipv4_mapped(const union ibv_gid& g) {
+    for (int i = 0; i < 10; ++i) {
+        if (g.raw[i] != 0) return false;
+    }
+    return g.raw[10] == 0xff && g.raw[11] == 0xff;
+}
+
+int select_gid_index(
+    const IbvSymbols& syms,
+    struct ibv_context* ctx,
+    const std::string& hca_name,
+    uint8_t port_num,
+    const struct ibv_port_attr& port_attr,
+    union ibv_gid* out_gid) {
+    int env_gid = getenv_int_pair("PACE_IB_GID_INDEX", "NCCL_IB_GID_INDEX", -1);
+    if (env_gid >= 0) {
+        if (env_gid < port_attr.gid_tbl_len &&
+            syms.fn_query_gid(ctx, port_num, env_gid, out_gid) == 0) {
+            return env_gid;
+        }
+        return -1;
+    }
+
+    if (port_attr.link_layer != IBV_LINK_LAYER_ETHERNET) {
+        // InfiniBand uses LID routing by default unless GID index is forced.
+        std::memset(out_gid, 0, sizeof(*out_gid));
+        return -1;
+    }
+
+    int best_rocev2_v4 = -1;
+    int best_rocev2_any = -1;
+    int best_any = -1;
+    union ibv_gid g_v4{}, g_v2{}, g_any{};
+
+    for (int idx = 0; idx < port_attr.gid_tbl_len; ++idx) {
+        union ibv_gid g{};
+        if (syms.fn_query_gid(ctx, port_num, idx, &g) != 0) continue;
+        if (gid_is_zero(g)) continue;
+
+        std::string type_path = "/sys/class/infiniband/" + hca_name +
+                                "/ports/" + std::to_string(port_num) +
+                                "/gid_attrs/types/" + std::to_string(idx);
+        std::string type_str = read_trimmed_file(type_path);
+        const bool is_rocev2 = (type_str.find("RoCE v2") != std::string::npos);
+
+        if (is_rocev2 && gid_is_ipv4_mapped(g) && best_rocev2_v4 < 0) {
+            best_rocev2_v4 = idx;
+            g_v4 = g;
+            break;
+        }
+        if (is_rocev2 && best_rocev2_any < 0) {
+            best_rocev2_any = idx;
+            g_v2 = g;
+        }
+        if (best_any < 0) {
+            best_any = idx;
+            g_any = g;
+        }
+    }
+
+    if (best_rocev2_v4 >= 0) {
+        *out_gid = g_v4;
+        return best_rocev2_v4;
+    }
+    if (best_rocev2_any >= 0) {
+        *out_gid = g_v2;
+        return best_rocev2_any;
+    }
+    if (best_any >= 0) {
+        *out_gid = g_any;
+        return best_any;
+    }
+    return -1;
+}
+
+struct RankExchangeHeader {
+    uint64_t data_addr;
+    uint32_t data_rkey;
+    uint16_t lid;
+    uint8_t mtu;
+    uint8_t link_layer;
+    uint8_t gid[16];
+    uint8_t gid_valid;
+    uint8_t num_qps_per_peer;
+    uint16_t num_entries;
+    uint32_t reserved;
+};
+
+struct QpExchangeEntry {
+    int32_t dst_world_rank;
+    uint32_t qp_idx;
+    uint32_t qpn;
+    uint32_t psn;
+};
+
+struct SqRingState {
+    struct ibv_qp* qp = nullptr;
+    int max_send_wr = 0;
+    int inflight = 0;
+    uint32_t head = 0;
+    uint32_t tail = 0;
+    uint32_t recv_consumed = 0;
+    std::vector<uint64_t> user_wr_ids;
+};
+
+struct PeerState {
+    int world_rank = -1;
+    uint64_t remote_addr = 0;
+    uint32_t remote_rkey = 0;
+    std::vector<SqRingState> qps;
+};
+
+inline uint64_t encode_sq_wr_id(uint32_t peer_idx, uint32_t qp_idx, uint32_t ring_pos) {
+    return (static_cast<uint64_t>(peer_idx) << 32) |
+           (static_cast<uint64_t>(qp_idx) << 20) |
+           static_cast<uint64_t>(ring_pos & 0xFFFFFu);
+}
+
+inline void decode_sq_wr_id(uint64_t wr_id, int* peer_idx, int* qp_idx, uint32_t* ring_pos) {
+    *peer_idx = static_cast<int>(wr_id >> 32);
+    *qp_idx = static_cast<int>((wr_id >> 20) & 0xFFFu);
+    *ring_pos = static_cast<uint32_t>(wr_id & 0xFFFFFu);
+}
+
+inline uint64_t encode_rq_wr_id(int peer_idx, int qp_idx) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(peer_idx)) << 16) |
+           static_cast<uint64_t>(static_cast<uint32_t>(qp_idx) & 0xFFFFu);
+}
+
+inline void decode_rq_wr_id(uint64_t wr_id, int* peer_idx, int* qp_idx) {
+    *peer_idx = static_cast<int>(wr_id >> 16);
+    *qp_idx = static_cast<int>(wr_id & 0xFFFFu);
+}
+
+bool nccl_allreduce_int(
+    ncclComm_t nccl_comm,
+    cudaStream_t stream,
+    int local_val,
+    ncclRedOp_t op,
+    int* out_val) {
+    int* d_buf = nullptr;
+    if (cudaMalloc(&d_buf, 2 * sizeof(int)) != cudaSuccess) return false;
+    bool ok = true;
+    if (cudaMemcpyAsync(d_buf, &local_val, sizeof(int), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        ncclAllReduce(d_buf, d_buf + 1, 1, ncclInt, op, nccl_comm, stream) != ncclSuccess ||
+        cudaMemcpyAsync(out_val, d_buf + 1, sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        ok = false;
+    }
+    cudaFree(d_buf);
+    return ok;
+}
+
+#endif  // PACE_HAS_IBV_HEADERS
+
+}  // namespace
+
+struct IbVerbsTransport::Impl {
+    std::string last_error;
+    std::string hca_name;
+    std::string nic_cpulist;
+    int port_num = 0;
+    bool gdr_flush_enabled = false;
+    bool used_dmabuf = false;
+    int num_qps_per_peer = 1;
+
+#if defined(PACE_HAS_IBV_HEADERS)
+    struct ibv_context* ctx = nullptr;
+    struct ibv_pd* pd = nullptr;
+    struct ibv_mr* data_mr = nullptr;
+    struct ibv_cq* send_cq = nullptr;
+    struct ibv_cq* recv_cq = nullptr;
+
+    // Optional loopback flush QP & host sink buffer for GPUDirect RDMA HBM visibility.
+    struct ibv_cq* flush_cq = nullptr;
+    struct ibv_qp* flush_qp = nullptr;
+    void* flush_host_buf = nullptr;
+    struct ibv_mr* flush_host_mr = nullptr;
+
+    void* data_buf = nullptr;
+    size_t data_size = 0;
+
+    uint16_t lid = 0;
+    uint8_t mtu = IBV_MTU_4096;
+    uint8_t link_layer = IBV_LINK_LAYER_INFINIBAND;
+    int gid_index = -1;
+    union ibv_gid gid{};
+
+    int sl = 0;
+    int tc = 0;
+    int timeout = 20;
+    int retry_cnt = 7;
+    int rnr_retry = 7;
+    int max_send_wr = kDefaultMaxSendWr;
+    int max_recv_wr = kDefaultRecvWrPerQp;
+
+    std::vector<PeerState> peers;
+
+    bool transition_qp(
+        struct ibv_qp* qp,
+        uint32_t local_psn,
+        uint32_t remote_qpn,
+        uint32_t remote_psn,
+        uint16_t remote_lid,
+        uint8_t remote_mtu,
+        const uint8_t remote_gid[16],
+        bool use_grh) {
+        const auto& syms = get_ibv_symbols();
+
+        struct ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT;
+        attr.pkey_index = 0;
+        attr.port_num = static_cast<uint8_t>(port_num);
+        attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        int mask = IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS;
+        if (syms.fn_modify_qp(qp, &attr, mask) != 0) {
+            last_error = std::string("ibv_modify_qp(INIT) failed: ") + std::strerror(errno);
+            return false;
+        }
+
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTR;
+        attr.path_mtu = static_cast<enum ibv_mtu>(std::min<int>(mtu, remote_mtu));
+        attr.dest_qp_num = remote_qpn;
+        attr.rq_psn = remote_psn;
+        attr.max_dest_rd_atomic = 1;
+        attr.min_rnr_timer = 12;
+        attr.ah_attr.sl = static_cast<uint8_t>(sl);
+        attr.ah_attr.src_path_bits = 0;
+        attr.ah_attr.port_num = static_cast<uint8_t>(port_num);
+        if (use_grh) {
+            attr.ah_attr.is_global = 1;
+            attr.ah_attr.dlid = 0;
+            std::memcpy(attr.ah_attr.grh.dgid.raw, remote_gid, 16);
+            attr.ah_attr.grh.flow_label = 0;
+            attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_index >= 0 ? gid_index : 0);
+            attr.ah_attr.grh.hop_limit = 255;
+            attr.ah_attr.grh.traffic_class = static_cast<uint8_t>(tc);
+        } else {
+            attr.ah_attr.is_global = 0;
+            attr.ah_attr.dlid = remote_lid;
+        }
+        mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+               IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+        if (syms.fn_modify_qp(qp, &attr, mask) != 0) {
+            last_error = std::string("ibv_modify_qp(RTR) failed: ") + std::strerror(errno);
+            return false;
+        }
+
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTS;
+        attr.timeout = static_cast<uint8_t>(timeout);
+        attr.retry_cnt = static_cast<uint8_t>(retry_cnt);
+        attr.rnr_retry = static_cast<uint8_t>(rnr_retry);
+        attr.sq_psn = local_psn;
+        attr.max_rd_atomic = 1;
+        mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+               IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+        if (syms.fn_modify_qp(qp, &attr, mask) != 0) {
+            last_error = std::string("ibv_modify_qp(RTS) failed: ") + std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
+
+    bool post_recv_batch(int peer_idx, int qp_idx, int count) {
+        if (count <= 0) return true;
+        auto& q = peers[peer_idx].qps[qp_idx];
+        const uint64_t wr_id = encode_rq_wr_id(peer_idx, qp_idx);
+        std::vector<struct ibv_recv_wr> wrs(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            std::memset(&wrs[i], 0, sizeof(struct ibv_recv_wr));
+            wrs[i].wr_id = wr_id;
+            wrs[i].sg_list = nullptr;
+            wrs[i].num_sge = 0;
+            wrs[i].next = (i + 1 < count) ? &wrs[i + 1] : nullptr;
+        }
+        struct ibv_recv_wr* bad_wr = nullptr;
+        if (ibv_post_recv(q.qp, wrs.data(), &bad_wr) != 0) {
+            last_error = std::string("ibv_post_recv failed: ") + std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
+
+    void setup_flush_qp() {
+        const char* env_flush = std::getenv("PACE_IB_GDR_FLUSH");
+        if (env_flush != nullptr && std::strcmp(env_flush, "0") == 0) {
+            gdr_flush_enabled = false;
+            return;
+        }
+        const auto& syms = get_ibv_symbols();
+        flush_cq = syms.fn_create_cq(ctx, 16, nullptr, nullptr, 0);
+        if (!flush_cq) return;
+
+        struct ibv_qp_init_attr init_attr{};
+        init_attr.send_cq = flush_cq;
+        init_attr.recv_cq = flush_cq;
+        init_attr.qp_type = IBV_QPT_RC;
+        init_attr.sq_sig_all = 0;
+        init_attr.cap.max_send_wr = 16;
+        init_attr.cap.max_recv_wr = 16;
+        init_attr.cap.max_send_sge = 1;
+        init_attr.cap.max_recv_sge = 1;
+        flush_qp = syms.fn_create_qp(pd, &init_attr);
+        if (!flush_qp) {
+            syms.fn_destroy_cq(flush_cq);
+            flush_cq = nullptr;
+            return;
+        }
+
+        const bool use_grh = (link_layer == IBV_LINK_LAYER_ETHERNET || gid_index >= 0);
+        const uint32_t psn = 0x12345u;
+        if (!transition_qp(flush_qp, psn, flush_qp->qp_num, psn, lid, mtu, gid.raw, use_grh)) {
+            syms.fn_destroy_qp(flush_qp);
+            syms.fn_destroy_cq(flush_cq);
+            flush_qp = nullptr;
+            flush_cq = nullptr;
+            gdr_flush_enabled = false;
+            last_error.clear();
+            return;
+        }
+
+        if (posix_memalign(&flush_host_buf, 64, 64) != 0 || !flush_host_buf) {
+            flush_host_buf = nullptr;
+            syms.fn_destroy_qp(flush_qp);
+            syms.fn_destroy_cq(flush_cq);
+            flush_qp = nullptr;
+            flush_cq = nullptr;
+            return;
+        }
+        std::memset(flush_host_buf, 0, 64);
+        if (syms.fn_reg_mr_iova2) {
+            flush_host_mr = syms.fn_reg_mr_iova2(
+                pd, flush_host_buf, 64, reinterpret_cast<uint64_t>(flush_host_buf), IBV_ACCESS_LOCAL_WRITE);
+        } else if (syms.fn_reg_mr) {
+            flush_host_mr = syms.fn_reg_mr(pd, flush_host_buf, 64, IBV_ACCESS_LOCAL_WRITE);
+        }
+        if (!flush_host_mr) {
+            free(flush_host_buf);
+            flush_host_buf = nullptr;
+            syms.fn_destroy_qp(flush_qp);
+            syms.fn_destroy_cq(flush_cq);
+            flush_qp = nullptr;
+            flush_cq = nullptr;
+            return;
+        }
+        gdr_flush_enabled = true;
+    }
+
+    bool post_send_common(
+        int peer_idx,
+        enum ibv_wr_opcode opcode,
+        size_t local_off,
+        size_t remote_off,
+        size_t bytes,
+        uint32_t imm_data,
+        uint64_t user_wr_id,
+        bool signaled,
+        int qp_hint) {
+        if (peer_idx < 0 || peer_idx >= static_cast<int>(peers.size())) return false;
+        auto& peer = peers[peer_idx];
+        if (peer.qps.empty()) return false;
+        const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % static_cast<int>(peer.qps.size());
+        auto& q = peer.qps[qp_idx];
+
+        if (q.inflight >= q.max_send_wr - kMinSendCqReserve) {
+            // Try draining send CQ once before reporting backpressure.
+            uint64_t tmp[32];
+            (void)poll_send_cq_impl(tmp, 32);
+            if (q.inflight >= q.max_send_wr - kMinSendCqReserve) {
+                return false;
+            }
+        }
+
+        const uint32_t ring_pos = q.tail % static_cast<uint32_t>(q.max_send_wr);
+        q.user_wr_ids[ring_pos] = user_wr_id;
+
+        struct ibv_sge sge{};
+        struct ibv_send_wr wr{};
+        wr.wr_id = encode_sq_wr_id(static_cast<uint32_t>(peer_idx), static_cast<uint32_t>(qp_idx), ring_pos);
+        wr.opcode = opcode;
+        wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
+        if (opcode == IBV_WR_RDMA_WRITE_WITH_IMM) {
+            wr.imm_data = imm_data;
+        }
+        wr.wr.rdma.remote_addr = peer.remote_addr + remote_off;
+        wr.wr.rdma.rkey = peer.remote_rkey;
+        if (bytes > 0) {
+            sge.addr = reinterpret_cast<uint64_t>(data_buf) + local_off;
+            sge.length = static_cast<uint32_t>(bytes);
+            sge.lkey = data_mr->lkey;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+        } else {
+            wr.sg_list = nullptr;
+            wr.num_sge = 0;
+        }
+
+        struct ibv_send_wr* bad_wr = nullptr;
+        if (ibv_post_send(q.qp, &wr, &bad_wr) != 0) {
+            last_error = std::string("ibv_post_send failed: ") + std::strerror(errno);
+            return false;
+        }
+        ++q.tail;
+        ++q.inflight;
+        return true;
+    }
+
+    int poll_send_cq_impl(uint64_t* out_wr_ids, int max_wc) {
+        if (!send_cq || max_wc <= 0) return 0;
+        constexpr int kBatch = 64;
+        struct ibv_wc wcs[kBatch];
+        const int to_poll = std::min(max_wc, kBatch);
+        const int n = ibv_poll_cq(send_cq, to_poll, wcs);
+        if (n < 0) {
+            last_error = "ibv_poll_cq(send_cq) returned error";
+            return -1;
+        }
+        int out_n = 0;
+        for (int i = 0; i < n; ++i) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                last_error = "IB send WC failed with status=" + std::to_string(static_cast<int>(wcs[i].status));
+                return -1;
+            }
+            int peer_idx = 0, qp_idx = 0;
+            uint32_t ring_pos = 0;
+            decode_sq_wr_id(wcs[i].wr_id, &peer_idx, &qp_idx, &ring_pos);
+            if (peer_idx >= 0 && peer_idx < static_cast<int>(peers.size()) &&
+                qp_idx >= 0 && qp_idx < static_cast<int>(peers[peer_idx].qps.size())) {
+                auto& q = peers[peer_idx].qps[qp_idx];
+                const uint32_t cap = static_cast<uint32_t>(q.max_send_wr);
+                const uint32_t head_pos = q.head % cap;
+                const uint32_t delta = ((ring_pos + cap - head_pos) % cap) + 1;
+                q.head += delta;
+                q.inflight = std::max(0, q.inflight - static_cast<int>(delta));
+                if (out_wr_ids != nullptr) {
+                    out_wr_ids[out_n] = q.user_wr_ids[ring_pos];
+                }
+                ++out_n;
+            }
+        }
+        return out_n;
+    }
+
+    int poll_recv_cq_impl(IbRecvEvent* out_events, int max_wc) {
+        if (!recv_cq || max_wc <= 0) return 0;
+        constexpr int kBatch = 64;
+        struct ibv_wc wcs[kBatch];
+        const int to_poll = std::min(max_wc, kBatch);
+        const int n = ibv_poll_cq(recv_cq, to_poll, wcs);
+        if (n < 0) {
+            last_error = "ibv_poll_cq(recv_cq) returned error";
+            return -1;
+        }
+        int out_n = 0;
+        for (int i = 0; i < n; ++i) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                last_error = "IB recv WC failed with status=" + std::to_string(static_cast<int>(wcs[i].status));
+                return -1;
+            }
+            int peer_idx = 0, qp_idx = 0;
+            decode_rq_wr_id(wcs[i].wr_id, &peer_idx, &qp_idx);
+            if (peer_idx >= 0 && peer_idx < static_cast<int>(peers.size()) &&
+                qp_idx >= 0 && qp_idx < static_cast<int>(peers[peer_idx].qps.size())) {
+                auto& q = peers[peer_idx].qps[qp_idx];
+                ++q.recv_consumed;
+                if (q.recv_consumed >= static_cast<uint32_t>(kRecvReplenishBatch)) {
+                    if (!post_recv_batch(peer_idx, qp_idx, kRecvReplenishBatch)) {
+                        return -1;
+                    }
+                    q.recv_consumed -= static_cast<uint32_t>(kRecvReplenishBatch);
+                }
+                if (out_events != nullptr && (wcs[i].wc_flags & IBV_WC_WITH_IMM)) {
+                    out_events[out_n].peer_idx = peer_idx;
+                    out_events[out_n].imm_data = wcs[i].imm_data;
+                    ++out_n;
+                }
+            }
+        }
+        return out_n;
+    }
+
+    void flush_gpu_recv_impl(size_t gpu_off) {
+        if (!gdr_flush_enabled || !flush_qp || !flush_cq || !flush_host_mr || !data_mr) return;
+        struct ibv_sge sge{};
+        sge.addr = reinterpret_cast<uint64_t>(flush_host_buf);
+        sge.length = 4;
+        sge.lkey = flush_host_mr->lkey;
+
+        struct ibv_send_wr wr{};
+        wr.wr_id = 0xF105ULL;
+        wr.opcode = IBV_WR_RDMA_READ;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.wr.rdma.remote_addr = reinterpret_cast<uint64_t>(data_buf) + gpu_off;
+        wr.wr.rdma.rkey = data_mr->rkey;
+
+        struct ibv_send_wr* bad_wr = nullptr;
+        if (ibv_post_send(flush_qp, &wr, &bad_wr) != 0) return;
+
+        struct ibv_wc wc{};
+        while (true) {
+            int n = ibv_poll_cq(flush_cq, 1, &wc);
+            if (n != 0) break;
+        }
+    }
+
+    void teardown() {
+        const auto& syms = get_ibv_symbols();
+        if (!syms.loaded) return;
+
+        if (flush_qp) {
+            syms.fn_destroy_qp(flush_qp);
+            flush_qp = nullptr;
+        }
+        if (flush_cq) {
+            syms.fn_destroy_cq(flush_cq);
+            flush_cq = nullptr;
+        }
+        if (flush_host_mr) {
+            syms.fn_dereg_mr(flush_host_mr);
+            flush_host_mr = nullptr;
+        }
+        if (flush_host_buf) {
+            free(flush_host_buf);
+            flush_host_buf = nullptr;
+        }
+        for (auto& p : peers) {
+            for (auto& q : p.qps) {
+                if (q.qp) {
+                    syms.fn_destroy_qp(q.qp);
+                    q.qp = nullptr;
+                }
+            }
+        }
+        peers.clear();
+        if (send_cq) {
+            syms.fn_destroy_cq(send_cq);
+            send_cq = nullptr;
+        }
+        if (recv_cq) {
+            syms.fn_destroy_cq(recv_cq);
+            recv_cq = nullptr;
+        }
+        if (data_mr) {
+            syms.fn_dereg_mr(data_mr);
+            data_mr = nullptr;
+        }
+        if (pd) {
+            syms.fn_dealloc_pd(pd);
+            pd = nullptr;
+        }
+        if (ctx) {
+            syms.fn_close_device(ctx);
+            ctx = nullptr;
+        }
+        gdr_flush_enabled = false;
+    }
+#endif  // PACE_HAS_IBV_HEADERS
+};
+
+IbVerbsTransport::IbVerbsTransport() : impl_(std::make_unique<Impl>()) {}
+
+IbVerbsTransport::~IbVerbsTransport() {
+    shutdown();
+}
+
+bool IbVerbsTransport::is_available() {
+#if defined(PACE_HAS_IBV_HEADERS)
+    const auto& syms = get_ibv_symbols();
+    if (!syms.loaded) return false;
+    int num_devices = 0;
+    struct ibv_device** dev_list = syms.fn_get_device_list(&num_devices);
+    if (!dev_list) return false;
+    const bool has_dev = (num_devices > 0);
+    syms.fn_free_device_list(dev_list);
+    return has_dev;
+#else
+    return false;
+#endif
+}
+
+bool IbVerbsTransport::init_device(int cuda_device_id) {
+#if !defined(PACE_HAS_IBV_HEADERS)
+    (void)cuda_device_id;
+    impl_->last_error = "IbVerbsTransport built without <infiniband/verbs.h> or on non-Linux platform";
+    return false;
+#else
+    const auto& syms = get_ibv_symbols();
+    if (!syms.loaded) {
+        impl_->last_error = "Failed to dlopen libibverbs.so.1 or resolve required ibv_* symbols";
+        return false;
+    }
+
+    int num_devices = 0;
+    struct ibv_device** dev_list = syms.fn_get_device_list(&num_devices);
+    if (!dev_list || num_devices <= 0) {
+        if (dev_list) syms.fn_free_device_list(dev_list);
+        impl_->last_error = "No InfiniBand/RoCE devices found by ibv_get_device_list";
+        return false;
+    }
+
+    const HcaFilter filter = HcaFilter::parse(getenv_pair("PACE_IB_HCA", "NCCL_IB_HCA"));
+
+    struct Candidate {
+        struct ibv_device* dev = nullptr;
+        std::string name;
+        int port = 0;
+        int distance = 10000;
+        uint8_t link_layer = 0;
+        uint8_t mtu = 0;
+        uint16_t lid = 0;
+        int gid_index = -1;
+        union ibv_gid gid{};
+        int max_qp_wr = kDefaultMaxSendWr;
+    };
+
+    Candidate best;
+    bool found = false;
+
+    for (int i = 0; i < num_devices; ++i) {
+        const char* raw_name = syms.fn_get_device_name(dev_list[i]);
+        if (!raw_name) continue;
+        std::string name(raw_name);
+
+        struct ibv_context* probe_ctx = syms.fn_open_device(dev_list[i]);
+        if (!probe_ctx) continue;
+
+        struct ibv_device_attr dev_attr{};
+        if (syms.fn_query_device(probe_ctx, &dev_attr) != 0) {
+            syms.fn_close_device(probe_ctx);
+            continue;
+        }
+
+        const int dist = sysfs_pcie_distance(cuda_device_id, name);
+        for (uint8_t p = 1; p <= dev_attr.phys_port_cnt; ++p) {
+            if (!filter.matches(name, static_cast<int>(p))) continue;
+            struct ibv_port_attr port_attr{};
+            if (syms.fn_query_port(probe_ctx, p, &port_attr) != 0) continue;
+            if (port_attr.state != IBV_PORT_ACTIVE) continue;
+
+            union ibv_gid chosen_gid{};
+            const int chosen_gid_idx = select_gid_index(syms, probe_ctx, name, p, port_attr, &chosen_gid);
+            if (port_attr.link_layer == IBV_LINK_LAYER_ETHERNET && chosen_gid_idx < 0) {
+                continue;
+            }
+
+            const bool better = !found ||
+                                (dist < best.distance) ||
+                                (dist == best.distance &&
+                                 port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND &&
+                                 best.link_layer != IBV_LINK_LAYER_INFINIBAND);
+            if (better) {
+                best.dev = dev_list[i];
+                best.name = name;
+                best.port = static_cast<int>(p);
+                best.distance = dist;
+                best.link_layer = port_attr.link_layer;
+                best.mtu = static_cast<uint8_t>(port_attr.active_mtu);
+                best.lid = port_attr.lid;
+                best.gid_index = chosen_gid_idx;
+                best.gid = chosen_gid;
+                best.max_qp_wr = std::min(kDefaultMaxSendWr, dev_attr.max_qp_wr);
+                found = true;
+            }
+        }
+        syms.fn_close_device(probe_ctx);
+    }
+
+    if (!found) {
+        syms.fn_free_device_list(dev_list);
+        impl_->last_error = "No active IB/RoCE HCA port matched filter (PACE_IB_HCA / NCCL_IB_HCA)";
+        return false;
+    }
+
+    impl_->ctx = syms.fn_open_device(best.dev);
+    syms.fn_free_device_list(dev_list);
+    if (!impl_->ctx) {
+        impl_->last_error = "ibv_open_device failed for " + best.name;
+        return false;
+    }
+
+    impl_->pd = syms.fn_alloc_pd(impl_->ctx);
+    if (!impl_->pd) {
+        impl_->last_error = "ibv_alloc_pd failed for " + best.name;
+        impl_->teardown();
+        return false;
+    }
+
+    impl_->hca_name = best.name;
+    impl_->port_num = best.port;
+    impl_->link_layer = best.link_layer;
+    impl_->mtu = best.mtu;
+    impl_->lid = best.lid;
+    impl_->gid_index = best.gid_index;
+    impl_->gid = best.gid;
+    impl_->max_send_wr = std::max(64, best.max_qp_wr);
+    impl_->max_recv_wr = std::min(kDefaultRecvWrPerQp, std::max(64, best.max_qp_wr));
+    impl_->nic_cpulist = read_trimmed_file("/sys/class/infiniband/" + best.name + "/device/local_cpulist");
+
+    impl_->sl = getenv_int_pair("PACE_IB_SL", "NCCL_IB_SL", 0);
+    impl_->tc = getenv_int_pair("PACE_IB_TC", "NCCL_IB_TC", 0);
+    impl_->timeout = getenv_int_pair("PACE_IB_TIMEOUT", "NCCL_IB_TIMEOUT", 20);
+    impl_->retry_cnt = getenv_int_pair("PACE_IB_RETRY_CNT", nullptr, 7);
+    impl_->rnr_retry = getenv_int_pair("PACE_IB_RNR_RETRY", nullptr, 7);
+    impl_->num_qps_per_peer = std::clamp(getenv_int_pair("PACE_IB_QPS_PER_PEER", nullptr, 1), 1, 8);
+
+    if (pace_debug_enabled()) {
+        fprintf(stderr,
+                "[PACE IB] gpu=%d selected HCA=%s port=%d dist=%d link=%s gid_idx=%d mtu=%d qps_per_peer=%d\n",
+                cuda_device_id, impl_->hca_name.c_str(), impl_->port_num, best.distance,
+                impl_->link_layer == IBV_LINK_LAYER_ETHERNET ? "RoCE" : "IB",
+                impl_->gid_index, static_cast<int>(impl_->mtu), impl_->num_qps_per_peer);
+    }
+    return true;
+#endif
+}
+
+bool IbVerbsTransport::register_gpu_mr(void* ptr, size_t size) {
+#if !defined(PACE_HAS_IBV_HEADERS)
+    (void)ptr;
+    (void)size;
+    impl_->last_error = "IbVerbsTransport built without <infiniband/verbs.h>";
+    return false;
+#else
+    if (!impl_->pd || !ptr || size == 0) {
+        impl_->last_error = "Invalid PD or GPU buffer for register_gpu_mr";
+        return false;
+    }
+    const auto& syms = get_ibv_symbols();
+    const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+    impl_->data_buf = ptr;
+    impl_->data_size = size;
+    impl_->used_dmabuf = false;
+
+    // 1. Primary path: Linux DMA-BUF GPUDirect RDMA (kernel >= 5.12 + CUDA >= 11.7).
+#if defined(CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD)
+    if (syms.fn_reg_dmabuf_mr != nullptr) {
+        using CuGetHandleFn = CUresult (*)(void*, CUdeviceptr, size_t, CUmemRangeHandleType, unsigned long long);
+        auto fn_get_handle = reinterpret_cast<CuGetHandleFn>(dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange"));
+        if (fn_get_handle != nullptr) {
+            CUdeviceptr base_ptr = reinterpret_cast<CUdeviceptr>(ptr);
+            size_t range_size = size;
+            uint64_t offset_in_fd = 0;
+            CUdeviceptr alloc_base = 0;
+            size_t alloc_size = 0;
+            if (cuMemGetAddressRange(&alloc_base, &alloc_size, base_ptr) == CUDA_SUCCESS &&
+                alloc_base <= base_ptr &&
+                (base_ptr - alloc_base) + size <= alloc_size) {
+                offset_in_fd = static_cast<uint64_t>(base_ptr - alloc_base);
+                base_ptr = alloc_base;
+                range_size = alloc_size;
+            }
+            int dmabuf_fd = -1;
+            if (fn_get_handle(&dmabuf_fd, base_ptr, range_size, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) == CUDA_SUCCESS &&
+                dmabuf_fd >= 0) {
+                impl_->data_mr = syms.fn_reg_dmabuf_mr(
+                    impl_->pd, offset_in_fd, size, reinterpret_cast<uint64_t>(ptr), dmabuf_fd, access);
+                close(dmabuf_fd);
+                if (impl_->data_mr != nullptr) {
+                    impl_->used_dmabuf = true;
+                    return true;
+                }
+            }
+        }
+    }
+#endif
+
+    // 2. Fallback path: nvidia-peermem via standard ibv_reg_mr(_iova2).
+    if (syms.fn_reg_mr_iova2 != nullptr) {
+        impl_->data_mr = syms.fn_reg_mr_iova2(
+            impl_->pd, ptr, size, reinterpret_cast<uint64_t>(ptr), static_cast<unsigned int>(access));
+    } else if (syms.fn_reg_mr != nullptr) {
+        impl_->data_mr = syms.fn_reg_mr(impl_->pd, ptr, size, access);
+    }
+
+    if (!impl_->data_mr) {
+        impl_->last_error = std::string("GPU MR registration failed (both DMA-BUF and ibv_reg_mr failed): ") +
+                            std::strerror(errno);
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool IbVerbsTransport::connect_rail_peers(
+    ncclComm_t nccl_comm,
+    cudaStream_t stream,
+    int my_rank,
+    int num_ranks,
+    int nvl_local_ranks) {
+    const int num_nodes = num_ranks / nvl_local_ranks;
+    const int node_id = my_rank / nvl_local_ranks;
+    const int local_rank = my_rank % nvl_local_ranks;
+    std::vector<int> peers(static_cast<size_t>(num_nodes), -1);
+    for (int n = 0; n < num_nodes; ++n) {
+        if (n == node_id) continue;
+        peers[static_cast<size_t>(n)] = n * nvl_local_ranks + local_rank;
+    }
+    return connect_peers(nccl_comm, stream, my_rank, num_ranks, peers);
+}
+
+bool IbVerbsTransport::connect_peers(
+    ncclComm_t nccl_comm,
+    cudaStream_t stream,
+    int my_rank,
+    int num_ranks,
+    const std::vector<int>& peer_world_ranks) {
+#if !defined(PACE_HAS_IBV_HEADERS)
+    (void)nccl_comm;
+    (void)stream;
+    (void)my_rank;
+    (void)num_ranks;
+    (void)peer_world_ranks;
+    impl_->last_error = "IbVerbsTransport built without <infiniband/verbs.h>";
+    return false;
+#else
+    if (!impl_->ctx || !impl_->pd || !impl_->data_mr) {
+        impl_->last_error = "IbVerbsTransport::connect_peers called before init_device + register_gpu_mr";
+        return false;
+    }
+    const auto& syms = get_ibv_symbols();
+
+    int local_active_peers = 0;
+    for (int wr : peer_world_ranks) {
+        if (wr >= 0) ++local_active_peers;
+    }
+
+    int max_peers = 0;
+    if (!nccl_allreduce_int(nccl_comm, stream, local_active_peers, ncclMax, &max_peers)) {
+        impl_->last_error = "ncclAllReduce(max_peers) failed during IB bootstrap";
+        return false;
+    }
+    int min_qps = 0, max_qps = 0;
+    if (!nccl_allreduce_int(nccl_comm, stream, impl_->num_qps_per_peer, ncclMin, &min_qps) ||
+        !nccl_allreduce_int(nccl_comm, stream, impl_->num_qps_per_peer, ncclMax, &max_qps)) {
+        impl_->last_error = "ncclAllReduce(num_qps_per_peer) failed during IB bootstrap";
+        return false;
+    }
+    // Use the minimum agreed QPs per peer across all ranks.
+    impl_->num_qps_per_peer = std::max(1, min_qps);
+    const int Q = impl_->num_qps_per_peer;
+
+    const int total_qps = std::max(1, local_active_peers * Q);
+    const int send_cqe = std::max(1024, total_qps * impl_->max_send_wr);
+    const int recv_cqe = std::max(1024, total_qps * impl_->max_recv_wr);
+
+    impl_->send_cq = syms.fn_create_cq(impl_->ctx, send_cqe, nullptr, nullptr, 0);
+    impl_->recv_cq = syms.fn_create_cq(impl_->ctx, recv_cqe, nullptr, nullptr, 0);
+    bool local_qp_ok = (impl_->send_cq != nullptr && impl_->recv_cq != nullptr);
+    if (!local_qp_ok) {
+        impl_->last_error = "ibv_create_cq failed";
+    }
+
+    impl_->peers.clear();
+    impl_->peers.resize(peer_world_ranks.size());
+
+    std::vector<QpExchangeEntry> local_entries;
+    local_entries.reserve(static_cast<size_t>(max_peers) * static_cast<size_t>(Q));
+
+    for (size_t p = 0; p < peer_world_ranks.size() && local_qp_ok; ++p) {
+        const int remote_world = peer_world_ranks[p];
+        impl_->peers[p].world_rank = remote_world;
+        if (remote_world < 0) continue;
+
+        impl_->peers[p].qps.resize(static_cast<size_t>(Q));
+        for (int q = 0; q < Q; ++q) {
+            struct ibv_qp_init_attr init_attr{};
+            init_attr.send_cq = impl_->send_cq;
+            init_attr.recv_cq = impl_->recv_cq;
+            init_attr.qp_type = IBV_QPT_RC;
+            init_attr.sq_sig_all = 0;
+            init_attr.cap.max_send_wr = static_cast<uint32_t>(impl_->max_send_wr);
+            init_attr.cap.max_recv_wr = static_cast<uint32_t>(impl_->max_recv_wr);
+            init_attr.cap.max_send_sge = 1;
+            init_attr.cap.max_recv_sge = 1;
+
+            struct ibv_qp* qp = syms.fn_create_qp(impl_->pd, &init_attr);
+            if (!qp) {
+                impl_->last_error = std::string("ibv_create_qp failed: ") + std::strerror(errno);
+                local_qp_ok = false;
+                break;
+            }
+            auto& qs = impl_->peers[p].qps[static_cast<size_t>(q)];
+            qs.qp = qp;
+            qs.max_send_wr = impl_->max_send_wr;
+            qs.user_wr_ids.assign(static_cast<size_t>(impl_->max_send_wr), 0);
+
+            QpExchangeEntry ent{};
+            ent.dst_world_rank = remote_world;
+            ent.qp_idx = static_cast<uint32_t>(q);
+            ent.qpn = qp->qp_num;
+            ent.psn = static_cast<uint32_t>((my_rank * 997 + remote_world * 31 + q * 7) & 0xFFFFFFu);
+            local_entries.push_back(ent);
+        }
+    }
+
+    int global_qp_ok = 0;
+    if (!nccl_allreduce_int(nccl_comm, stream, local_qp_ok ? 1 : 0, ncclMin, &global_qp_ok) ||
+        global_qp_ok != 1) {
+        if (impl_->last_error.empty()) {
+            impl_->last_error = "Remote peer failed IB CQ/QP creation";
+        }
+        return false;
+    }
+
+    const size_t max_entries = static_cast<size_t>(max_peers) * static_cast<size_t>(Q);
+    const size_t entry_bytes = sizeof(RankExchangeHeader) + max_entries * sizeof(QpExchangeEntry);
+    std::vector<uint8_t> send_blob(entry_bytes, 0);
+    std::vector<uint8_t> all_blobs(entry_bytes * static_cast<size_t>(num_ranks), 0);
+
+    RankExchangeHeader hdr{};
+    hdr.data_addr = reinterpret_cast<uint64_t>(impl_->data_buf);
+    hdr.data_rkey = impl_->data_mr->rkey;
+    hdr.lid = impl_->lid;
+    hdr.mtu = impl_->mtu;
+    hdr.link_layer = impl_->link_layer;
+    std::memcpy(hdr.gid, impl_->gid.raw, 16);
+    hdr.gid_valid = (impl_->gid_index >= 0) ? 1 : 0;
+    hdr.num_qps_per_peer = static_cast<uint8_t>(Q);
+    hdr.num_entries = static_cast<uint16_t>(local_entries.size());
+    std::memcpy(send_blob.data(), &hdr, sizeof(hdr));
+    if (!local_entries.empty()) {
+        std::memcpy(
+            send_blob.data() + sizeof(hdr),
+            local_entries.data(),
+            local_entries.size() * sizeof(QpExchangeEntry));
+    }
+
+    void* d_send = nullptr;
+    void* d_recv = nullptr;
+    if (cudaMalloc(&d_send, entry_bytes) != cudaSuccess ||
+        cudaMalloc(&d_recv, entry_bytes * static_cast<size_t>(num_ranks)) != cudaSuccess) {
+        if (d_send) cudaFree(d_send);
+        if (d_recv) cudaFree(d_recv);
+        impl_->last_error = "cudaMalloc failed for IB QP metadata ncclAllGather";
+        return false;
+    }
+
+    bool gather_ok =
+        cudaMemcpyAsync(d_send, send_blob.data(), entry_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+        ncclAllGather(d_send, d_recv, entry_bytes, ncclUint8, nccl_comm, stream) == ncclSuccess &&
+        cudaMemcpyAsync(all_blobs.data(), d_recv, all_blobs.size(), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess;
+    cudaFree(d_send);
+    cudaFree(d_recv);
+    if (!gather_ok) {
+        impl_->last_error = "ncclAllGather failed for IB QP metadata exchange";
+        return false;
+    }
+
+    bool local_connect_ok = true;
+    for (size_t p = 0; p < impl_->peers.size() && local_connect_ok; ++p) {
+        const int remote_world = impl_->peers[p].world_rank;
+        if (remote_world < 0) continue;
+
+        const uint8_t* rbase = all_blobs.data() + static_cast<size_t>(remote_world) * entry_bytes;
+        RankExchangeHeader rhdr{};
+        std::memcpy(&rhdr, rbase, sizeof(rhdr));
+        impl_->peers[p].remote_addr = rhdr.data_addr;
+        impl_->peers[p].remote_rkey = rhdr.data_rkey;
+
+        const auto* rentries = reinterpret_cast<const QpExchangeEntry*>(rbase + sizeof(rhdr));
+        for (int q = 0; q < Q && local_connect_ok; ++q) {
+            bool found_remote = false;
+            uint32_t remote_qpn = 0;
+            uint32_t remote_psn = 0;
+            for (uint16_t e = 0; e < rhdr.num_entries; ++e) {
+                if (rentries[e].dst_world_rank == my_rank && rentries[e].qp_idx == static_cast<uint32_t>(q)) {
+                    remote_qpn = rentries[e].qpn;
+                    remote_psn = rentries[e].psn;
+                    found_remote = true;
+                    break;
+                }
+            }
+            if (!found_remote) {
+                impl_->last_error = "Missing matching remote QP entry from rank " + std::to_string(remote_world);
+                local_connect_ok = false;
+                break;
+            }
+            const uint32_t local_psn = static_cast<uint32_t>((my_rank * 997 + remote_world * 31 + q * 7) & 0xFFFFFFu);
+            const bool use_grh = (impl_->link_layer == IBV_LINK_LAYER_ETHERNET ||
+                                  rhdr.link_layer == IBV_LINK_LAYER_ETHERNET ||
+                                  impl_->gid_index >= 0 || rhdr.gid_valid != 0);
+            if (!impl_->transition_qp(
+                    impl_->peers[p].qps[static_cast<size_t>(q)].qp,
+                    local_psn, remote_qpn, remote_psn,
+                    rhdr.lid, rhdr.mtu, rhdr.gid, use_grh)) {
+                local_connect_ok = false;
+                break;
+            }
+            if (!impl_->post_recv_batch(static_cast<int>(p), q, impl_->max_recv_wr)) {
+                local_connect_ok = false;
+                break;
+            }
+        }
+    }
+
+    if (local_connect_ok) {
+        impl_->setup_flush_qp();
+    }
+
+    // Collective barrier + consensus check so all ranks have QPs in RTS and
+    // pre-posted recv WRs before any RDMA Write With Immediate is issued.
+    int global_connect_ok = 0;
+    if (!nccl_allreduce_int(nccl_comm, stream, local_connect_ok ? 1 : 0, ncclMin, &global_connect_ok)) {
+        impl_->last_error = "ncclAllReduce(connect_ok) failed after IB QP transition";
+        return false;
+    }
+    if (global_connect_ok != 1) {
+        if (impl_->last_error.empty()) {
+            impl_->last_error = "Remote peer failed IB QP transition";
+        }
+        return false;
+    }
+    return true;
+#endif
+}
+
+void IbVerbsTransport::shutdown() {
+#if defined(PACE_HAS_IBV_HEADERS)
+    if (impl_) impl_->teardown();
+#endif
+}
+
+bool IbVerbsTransport::post_rdma_write(
+    int peer_idx,
+    size_t local_off,
+    size_t remote_off,
+    size_t bytes,
+    uint64_t wr_id,
+    bool signaled,
+    int qp_hint) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    return impl_->post_send_common(
+        peer_idx, IBV_WR_RDMA_WRITE, local_off, remote_off, bytes, 0u, wr_id, signaled, qp_hint);
+#else
+    (void)peer_idx; (void)local_off; (void)remote_off; (void)bytes; (void)wr_id; (void)signaled; (void)qp_hint;
+    return false;
+#endif
+}
+
+bool IbVerbsTransport::post_rdma_write_imm(
+    int peer_idx,
+    size_t local_off,
+    size_t remote_off,
+    size_t bytes,
+    uint32_t imm_data,
+    uint64_t wr_id,
+    bool signaled,
+    int qp_hint) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    return impl_->post_send_common(
+        peer_idx, IBV_WR_RDMA_WRITE_WITH_IMM, local_off, remote_off, bytes, imm_data, wr_id, signaled, qp_hint);
+#else
+    (void)peer_idx; (void)local_off; (void)remote_off; (void)bytes; (void)imm_data; (void)wr_id; (void)signaled; (void)qp_hint;
+    return false;
+#endif
+}
+
+bool IbVerbsTransport::post_imm_only(
+    int peer_idx,
+    uint32_t imm_data,
+    uint64_t wr_id,
+    bool signaled,
+    int qp_hint) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    return impl_->post_send_common(
+        peer_idx, IBV_WR_RDMA_WRITE_WITH_IMM, 0, 0, 0, imm_data, wr_id, signaled, qp_hint);
+#else
+    (void)peer_idx; (void)imm_data; (void)wr_id; (void)signaled; (void)qp_hint;
+    return false;
+#endif
+}
+
+int IbVerbsTransport::poll_send_cq(uint64_t* out_wr_ids, int max_wc) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    return impl_->poll_send_cq_impl(out_wr_ids, max_wc);
+#else
+    (void)out_wr_ids; (void)max_wc;
+    return 0;
+#endif
+}
+
+int IbVerbsTransport::poll_recv_cq(IbRecvEvent* out_events, int max_wc) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    return impl_->poll_recv_cq_impl(out_events, max_wc);
+#else
+    (void)out_events; (void)max_wc;
+    return 0;
+#endif
+}
+
+void IbVerbsTransport::flush_gpu_recv(size_t gpu_off) {
+#if defined(PACE_HAS_IBV_HEADERS)
+    impl_->flush_gpu_recv_impl(gpu_off);
+#else
+    (void)gpu_off;
+#endif
+}
+
+int IbVerbsTransport::sq_available(int peer_idx, int qp_hint) const {
+#if defined(PACE_HAS_IBV_HEADERS)
+    if (peer_idx < 0 || peer_idx >= static_cast<int>(impl_->peers.size())) return 0;
+    const auto& p = impl_->peers[peer_idx];
+    if (p.qps.empty()) return 0;
+    const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % static_cast<int>(p.qps.size());
+    const auto& q = p.qps[qp_idx];
+    return std::max(0, q.max_send_wr - kMinSendCqReserve - q.inflight);
+#else
+    (void)peer_idx; (void)qp_hint;
+    return 0;
+#endif
+}
+
+int IbVerbsTransport::num_qps_per_peer() const {
+    return impl_->num_qps_per_peer;
+}
+
+std::string IbVerbsTransport::nic_local_cpulist() const {
+    return impl_->nic_cpulist;
+}
+
+const std::string& IbVerbsTransport::last_error() const {
+    return impl_->last_error;
+}
+
+const std::string& IbVerbsTransport::hca_name() const {
+    return impl_->hca_name;
+}
+
+int IbVerbsTransport::port_num() const {
+    return impl_->port_num;
+}
+
+bool IbVerbsTransport::gdr_flush_enabled() const {
+    return impl_->gdr_flush_enabled;
+}
+
+bool IbVerbsTransport::used_dmabuf() const {
+    return impl_->used_dmabuf;
+}
+
+}  // namespace pace

@@ -2,7 +2,9 @@
 #define __GIN_COMM_HPP_H__
 
 #include <optional>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <functional>
 #include <pybind11/pybind11.h>
@@ -10,9 +12,18 @@
 #include <torch/types.h>
 #include "nccl.h"
 #include "nccl_device.h"
+#include "runtime/zero_sm_host_cord.hpp"
 #include "services/event.hpp"
 
 namespace pace {
+
+class IbVerbsTransport;
+
+enum class ZeroSmRdmaBackend : int {
+    Auto = 0,
+    IbVerbs = 1,
+    GinCord = 2,
+};
 
 #define SIGNAL_BYTES (sizeof(int) * 1048576)
 constexpr int kMaxArgs = 256;
@@ -62,6 +73,17 @@ struct Transport {
     ncclDevComm dev_comm{};
     uint32_t gin_sigs = 0, gin_qps = 0;
     bool active = false;
+
+    ZeroSmRdmaBackend zero_sm_rdma_backend_req = ZeroSmRdmaBackend::Auto;
+    bool zero_sm_uses_ib_verbs = false;
+    ZeroSmHostCordMode host_cord_mode = ZeroSmHostCordMode::None;
+    size_t host_cord_slot_bytes = 0;
+    bool host_cord_ag_use_ring = true;
+    std::shared_ptr<IbVerbsTransport> ib_transport;
+    std::unique_ptr<ZeroSmHostCord> host_cord;
+
+    Transport();
+    ~Transport();
 };
 
 // The symmetric data/signal buffer, its registration window, and peer table.
@@ -79,6 +101,11 @@ struct CommBuffer {
 // Launch streams + kernel-argument marshaling (batched memops).
 struct LaunchContext {
     at::cuda::CUDAStream kstream, c1_stream, c2_stream, c3_stream;
+    // Auxiliary non-blocking streams created lazily when the true 0SM host
+    // coordinator (ib_verbs backend) is active.
+    cudaStream_t host_sync_stream = nullptr;
+    cudaStream_t ack_relay_stream = nullptr;
+    cudaStream_t c2_ack_relay_stream = nullptr;
     uint64_t *args_gpu = nullptr, *args_host_buffer = nullptr;
     CUstreamBatchMemOpParams *mparam = nullptr;
     int unroll = 0, nvl_ring = 0, rdma_ring = 0, num_sms = 0;
@@ -132,6 +159,8 @@ public:
 
     int Connect(pybind11::bytearray head_info);
 
+    std::string ZeroSmRdmaBackendName() const;
+
     void FillArgs(const int& u64s);
 
     void Destroy();
@@ -175,7 +204,7 @@ public:
     bool d2d_over_p2p = false;
 
     SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key,
-           bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0);
+           bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0, int zero_sm_rdma_backend = 0);
     ~SGComm();
 
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
@@ -183,6 +212,7 @@ public:
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
 
     bool is_ring_mode() const { return ring_mode; };
+    std::string zero_sm_rdma_backend() const { return comm.ZeroSmRdmaBackendName(); };
 
     // The SG kernel-selection gate. num_sms == 0 selects the 0-SM stream path
     // (scattergatherfunc); num_sms > 0 selects the SM-resident kernel
@@ -215,12 +245,13 @@ public:
     // launch streams.
     std::mutex lock;
 
-    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0);
+    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0, int zero_sm_rdma_backend = 0);
     ~AGComm();
 
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    std::string zero_sm_rdma_backend() const { return comm.ZeroSmRdmaBackendName(); };
 
     std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping);
 };

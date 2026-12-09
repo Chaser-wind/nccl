@@ -18,6 +18,8 @@
 #include <pybind11/pytypes.h>
 #include <torch/types.h>
 #include "runtime/gincomm.hpp"
+#include "runtime/ib_verbs_transport.hpp"
+#include "runtime/zero_sm_host_cord.hpp"
 #include "util/error.hpp"
 #include "device/sync.cuh"
 #include "device/configs.cuh"
@@ -145,7 +147,54 @@ void ipc_shm_barrier(void* shm_ptr, int num_ranks, size_t barrier_offset) {
     }
 }
 
+bool comm_debug_enabled() {
+    const char* v = std::getenv("PACE_DEBUG");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+ZeroSmRdmaBackend resolve_zero_sm_rdma_backend(ZeroSmRdmaBackend req) {
+    const char* env = std::getenv("PACE_ZERO_SM_RDMA_BACKEND");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "auto") == 0) return ZeroSmRdmaBackend::Auto;
+        if (std::strcmp(env, "ib_verbs") == 0) return ZeroSmRdmaBackend::IbVerbs;
+        if (std::strcmp(env, "gin_cord") == 0) return ZeroSmRdmaBackend::GinCord;
+        throw std::invalid_argument(
+            std::string("Invalid PACE_ZERO_SM_RDMA_BACKEND='") + env +
+            "'; expected 'auto', 'ib_verbs', or 'gin_cord'");
+    }
+    return req;
+}
+
+bool comm_allreduce_min_int(ncclComm_t nccl_comm, cudaStream_t stream, int local_val, int* out_val) {
+    int* d_buf = nullptr;
+    if (cudaMalloc(&d_buf, 2 * sizeof(int)) != cudaSuccess) return false;
+    bool ok = (cudaMemcpyAsync(d_buf, &local_val, sizeof(int), cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+              (ncclAllReduce(d_buf, d_buf + 1, 1, ncclInt, ncclMin, nccl_comm, stream) == ncclSuccess) &&
+              (cudaMemcpyAsync(out_val, d_buf + 1, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+              (cudaStreamSynchronize(stream) == cudaSuccess);
+    cudaFree(d_buf);
+    return ok;
+}
+
+void destroy_aux_streams(LaunchContext& launch) {
+    if (launch.host_sync_stream != nullptr) {
+        cudaStreamDestroy(launch.host_sync_stream);
+        launch.host_sync_stream = nullptr;
+    }
+    if (launch.ack_relay_stream != nullptr) {
+        cudaStreamDestroy(launch.ack_relay_stream);
+        launch.ack_relay_stream = nullptr;
+    }
+    if (launch.c2_ack_relay_stream != nullptr) {
+        cudaStreamDestroy(launch.c2_ack_relay_stream);
+        launch.c2_ack_relay_stream = nullptr;
+    }
+}
+
 } // anonymous namespace
+
+Transport::Transport() = default;
+Transport::~Transport() = default;
 
 LaunchContext::LaunchContext()
     : kstream(at::cuda::getStreamFromPool(true)),
@@ -190,9 +239,8 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
         // num_sms==0 path (scattergatherfunc) builds batches of
         // num_nodes * num_local_ranks entries (pre_c1/post_c1); num_local_ranks
         // alone overflows on multi-node (num_nodes>1), corrupting the heap.
-        // num_nodes * num_local_ranks == num_ranks, so num_ranks covers it (and
-        // equals num_local_ranks in the single-node case).
-        launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * num_ranks);
+        // num_nodes * num_local_ranks == num_ranks, so max(num_ranks, 4) covers it.
+        launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * std::max(num_ranks, 4));
     } else {
         launch.mparam = (CUstreamBatchMemOpParams*)malloc(sizeof(CUstreamBatchMemOpParams) * kMaxArgs * 8);
     }
@@ -363,10 +411,27 @@ int Comm::Connect(pybind11::bytearray head_info) {
         // Gates the GIN / ncclDevComm setup below.
         topo.n_lsa_teams = topo.num_ranks / topo.nvl_local_ranks;
 
+        // Run post_connect_fn now that topo.nvl_local_ranks + n_lsa_teams
+        // are authoritative. Sizes buffer_bytes + gin_sigs + host_cord_mode
+        // based on the real values.
+        if (post_connect_fn) post_connect_fn();
+
+        const ZeroSmRdmaBackend eff_backend =
+            resolve_zero_sm_rdma_backend(transport.zero_sm_rdma_backend_req);
+        const bool try_ib_verbs =
+            (topo.n_lsa_teams > 1) &&
+            (launch.num_sms == 0) &&
+            (transport.host_cord_mode != ZeroSmHostCordMode::None) &&
+            (eff_backend == ZeroSmRdmaBackend::Auto || eff_backend == ZeroSmRdmaBackend::IbVerbs);
+        const bool wants_gin =
+            (topo.n_lsa_teams > 1) &&
+            (transport.gin_sigs > 0 || transport.gin_qps > 0);
+
         // Pre-validate GIN stride compatibility before allocating / registering
-        // memory so invalid overrides fail fast without leaking comm resources.
-        ncclDevCommRequirements gin_reqs_probe = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-        if (topo.n_lsa_teams > 1) {
+        // memory when GIN is definitely going to be used (not skipped by
+        // ib_verbs or gin-less comms like PPComm).
+        if (wants_gin && !try_ib_verbs) {
+            ncclDevCommRequirements gin_reqs_probe = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
             try {
                 configure_gin_connection(props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
             } catch (...) {
@@ -375,11 +440,6 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 throw;
             }
         }
-
-        // Run post_connect_fn now that topo.nvl_local_ranks + n_lsa_teams
-        // are authoritative. Sizes buffer_bytes + gin_sigs based on the real
-        // values.
-        if (post_connect_fn) post_connect_fn();
         NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
@@ -408,26 +468,134 @@ int Comm::Connect(pybind11::bytearray head_info) {
         }
 
         if (topo.n_lsa_teams > 1) {
-            HOST_ASSERT(transport.gin_sigs > 0);
-            const size_t signal_count = transport.gin_sigs;
-            const int gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
-            ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-            reqs.ginSignalCount = signal_count;
-            reqs.ginContextCount = gin_context_count;
-            reqs.ginExclusiveContexts = true;
-            reqs.ginQueueDepth = 1024;
-            configure_gin_connection(props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
-            NCCLCHECK(ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm));
-            if (transport.dev_comm.ginSignalCount < signal_count) {
-                printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
-                HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+            if (try_ib_verbs) {
+                auto ib = std::make_shared<IbVerbsTransport>();
+                std::string ib_fail_reason;
+                bool local_init_ok = ib->init_device(topo.cuda_device_id);
+                if (local_init_ok) {
+                    local_init_ok = ib->register_gpu_mr(buffer.data_buffer, buffer.buffer_bytes);
+                }
+                if (!local_init_ok) {
+                    ib_fail_reason = ib->last_error();
+                }
+
+                int global_init_ok = 0;
+                if (!comm_allreduce_min_int(transport.global_comm, launch.kstream, local_init_ok ? 1 : 0, &global_init_ok)) {
+                    global_init_ok = 0;
+                    if (ib_fail_reason.empty()) ib_fail_reason = "Collective consensus failed during IB Verbs init";
+                }
+
+                if (global_init_ok == 1) {
+                    bool conn_ok = ib->connect_rail_peers(
+                        transport.global_comm, launch.kstream,
+                        topo.rank, topo.num_ranks, topo.nvl_local_ranks);
+                    if (!conn_ok) {
+                        ib_fail_reason = ib->last_error();
+                    }
+                    if (conn_ok) {
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.host_sync_stream, cudaStreamNonBlocking));
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.ack_relay_stream, cudaStreamNonBlocking));
+                        CUDACHECK(cudaStreamCreateWithFlags(&launch.c2_ack_relay_stream, cudaStreamNonBlocking));
+
+                        ZeroSmHostCordConfig cord_cfg;
+                        cord_cfg.mode = transport.host_cord_mode;
+                        cord_cfg.rank = topo.rank;
+                        cord_cfg.num_local_ranks = topo.nvl_local_ranks;
+                        cord_cfg.num_ranks = topo.num_ranks;
+                        cord_cfg.ring = std::max(1, std::max(launch.nvl_ring, launch.rdma_ring));
+                        cord_cfg.slot_bytes = transport.host_cord_slot_bytes;
+                        cord_cfg.ag_use_ring = transport.host_cord_ag_use_ring;
+
+                        auto cord = std::make_unique<ZeroSmHostCord>(cord_cfg, ib);
+                        bool local_cord_ok = cord->start();
+                        if (!local_cord_ok) {
+                            ib_fail_reason = cord->error_message();
+                        }
+                        int global_cord_ok = 0;
+                        if (!comm_allreduce_min_int(transport.global_comm, launch.kstream, local_cord_ok ? 1 : 0, &global_cord_ok)) {
+                            global_cord_ok = 0;
+                        }
+                        if (global_cord_ok == 1) {
+                            transport.ib_transport = std::move(ib);
+                            transport.host_cord = std::move(cord);
+                            transport.zero_sm_uses_ib_verbs = true;
+                            if (topo.rank == 0 && comm_debug_enabled()) {
+                                printf("[rank %d]: PACE 0SM using true-0SM ib_verbs backend (HCA=%s:%d, dmabuf=%d, gdr_flush=%d)\n",
+                                       topo.rank,
+                                       transport.ib_transport->hca_name().c_str(),
+                                       transport.ib_transport->port_num(),
+                                       transport.ib_transport->used_dmabuf() ? 1 : 0,
+                                       transport.ib_transport->gdr_flush_enabled() ? 1 : 0);
+                            }
+                        } else {
+                            cord->stop();
+                            destroy_aux_streams(launch);
+                            if (ib_fail_reason.empty()) {
+                                ib_fail_reason = "ZeroSmHostCord start failed on one or more ranks";
+                            }
+                        }
+                    }
+                }
+
+                if (!transport.zero_sm_uses_ib_verbs) {
+                    ib->shutdown();
+                    if (ib_fail_reason.empty()) {
+                        ib_fail_reason = "IB Verbs GPUDirect RDMA unavailable on one or more ranks";
+                    }
+                    if (eff_backend == ZeroSmRdmaBackend::IbVerbs) {
+                        free(buffer.p2p_ptrs);
+                        buffer.p2p_ptrs = nullptr;
+                        ncclCommWindowDeregister(transport.global_comm, buffer.gin_win);
+                        buffer.gin_win = nullptr;
+                        ncclMemFree(buffer.data_buffer);
+                        buffer.data_buffer = nullptr;
+                        NcclCommRegistry::instance().release(topo.topo_key);
+                        transport.global_comm = nullptr;
+                        throw std::runtime_error(
+                            "[PACE] rdma_backend='ib_verbs' explicitly requested, but initialization failed: " +
+                            ib_fail_reason);
+                    }
+                    if (topo.rank == 0 && comm_debug_enabled()) {
+                        printf("[rank %d]: PACE 0SM ib_verbs unavailable (%s); falling back to gin_cord\n",
+                               topo.rank, ib_fail_reason.c_str());
+                    }
+                }
             }
-            if (transport.dev_comm.ginContextCount < gin_context_count) {
-                printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
-                    topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
-                HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+
+            if (!transport.zero_sm_uses_ib_verbs && wants_gin) {
+                HOST_ASSERT(transport.gin_sigs > 0);
+                const size_t signal_count = transport.gin_sigs;
+                const int gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+                ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+                reqs.ginSignalCount = signal_count;
+                reqs.ginContextCount = gin_context_count;
+                reqs.ginExclusiveContexts = true;
+                reqs.ginQueueDepth = 1024;
+                try {
+                    configure_gin_connection(props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
+                } catch (...) {
+                    free(buffer.p2p_ptrs);
+                    buffer.p2p_ptrs = nullptr;
+                    ncclCommWindowDeregister(transport.global_comm, buffer.gin_win);
+                    buffer.gin_win = nullptr;
+                    ncclMemFree(buffer.data_buffer);
+                    buffer.data_buffer = nullptr;
+                    NcclCommRegistry::instance().release(topo.topo_key);
+                    transport.global_comm = nullptr;
+                    throw;
+                }
+                NCCLCHECK(ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm));
+                if (transport.dev_comm.ginSignalCount < signal_count) {
+                    printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
+                    HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+                }
+                if (transport.dev_comm.ginContextCount < gin_context_count) {
+                    printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
+                        topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
+                    HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+                }
+                first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
             }
-            first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
         }
     }
 
@@ -457,6 +625,16 @@ int Comm::Connect(pybind11::bytearray head_info) {
     return 0;
 }
 
+std::string Comm::ZeroSmRdmaBackendName() const {
+    if (buffer.use_ipc_path || topo.n_lsa_teams <= 1) {
+        return "local";
+    }
+    if (transport.zero_sm_uses_ib_verbs) {
+        return "ib_verbs";
+    }
+    return "gin_cord";
+}
+
 void Comm::FillArgs(const int& u64s) {
     HOST_ASSERT(launch.num_sms > 0);
 
@@ -484,17 +662,38 @@ void Comm::Destroy() {
         }
         CUDACHECK(cudaFree(buffer.data_buffer));
     } else {
+        if (transport.zero_sm_uses_ib_verbs) {
+            CUDACHECK(cudaStreamSynchronize(launch.kstream));
+            CUDACHECK(cudaStreamSynchronize(launch.c1_stream));
+            CUDACHECK(cudaStreamSynchronize(launch.c2_stream));
+            CUDACHECK(cudaStreamSynchronize(launch.c3_stream));
+            if (launch.host_sync_stream) CUDACHECK(cudaStreamSynchronize(launch.host_sync_stream));
+            if (launch.ack_relay_stream) CUDACHECK(cudaStreamSynchronize(launch.ack_relay_stream));
+            if (launch.c2_ack_relay_stream) CUDACHECK(cudaStreamSynchronize(launch.c2_ack_relay_stream));
+            if (transport.host_cord) {
+                transport.host_cord->drain();
+            }
+        }
+
         // Barrier all ranks on this (possibly shared) ncclComm so the collective
         // teardown happens in lock-step across ranks.
         NCCLCHECK(ncclAllReduce(nullptr, nullptr, 0, ncclFloat, ncclSum, transport.global_comm, launch.kstream));
         CUDACHECK(cudaStreamSynchronize(launch.kstream));
 
-        // Destroy this Comm's GIN device-comm (created per-Comm only for the
-        // inter-LSA-team path in Connect); the shared ncclComm is released below.
-        // Gate on topo.n_lsa_teams (set in Connect from ncclCommQueryProperties)
-        // — not num_nodes — so hypernode-intranode (single LSA team spanning
-        // multiple physical boxes) skips the destroy since no gdaki was set up.
-        if (topo.n_lsa_teams > 1) {
+        if (transport.zero_sm_uses_ib_verbs) {
+            transport.host_cord.reset();
+            if (transport.ib_transport) {
+                transport.ib_transport->shutdown();
+                transport.ib_transport.reset();
+            }
+            destroy_aux_streams(launch);
+            transport.zero_sm_uses_ib_verbs = false;
+        } else if (topo.n_lsa_teams > 1 && (transport.gin_sigs > 0 || transport.gin_qps > 0)) {
+            // Destroy this Comm's GIN device-comm (created per-Comm only for the
+            // inter-LSA-team path in Connect); the shared ncclComm is released below.
+            // Gate on topo.n_lsa_teams (set in Connect from ncclCommQueryProperties)
+            // — not num_nodes — so hypernode-intranode (single LSA team spanning
+            // multiple physical boxes) skips the destroy since no gdaki was set up.
             NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
         }
 

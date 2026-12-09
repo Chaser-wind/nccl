@@ -34,7 +34,12 @@ class SGComm(BaseComm):
             c.nvl_ring_size, c.rdma_ring_size, c.num_sms, topo_key,
             z.use_graph, z.force_graph_capture, z.min_graph_nodes, z.d2d_over_p2p,
             c.kernel_backend_code(), c.resolved_p2p_domain_size(),
+            z.rdma_backend_code(),
         )
+
+    @property
+    def zero_sm_rdma_backend(self) -> str:
+        return self.runtime.zero_sm_rdma_backend
 
     @staticmethod
     def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: Optional[int] = None) -> CommConfig:

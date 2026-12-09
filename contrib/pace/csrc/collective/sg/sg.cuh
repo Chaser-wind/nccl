@@ -12,6 +12,8 @@
 
 namespace pace {
 
+class ZeroSmHostCord;
+
 void clear_sg_zero_sm_graph_cache();
 
 void scattergatherfunc(
@@ -39,7 +41,10 @@ void scattergatherfunc(
     bool use_graph = false,
     bool force_graph_capture = false,
     int min_graph_nodes = 32,
-    void* peer_scratch = nullptr);
+    void* peer_scratch = nullptr,
+    ZeroSmHostCord* host_cord = nullptr,
+    cudaStream_t host_sync_stream = nullptr,
+    cudaStream_t c2_ack_relay_stream = nullptr);
 
 void scattergather_kernel_func(
     uint64_t* args_host,

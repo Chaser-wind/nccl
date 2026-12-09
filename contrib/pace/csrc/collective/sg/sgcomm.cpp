@@ -65,6 +65,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
 }
 
 SGComm::~SGComm() {
+    clear_sg_zero_sm_graph_cache();
 }
 
 std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::ScatterGather(const std::vector<torch::Tensor>& src, const int scatter_dim, const int gather_dim, std::optional<EventHandle>& previous_event, const bool async, const std::optional<std::vector<torch::Tensor>>& out) {
@@ -182,30 +183,39 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
     }
     const bool use_kernel = (comm.launch.num_sms > 0);
     if (use_kernel) {
-        // Kernel version: single kernel with time-multiplexed lambdas
         scattergather_kernel_func(
             args_host, args_dev, num_tensors,
             comm.buffer.gin_win, comm.buffer.data_buffer, comm.buffer.signal_buffer, nullptr,
             comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring, capture_round_n,
             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
             comm.transport.dev_comm, comm.launch.num_sms > 0 ? comm.launch.num_sms : 16, launch_stream,
-            scatter_dim);
+            scatter_dim, comm.launch.kernel_backend);
     } else {
-        // Original stream-based version. scattergatherfunc now uses a
-        // single copy_stream (c1_stream) for all CE ops — c1/c2/c3 are
-        // issued in order on it with c3 lagged K slots (see sg.cu).
-        if (comm.launch.num_sms == 0) {
-            stream_wait(comm.launch.c1_stream, launch_stream);
+        void* peer_scratch = nullptr;
+        if (comm.buffer.scratch_bytes != 0) {
+            const int next = (comm.topo.rank + 1) % comm.topo.nvl_local_ranks;
+            peer_scratch = static_cast<uint8_t*>(comm.buffer.p2p_ptrs[next])
+                         + comm.buffer.buffer_bytes + SIGNAL_BYTES;
         }
-        // Per-tensor S-row byte stride for the 0-SM stream path (== dense row
-        // size for contiguous inputs; the strided QKV-view pitch otherwise).
+        stream_wait(comm.launch.c1_stream, launch_stream);
+        if (peer_scratch == nullptr) {
+            stream_wait(comm.launch.c2_stream, launch_stream);
+        }
         std::vector<uint64_t> src_row_strides(num_tensors);
         for (int i = 0; i < num_tensors; ++i) {
             src_row_strides[i] = static_cast<uint64_t>(src[i].stride(0)) * esize;
         }
-        scattergatherfunc(layouts, rlayouts, comm.buffer.gin_win, comm.buffer.data_buffer, comm.buffer.signal_buffer, comm.buffer.p2p_ptrs, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring, comm.buffer.send_slots, capture_round_n, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.launch.mparam, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.c1_stream, src_row_strides);
-        if (comm.launch.num_sms == 0) {
-            stream_wait(launch_stream, comm.launch.c1_stream);
+        scattergatherfunc(
+            layouts, rlayouts, comm.buffer.gin_win, comm.buffer.data_buffer,
+            comm.buffer.signal_buffer, comm.buffer.p2p_ptrs, comm.launch.unroll,
+            comm.launch.nvl_ring, comm.launch.rdma_ring, comm.buffer.send_slots,
+            capture_round_n, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
+            comm.launch.mparam, comm.transport.dev_comm, comm.launch.num_sms,
+            launch_stream, comm.launch.c1_stream, comm.launch.c2_stream, src_row_strides,
+            use_graph, force_graph_capture, min_graph_nodes, peer_scratch);
+        stream_wait(launch_stream, comm.launch.c1_stream);
+        if (peer_scratch == nullptr) {
+            stream_wait(launch_stream, comm.launch.c2_stream);
         }
     }
     if (async) {

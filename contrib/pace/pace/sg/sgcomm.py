@@ -30,19 +30,28 @@ class SGComm(BaseComm):
         )
 
     @staticmethod
-    def get_recommended_config(num_local_ranks: int, num_ranks: int) -> CommConfig:
+    def get_recommended_config(num_local_ranks: int, num_ranks: int, num_sms: int = 32) -> CommConfig:
         """
-        Recommended data-ring configs, tuned per GPU and node count.
+        Recommended data-ring configs, tuned per GPU, node count, and SM budget.
 
         Selection logic:
-          Multinode (any GPU):
-              unroll=16, nvl_ring=4, rdma_ring=4, num_sms=32.
-          Intranode (H100 sm_90): unroll=4, nvl_ring=4, rdma_ring=2, num_sms=32.
-          Intranode (B300 sm_100+): unroll=16, nvl_ring=4, rdma_ring=2, num_sms=32.
+          0-SM (num_sms == 0):
+              Intranode: unroll=1024 (16 MiB/slot), nvl_ring=2, rdma_ring=0, num_sms=0.
+              Multinode: unroll=512  (8 MiB/slot),  nvl_ring=2, rdma_ring=2, num_sms=0.
+          SM-resident (num_sms > 0):
+              Multinode (any GPU):
+                  unroll=16, nvl_ring=4, rdma_ring=4, num_sms=num_sms.
+              Intranode (H100 sm_90): unroll=4, nvl_ring=4, rdma_ring=2, num_sms=num_sms.
+              Intranode (B300 sm_100+): unroll=16, nvl_ring=4, rdma_ring=2, num_sms=num_sms.
         """
         is_multinode = (num_local_ranks != num_ranks)
+        if num_sms == 0:
+            if is_multinode:
+                return CommConfig(slot_unroll=512, nvl_ring_size=2, rdma_ring_size=2, num_sms=0)
+            return CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
+
         if is_multinode:
-            return CommConfig(16, 4, 4, 32)
+            return CommConfig(16, 4, 4, num_sms)
 
         # Detect GPU type via compute capability (sm_90 = H100, sm_100+ = Blackwell).
         # Fallback to H100 values if detection fails (e.g. no CUDA context yet).
@@ -53,7 +62,6 @@ class SGComm(BaseComm):
             cc_major = 9  # Assume H100.
         is_blackwell = cc_major >= 10
 
-        num_sms = 32
         if is_blackwell:
             return CommConfig(16, 4, 2, num_sms)
         return CommConfig(4, 4, 2, num_sms)

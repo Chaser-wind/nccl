@@ -14,7 +14,7 @@ __host__ __device__ constexpr dtype_t align_up(dtype_t a, dtype_t b) {
 
 template <typename T>
 __host__ __device__ __forceinline__ void get_work_range(
-    const T& works, const int& workers, const int& worker_id, T& start, T& end) {
+    T works, int workers, int worker_id, T& start, T& end) {
     const T basic_tokens = works / workers;
     const T remain_tokens = works - basic_tokens * workers;
     start = basic_tokens * worker_id + (worker_id > remain_tokens ? remain_tokens : worker_id);
@@ -23,7 +23,7 @@ __host__ __device__ __forceinline__ void get_work_range(
 
 template <typename T>
 __host__ __device__ __forceinline__ void get_range_index(
-    const T& members, const T& ranges, const T& member_id, T& range_id) {
+    T members, T ranges, T member_id, T& range_id) {
     const T basic_range_len = members / ranges;
     const T remain_members = members - basic_range_len * ranges;
     const T long_part = remain_members * (basic_range_len + 1);
@@ -36,7 +36,7 @@ __host__ __device__ __forceinline__ void get_range_index(
 
 template <typename T>
 __host__ __device__ __forceinline__ void div_and_remain(
-    const T& main, const T& div, T& multiple, T& remain) {
+    T main, T div, T& multiple, T& remain) {
     multiple = main / div;
     remain = main - multiple * div;
 }

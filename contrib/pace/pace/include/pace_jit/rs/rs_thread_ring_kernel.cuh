@@ -699,7 +699,7 @@ pace_reduce_scatter_thread_ring(
     // Mode 2: Single-Node Bidirectional NVLink Ring (with optional WG=4 split)
     // =========================================================================
     else if constexpr (kNumNodes == 1 && kNumLocalRanks > 1) {
-        const bool wg_work = kUseWG && (seg_batch >= static_cast<size_t>(kWG));
+        const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
         constexpr int kWGthreads = kThreadCtaThreads / kWG;
         const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
         const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
@@ -787,10 +787,15 @@ pace_reduce_scatter_thread_ring(
         }
 
         if (wg_tid == 0) {
-            const size_t my_segs = wg_work ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
-                                           : seg_batch;
-            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
-                         my_gstart + static_cast<uint64_t>(my_segs));
+            const size_t my_segs = wg_work
+                                       ? ((static_cast<size_t>(wg) < seg_batch)
+                                              ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                              : 0ULL)
+                                       : seg_batch;
+            if (my_segs > 0) {
+                st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+                             my_gstart + static_cast<uint64_t>(my_segs));
+            }
         }
     }
     // =========================================================================
@@ -885,7 +890,7 @@ pace_reduce_scatter_thread_ring(
         ncclGin gin{devComm, sm_id};
         ncclTeam world = ncclTeamWorld(devComm);
 
-        const bool wg_work = kUseWG && (seg_batch >= static_cast<size_t>(kWG));
+        const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
         constexpr int kWGthreads = kThreadCtaThreads / kWG;
         const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
         const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
@@ -1034,10 +1039,15 @@ pace_reduce_scatter_thread_ring(
         }
 
         if (wg_tid == 0) {
-            const size_t my_segs = wg_work ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
-                                           : seg_batch;
-            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
-                         my_gstart + static_cast<uint64_t>(my_segs));
+            const size_t my_segs = wg_work
+                                       ? ((static_cast<size_t>(wg) < seg_batch)
+                                              ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                              : 0ULL)
+                                       : seg_batch;
+            if (my_segs > 0) {
+                st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+                             my_gstart + static_cast<uint64_t>(my_segs));
+            }
         }
     }
 }

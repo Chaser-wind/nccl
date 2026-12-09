@@ -1,0 +1,250 @@
+#include "collective/ag/ag_ring.cuh"
+#include "jit/pace_jit.hpp"
+#include "util/error.hpp"
+#include "util/math.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <format>
+#include <string>
+
+namespace pace {
+
+namespace {
+
+constexpr int kRingMaxTensors = 256;
+constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
+
+int select_tma_stages(int device_smem_bytes) {
+    if (device_smem_bytes >= 170 * 1024) {
+        return 10;  // 160 KB ring (fits 227 KB opt-in smem on H100/H200/B200/B300/GB300)
+    }
+    if (device_smem_bytes >= 136 * 1024) {
+        return 8;   // 128 KB ring
+    }
+    return 4;       // 64 KB fallback
+}
+
+std::string build_tma_source(
+    int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
+    int nvl_ring, int rdma_ring, size_t slot_bytes,
+    int chunk_bytes, int stages, bool use_bidirectional)
+{
+    return std::format(
+        "#include <cstddef>\n"
+        "constexpr int kNumLocalRanks = {};\n"
+        "constexpr int kNumRanks = {};\n"
+        "constexpr int kNumNodes = {};\n"
+        "constexpr bool kSingleNode = {};\n"
+        "constexpr int kNvlRing = {};\n"
+        "constexpr int kRdmaRing = {};\n"
+        "constexpr size_t kSlotBytes = {}ull;\n"
+        "constexpr int kChunkBytes = {};\n"
+        "constexpr int kStages = {};\n"
+        "constexpr bool kUseBidirectional = {};\n"
+        "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
+        num_local_ranks,
+        num_ranks,
+        num_nodes,
+        single_node ? "true" : "false",
+        nvl_ring,
+        rdma_ring,
+        slot_bytes,
+        chunk_bytes,
+        stages,
+        use_bidirectional ? "true" : "false");
+}
+
+std::string build_thread_source(
+    int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
+    bool single_tensor, int imap, int nvl_ring, int rdma_ring,
+    size_t slot_bytes, bool aligned16, bool use_f8, bool use_bidirectional, int wg)
+{
+    return std::format(
+        "#include <cstddef>\n"
+        "constexpr int kNumLocalRanks = {};\n"
+        "constexpr int kNumRanks = {};\n"
+        "constexpr int kNumNodes = {};\n"
+        "constexpr bool kSingleNode = {};\n"
+        "constexpr bool kSingleTensor = {};\n"
+        "constexpr int kImap = {};\n"
+        "constexpr int kNvlRing = {};\n"
+        "constexpr int kRdmaRing = {};\n"
+        "constexpr size_t kSlotBytes = {}ull;\n"
+        "constexpr bool kAligned16 = {};\n"
+        "constexpr bool kUseF8 = {};\n"
+        "constexpr bool kUseBidirectional = {};\n"
+        "constexpr int kWG = {};\n"
+        "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
+        num_local_ranks,
+        num_ranks,
+        num_nodes,
+        single_node ? "true" : "false",
+        single_tensor ? "true" : "false",
+        imap,
+        nvl_ring,
+        rdma_ring,
+        slot_bytes,
+        aligned16 ? "true" : "false",
+        use_f8 ? "true" : "false",
+        use_bidirectional ? "true" : "false",
+        wg);
+}
+
+}  // namespace
+
+void allgather_ring_func(
+    uint64_t* args_cpu, uint64_t* args_gpu, int num_tensors,
+    ncclWindow_t gin_win, void* gin_buffer, void* signal_buffer,
+    int unroll, int nvl_ring, int rdma_ring, size_t& total_send_slots,
+    int capture_round_n, int input_dtype_mapping,
+    int rank, int num_local_ranks, int num_ranks,
+    ncclDevComm dev_comm,
+    int num_sms, cudaStream_t stream,
+    int arrival_sig_base, int cuda_device_id,
+    int kernel_backend)
+{
+    HOST_ASSERT(num_local_ranks >= 1);
+    HOST_ASSERT(num_ranks >= 1 && (num_ranks % num_local_ranks) == 0);
+    const int num_nodes = num_ranks / num_local_ranks;
+    HOST_ASSERT(num_nodes >= 1);
+    HOST_ASSERT(nvl_ring >= 1);
+    HOST_ASSERT(num_local_ranks <= 2 || nvl_ring >= 2);
+    HOST_ASSERT(num_nodes == 1 || rdma_ring >= 1);
+    HOST_ASSERT(num_nodes <= 2 || rdma_ring >= 2);
+    HOST_ASSERT(unroll >= 1);
+    HOST_ASSERT(num_tensors > 0 && num_tensors <= kRingMaxTensors);
+
+    // Compute per-SM virtual int4 slice and slot count (matches device 32B pair partitioning).
+    size_t total_aligned_bytes = 0;
+    for (int i = 0; i < num_tensors; ++i) {
+        total_aligned_bytes += align_up<size_t>(
+            static_cast<size_t>(args_cpu[4 * i + 1]), sizeof(int4));
+    }
+    const size_t total_f4 = total_aligned_bytes / sizeof(int4);
+    if (total_f4 == 0) {
+        return;
+    }
+
+    const int num_blocks = std::max(1, num_sms);
+    const size_t slot_f4 = static_cast<size_t>(GIN_CTA_THREADS) * static_cast<size_t>(unroll);
+    const size_t slot_bytes = slot_f4 * sizeof(int4);
+
+    const size_t total_pairs = ceil_div<size_t>(total_f4, 2ull);
+    const size_t per_sm_f4_max = ceil_div<size_t>(total_pairs, static_cast<size_t>(num_blocks)) * 2ull;
+    const size_t max_slots_per_sm = ceil_div<size_t>(per_sm_f4_max, slot_f4);
+    const uint64_t base_slot = static_cast<uint64_t>(total_send_slots);
+
+    const bool single_node = (num_nodes == 1);
+    const bool single_tensor = (num_tensors == 1);
+    const bool use_bidirectional = (num_blocks >= 2) && (num_local_ranks >= 2);
+
+    const uint64_t single_in_ptr = single_tensor ? args_cpu[0] : 0ull;
+    const uint64_t single_tensor_bytes = single_tensor ? args_cpu[1] : 0ull;
+    const uint64_t single_out_ptr = single_tensor ? args_cpu[2] : 0ull;
+
+    const bool aligned16 = single_tensor
+        && ((single_in_ptr & 0xFu) == 0u)
+        && ((single_out_ptr & 0xFu) == 0u)
+        && ((single_tensor_bytes & 0xFu) == 0u);
+
+    auto& rt = pace::jit::get_runtime();
+    const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
+    const auto [arch_major, arch_minor] = pace::jit::get_device_arch();
+    (void)arch_minor;
+
+    const bool use_tma = (backend == pace::jit::KernelBackend::TMA)
+        && (arch_major >= 9)
+        && single_tensor
+        && (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE)
+        && aligned16
+        && (single_tensor_bytes > 0);
+
+    if (use_tma) {
+        const int stages = select_tma_stages(pace::jit::get_device_smem_bytes());
+        const int smem_bytes = stages * kTmaChunkBytes;
+        const std::string tag = std::format(
+            "pace_ag_tma_ring_nl{}_nr{}_r{}_{}_sb{}_st{}_bi{}",
+            num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes,
+            stages, use_bidirectional ? 1 : 0);
+        const std::string src = build_tma_source(
+            num_local_ranks, num_ranks, num_nodes, single_node,
+            nvl_ring, rdma_ring, slot_bytes, kTmaChunkBytes, stages, use_bidirectional);
+        const auto kernel = rt.compile(tag, src);
+        rt.launch(
+            kernel,
+            deep_jit::cuda::LaunchOptions{
+                .stream = static_cast<CUstream>(stream),
+                .num_smem_bytes = smem_bytes,
+                .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
+                .block_dim = dim3(64, 1, 1),
+                .cooperative = false,
+            },
+            single_in_ptr,
+            single_out_ptr,
+            single_tensor_bytes,
+            gin_win,
+            gin_buffer,
+            signal_buffer,
+            base_slot,
+            rank,
+            dev_comm,
+            arrival_sig_base,
+            capture_round_n,
+            cuda_device_id);
+    } else {
+        if (!single_tensor) {
+            CUDACHECK(cudaMemcpyAsync(args_gpu, args_cpu,
+                                      sizeof(uint64_t) * static_cast<size_t>(num_tensors) * 4,
+                                      cudaMemcpyHostToDevice, stream));
+        }
+        const bool use_f8 = aligned16
+            && (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE)
+            && (arch_major >= 10)
+            && ((single_in_ptr & 0x1Fu) == 0u)
+            && ((single_out_ptr & 0x1Fu) == 0u)
+            && ((single_tensor_bytes & 0x1Fu) == 0u);
+        const int wg = (single_node && num_local_ranks > 1) ? 4 : 1;
+
+        const std::string tag = std::format(
+            "pace_ag_thread_ring_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}",
+            num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
+            nvl_ring, rdma_ring, slot_bytes,
+            aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_bidirectional ? 1 : 0, wg);
+        const std::string src = build_thread_source(
+            num_local_ranks, num_ranks, num_nodes, single_node,
+            single_tensor, input_dtype_mapping, nvl_ring, rdma_ring,
+            slot_bytes, aligned16, use_f8, use_bidirectional, wg);
+        const auto kernel = rt.compile(tag, src);
+        rt.launch(
+            kernel,
+            deep_jit::cuda::LaunchOptions{
+                .stream = static_cast<CUstream>(stream),
+                .num_smem_bytes = 0,
+                .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
+                .block_dim = dim3(GIN_CTA_THREADS, 1, 1),
+                .cooperative = false,
+            },
+            args_gpu,
+            single_in_ptr,
+            single_out_ptr,
+            single_tensor_bytes,
+            num_tensors,
+            gin_win,
+            gin_buffer,
+            signal_buffer,
+            base_slot,
+            rank,
+            dev_comm,
+            arrival_sig_base,
+            capture_round_n,
+            cuda_device_id);
+    }
+
+    total_send_slots += max_slots_per_sm;
+}
+
+}  // namespace pace

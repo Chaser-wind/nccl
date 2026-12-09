@@ -1,6 +1,8 @@
 #ifndef PACE_KERNELS_INCLUDE_AG_RING_CUH
 #define PACE_KERNELS_INCLUDE_AG_RING_CUH
 
+#include <cuda.h>
+#include <cuda_runtime.h>
 #include "device/common.cuh"
 #include "collective/ag/ag_zero_sm.cuh"  // for AGCOMM_INPUT_DTYPE_MAPPING_{NONE,FP32_TO_BF16}
 
@@ -72,7 +74,8 @@ void allgather_ring_func(
     ncclDevComm dev_comm,
     int num_sms,
     cudaStream_t stream,
-    int arrival_sig_base = 0, int cuda_device_id = 0);
+    int arrival_sig_base = 0, int cuda_device_id = 0,
+    int kernel_backend = 0);
 
 // 0SM Multi-node Ring AllGather: handled by `allgather_zero_sm_func` with
 // `use_ring=true`. The cord kernel's send/forward shape switches from

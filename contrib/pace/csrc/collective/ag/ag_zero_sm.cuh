@@ -1,6 +1,8 @@
 #ifndef PACE_KERNELS_INCLUDE_AG_ZERO_SM_CUH
 #define PACE_KERNELS_INCLUDE_AG_ZERO_SM_CUH
 
+#include <cuda.h>
+#include <cuda_runtime.h>
 #include "device/common.cuh"
 
 #define AGCOMM_INPUT_DTYPE_MAPPING_NONE 0

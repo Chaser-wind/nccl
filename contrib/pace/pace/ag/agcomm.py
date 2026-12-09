@@ -50,7 +50,7 @@ class AGComm(BaseComm):
             else:
                 return CommConfig(8192, 2, 0, 0)
         else:
-            return CommConfig(48, 4, 4, num_sms)
+            return CommConfig(16, 4, 4, num_sms)
     def all_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, input_dtype_mapping: Optional[Tuple[torch.dtype, torch.dtype]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):
         """
         Perform all-gather on tensor(s)

@@ -40,7 +40,9 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // see a consistent layout. nvl_ring/rdma_ring are public members of
     // Comm, so updating them here propagates to every downstream
     // function that reads them.
-    const int R = std::max(nvl_ring, rdma_ring);
+    const int R = (num_sms > 0)
+        ? std::max(2, std::max(nvl_ring, rdma_ring))
+        : std::max(nvl_ring, rdma_ring);
     comm.launch.nvl_ring = R;
     comm.launch.rdma_ring = R;
     nvl_ring = R;
@@ -59,9 +61,13 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         const size_t slot_bytes = sizeof(int4) * GIN_CTA_THREADS * unroll;
-        // Buffer layout: num_sms==0 → cord path (single R×num_nodes data block,
-        // send slot aliases recv_area[node_id]); num_sms>0 → ring kernel
-        // (separate send + recv regions, recv = R per rail, replicated per engine).
+        // Buffer layout:
+        //   num_sms == 0 -> cord path (single R x num_nodes data block,
+        //                   send slot aliases recv_area[node_id]).
+        //   num_sms >  0 -> hierarchical rail-aligned ring per SM:
+        //                   [ nvl_recv (R slots if single-node or N_l > 1)
+        //                   | rdma_send (R slots if multi-node)
+        //                   | rdma_recv (R slots if multi-node) ].
         if (num_sms == 0) {
             const size_t per_node = slot_bytes * static_cast<size_t>(R);
             comm.buffer.buffer_bytes = per_node * static_cast<size_t>(num_nodes);
@@ -70,11 +76,17 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 comm.buffer.scratch_bytes = slot_bytes;
             }
         } else {
-            const size_t send_area = slot_bytes * static_cast<size_t>(R);
-            const size_t recv_area = (num_nodes == 1)
+            const size_t nvl_recv_area = (num_nodes == 1 || comm.topo.nvl_local_ranks > 1)
+                ? slot_bytes * static_cast<size_t>(R)
+                : 0;
+            const size_t rdma_send_area = (num_nodes == 1)
                 ? 0
                 : slot_bytes * static_cast<size_t>(R);
-            comm.buffer.buffer_bytes = (send_area + recv_area) * static_cast<size_t>(eng);
+            const size_t rdma_recv_area = (num_nodes == 1)
+                ? 0
+                : slot_bytes * static_cast<size_t>(R);
+            comm.buffer.buffer_bytes = (nvl_recv_area + rdma_send_area + rdma_recv_area)
+                * static_cast<size_t>(eng);
         }
         // GIN signals: ring kernel (num_sms>0) uses 2 per engine (data + ack);
         // cord path (num_sms==0) uses 2 per source-node (the cord kernel's
@@ -172,9 +184,10 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
                 result = torch::empty({total_out_numel}, dtype(torch::kBFloat16).device(torch::kCUDA));
             }
             int64_t offset = 0;
+            const int64_t out_elem_size = static_cast<int64_t>(result.value().element_size());
             for (int i = 0; i < num_tensors; ++i) {
                 int64_t tensor_out_numel = src[i].numel() * comm.topo.num_ranks;
-                void* out_ptr = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(result.value().data_ptr()) + offset * src[0].element_size());
+                void* out_ptr = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(result.value().data_ptr()) + offset * out_elem_size);
                 args_data[4 * i + 2] = reinterpret_cast<uint64_t>(out_ptr);
                 offset += tensor_out_numel;
             }
@@ -222,14 +235,13 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
                       launch_stream, comm.launch.c1_stream,
                       eff_use_ring, use_graph, force_graph_capture, min_graph_nodes, peer_scratch);
     } else {
-        if (comm.topo.nvl_local_ranks != comm.topo.num_ranks) stream_wait(comm.launch.c2_stream, launch_stream);
         allgather_ring_func(args_data, comm.launch.args_gpu, num_tensors, comm.buffer.gin_win, comm.buffer.data_buffer,
                             comm.buffer.signal_buffer, comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring,
                             comm.buffer.send_slots, capture_round_n, input_dtype_mapping,
                             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm,
                             comm.launch.num_sms, launch_stream,
-                            comm.launch.arrival_sig_base, comm.topo.cuda_device_id);
-        if (comm.topo.nvl_local_ranks != comm.topo.num_ranks) stream_wait(launch_stream, comm.launch.c2_stream);
+                            comm.launch.arrival_sig_base, comm.topo.cuda_device_id,
+                            comm.launch.kernel_backend);
     }
     if (comm.launch.num_sms == 0) {
         stream_wait(launch_stream, comm.launch.c1_stream);

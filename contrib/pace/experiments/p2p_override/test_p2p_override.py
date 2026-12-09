@@ -77,7 +77,7 @@ def _load_pace_python_modules():
             self.kind = kind
             self.args = args
             calls[kind].append(args)
-            self._p2p = args[-1] or args[2]
+            self._p2p = (args[-2] if kind in ("ag", "sg") else args[-1]) or args[2]
             self._num_ranks = args[1]
             self._nccl_lsa = args[2]
 
@@ -228,9 +228,9 @@ def test_comm_config_and_env_resolution():
         ag = ag_mod.AGComm(grp, 8, config=cfg2)
         rs = rs_mod.RSComm(grp, 8, config=cfg2)
         sg = sg_mod.SGComm(grp, 8, config=cfg2)
-        assert calls["ag"][-1][-1] == 2
+        assert calls["ag"][-1][-2] == 2
         assert calls["rs"][-1][-1] == 2
-        assert calls["sg"][-1][-1] == 2
+        assert calls["sg"][-1][-2] == 2
         for comm in (ag, rs, sg):
             assert comm.p2p_domain_size == 2
             assert comm.num_p2p_domains == 4
@@ -241,9 +241,9 @@ def test_comm_config_and_env_resolution():
         ag_env = ag_mod.AGComm(grp, 8, config=None)
         rs_env = rs_mod.RSComm(grp, 8, config=None)
         sg_env = sg_mod.SGComm(grp, 8, config=None)
-        assert calls["ag"][-1][-1] == 1
+        assert calls["ag"][-1][-2] == 1
         assert calls["rs"][-1][-1] == 1
-        assert calls["sg"][-1][-1] == 1
+        assert calls["sg"][-1][-2] == 1
         assert rs_env.config.rdma_ring_size > 0, "RS recommended config under PACE_P2P_DOMAIN_SIZE=1 must enable rdma_ring"
         assert ag_env.p2p_domain_size == 1 and ag_env.num_p2p_domains == 8
         assert rs_env.p2p_domain_size == 1 and rs_env.num_p2p_domains == 8
@@ -274,7 +274,7 @@ def test_source_invariants():
     assert "int p2p_domain_size_override = 0;" in gincomm
     for prop in ("p2p_domain_size", "num_p2p_domains", "nccl_lsa_team_size"):
         assert gincomm.count(f"int {prop}() const") == 4, f"Expected {prop}() on Comm/AG/RS/SG"
-        assert bindings.count(f'def_property_readonly("{prop}"') == 3, f"Expected {prop} binding on AG/RS/SG"
+        assert bindings.count(f'def_property_readonly("{prop}"') == 4, f"Expected {prop} binding on AG/RS/SG/PP"
 
     # 2. use_ipc_path fix
     assert "topo.p2p_domain_size_override == 0 || topo.p2p_domain_size_override == topo.num_ranks" in commoncomm
@@ -388,8 +388,8 @@ def _write_runtime_stubs(stub: Path, legacy_nccl: bool = False):
         "#include <cstring>\n"
         "typedef int cudaError_t;\n"
         "enum { cudaSuccess = 0 };\n"
-        "enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToDevice = 3 };\n"
-        "enum { cudaIpcMemLazyEnablePeerAccess = 1 };\n"
+        "enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };\n"
+        "enum { cudaIpcMemLazyEnablePeerAccess = 1, cudaStreamNonBlocking = 1, cudaHostAllocMapped = 2 };\n"
         "typedef CUstream cudaStream_t;\n"
         "typedef struct cudaEvent_st* cudaEvent_t;\n"
         "struct cudaIpcMemHandle_t { char reserved[64]; };\n"
@@ -398,10 +398,15 @@ def _write_runtime_stubs(stub: Path, legacy_nccl: bool = False):
         "inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }\n"
         "template <typename T> inline cudaError_t cudaMalloc(T** p, size_t n) { *p = reinterpret_cast<T*>(std::calloc(1, n > 0 ? n : 16)); return cudaSuccess; }\n"
         "inline cudaError_t cudaFree(void* p) { std::free(p); return cudaSuccess; }\n"
+        "inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned int) { *p = std::calloc(1, n > 0 ? n : 16); return cudaSuccess; }\n"
+        "inline cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }\n"
+        "inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned int) { *d = h; return cudaSuccess; }\n"
         "inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { if (p && n) std::memset(p, v, n); return cudaSuccess; }\n"
         "inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind, cudaStream_t) { if (d && s && n) std::memcpy(d, s, n); return cudaSuccess; }\n"
         "inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }\n"
         "inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }\n"
+        "inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned int) { *s = nullptr; return cudaSuccess; }\n"
+        "inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }\n"
         "inline cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* h, void* p) { std::memset(h, 0, sizeof(*h)); std::memcpy(h, &p, sizeof(p)); return cudaSuccess; }\n"
         "inline cudaError_t cudaIpcOpenMemHandle(void** p, cudaIpcMemHandle_t h, unsigned int) { std::memcpy(p, &h, sizeof(*p)); return cudaSuccess; }\n"
         "inline cudaError_t cudaIpcCloseMemHandle(void*) { return cudaSuccess; }\n"
@@ -454,8 +459,8 @@ def _write_runtime_stubs(stub: Path, legacy_nccl: bool = False):
             "#define NCCL_VERSION_CODE NCCL_VERSION(2, 30, 0)\n"
             "typedef int ncclResult_t;\n"
             "enum { ncclSuccess = 0 };\n"
-            "enum ncclDataType_t { ncclFloat = 7 };\n"
-            "enum ncclRedOp_t { ncclSum = 0 };\n"
+            "enum ncclDataType_t { ncclInt = 2, ncclFloat = 7 };\n"
+            "enum ncclRedOp_t { ncclSum = 0, ncclMin = 3 };\n"
             "enum { NCCL_WIN_COLL_SYMMETRIC = 1 };\n"
             "typedef struct ncclComm* ncclComm_t;\n"
             "typedef struct ncclWindow* ncclWindow_t;\n"
@@ -496,8 +501,8 @@ def _write_runtime_stubs(stub: Path, legacy_nccl: bool = False):
             "#define NCCL_VERSION_CODE NCCL_VERSION(2, 31, 0)\n"
             "typedef int ncclResult_t;\n"
             "enum { ncclSuccess = 0 };\n"
-            "enum ncclDataType_t { ncclFloat = 7 };\n"
-            "enum ncclRedOp_t { ncclSum = 0 };\n"
+            "enum ncclDataType_t { ncclInt = 2, ncclFloat = 7 };\n"
+            "enum ncclRedOp_t { ncclSum = 0, ncclMin = 3 };\n"
             "enum { NCCL_WIN_COLL_SYMMETRIC = 1 };\n"
             "typedef struct ncclComm* ncclComm_t;\n"
             "typedef struct ncclWindow* ncclWindow_t;\n"
@@ -831,6 +836,8 @@ int main() {
             f"-I{stub}",
             f"-I{PACE_ROOT / 'csrc'}",
             str(PACE_ROOT / "csrc" / "runtime" / "commoncomm.cpp"),
+            str(PACE_ROOT / "csrc" / "runtime" / "ib_verbs_transport.cpp"),
+            str(PACE_ROOT / "csrc" / "runtime" / "zero_sm_host_cord.cpp"),
             str(PACE_ROOT / "csrc" / "services" / "nccl_comm_cache.cpp"),
             str(driver),
             "-o", str(exe),

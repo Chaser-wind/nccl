@@ -91,7 +91,8 @@ void configure_gin_connection(
         reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
         return;
     }
-#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION) && (NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0))
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
     if constexpr (requires { props.ginMinStride; reqs.ginCustomStride; }) {
         if (props.ginMinStride > 0 &&
             nvl_local_ranks >= props.ginMinStride &&
@@ -107,6 +108,7 @@ void configure_gin_connection(
             "); set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
             " or NCCL_CROSS_NIC=1, or use 0SM ib_verbs backend");
     }
+#endif
 #endif
     (void)props;
     (void)reqs;

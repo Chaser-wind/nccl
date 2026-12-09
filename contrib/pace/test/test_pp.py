@@ -982,8 +982,8 @@ def test_python_ast_and_cpp20_syntax():
             "#define NCCL_VERSION_CODE 23207\n"
             "typedef int ncclResult_t;\n"
             "enum { ncclSuccess = 0 };\n"
-            "enum ncclDataType_t { ncclUint8 = 1, ncclFloat = 7 };\n"
-            "enum ncclRedOp_t { ncclSum = 0 };\n"
+            "enum ncclDataType_t { ncclUint8 = 1, ncclInt = 2, ncclFloat = 7 };\n"
+            "enum ncclRedOp_t { ncclSum = 0, ncclMin = 3 };\n"
             "typedef struct ncclComm* ncclComm_t;\n"
             "typedef struct ncclWindow* ncclWindow_t;\n"
             "struct ncclUniqueId { char internal[128]; };\n"
@@ -1161,7 +1161,9 @@ def test_python_ast_and_cpp20_syntax():
         )
         (stub / "cuda_runtime_api.h").write_text(
             (stub / "cuda_runtime_api.h").read_text()
-            + "enum { cudaDevAttrClockRate = 13 };\n"
+            + "enum { cudaDevAttrClockRate = 13, cudaStreamNonBlocking = 1 };\n"
+            + "cudaError_t cudaStreamCreateWithFlags(cudaStream_t*, unsigned int);\n"
+            + "cudaError_t cudaStreamDestroy(cudaStream_t);\n"
             "struct cudaDeviceProp { int multiProcessorCount; int l2CacheSize; unsigned long sharedMemPerBlockOptin; int major; int minor; };\n"
             "const char* cudaGetErrorName(cudaError_t);\n"
             "cudaError_t cudaGetDeviceProperties(cudaDeviceProp*, int);\n"

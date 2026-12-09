@@ -138,7 +138,7 @@ def test_jit_headers_and_single_kernel_rule():
     rs_cpp_text = (RS_CSRC_DIR / "rs.cpp").read_text(encoding="utf-8")
     required_constexprs = [
         "kInIsBF16", "kWireBF16", "kMul", "kOutMode", "kAligned", "kSingleTensor",
-        "kNumLocalRanks", "kNumRanks", "kNumNodes", "kUseWG", "kWG",
+        "kNumLocalRanks", "kNumRanks", "kNumNodes", "kUseWG", "kWG", "kTmaWG",
         "kNvlRing", "kRdmaRing", "kSlotBytes", "kChunkBytes", "kStages", "kUseF8",
     ]
     for name in required_constexprs:
@@ -146,6 +146,11 @@ def test_jit_headers_and_single_kernel_rule():
     assert "resolve_kernel_backend" in rs_cpp_text
     assert "<pace_jit/rs/rs_tma_ring_kernel.cuh>" in rs_cpp_text
     assert "<pace_jit/rs/rs_thread_ring_kernel.cuh>" in rs_cpp_text
+
+    # Verify TMA Mode 2 avoids redundant sys fence and Mode 4 only fences before RDMA put
+    tma_text = (RS_JIT_DIR / "rs_tma_ring_kernel.cuh").read_text(encoding="utf-8")
+    assert "tma_store_step(dst_seg, seg_units, is_final_out, false);" in tma_text
+    assert "tma_store_step(dst_seg, seg_units, is_final_out, writes_rdma);" in tma_text
 
     print(f"[PASS] RS JIT headers: zero quoted includes, acyclic graph, single-kernel rule, gin.readSignal portability verified")
 
@@ -212,7 +217,30 @@ def test_ring_walk_math():
             expected = sum(inputs[src][r] for src in range(nr))
             assert out[r] == expected, f"Mixed {num_nodes}x{nlr} rank={r}: got {out[r]} != {expected}"
 
-    print("[PASS] Ring-walk mathematical simulation verified (CW/CCW single-node + mixed multi-node)")
+    # 3. WG segment partitioning & gstart accounting across ThreadCopy (kWG=4) and TMA (kTmaWG=2)
+    gstart = [0, 0, 0, 0]
+    for seg_batch in (1, 2, 3, 4, 5, 8, 1, 2):
+        # ThreadCopy dynamic wg_work (active when seg_batch >= 2)
+        wg_work = seg_batch >= 2
+        covered = set()
+        for wg in range(4 if wg_work else 1):
+            step = 4 if wg_work else 1
+            segs = list(range(wg, seg_batch, step))
+            my_segs = ((seg_batch - wg + 3) // 4) if (wg_work and wg < seg_batch) else (0 if wg_work else seg_batch)
+            assert my_segs == len(segs), f"ThreadCopy my_segs mismatch seg_batch={seg_batch} wg={wg}"
+            covered.update(segs)
+            gstart[wg] += my_segs
+        assert covered == set(range(seg_batch))
+
+        # TMA 2-WG partitioning (subset wg in {0, 1} of kWG=4)
+        tma_covered = set()
+        for wg in range(2):
+            segs = list(range(wg, seg_batch, 2))
+            tma_covered.update(segs)
+            gstart[wg] += len(segs)
+        assert tma_covered == set(range(seg_batch))
+
+    print("[PASS] Ring-walk mathematical simulation verified (CW/CCW single-node + mixed multi-node + WG partitioning)")
 
 
 def test_python_rscomm():
@@ -272,7 +300,10 @@ def test_python_rscomm():
         assert cfg_sn.kernel_backend == "auto"
 
         cfg_mn = RSComm.get_recommended_config(8, 16)
-        assert (cfg_mn.slot_unroll, cfg_mn.nvl_ring_size, cfg_mn.rdma_ring_size, cfg_mn.num_sms, cfg_mn.use_wg) == (32, 4, 4, 32, True)
+        assert (cfg_mn.slot_unroll, cfg_mn.nvl_ring_size, cfg_mn.rdma_ring_size, cfg_mn.num_sms, cfg_mn.use_wg) == (8, 4, 4, 32, True)
+
+        cfg_mn4 = RSComm.get_recommended_config(4, 8)
+        assert (cfg_mn4.slot_unroll, cfg_mn4.nvl_ring_size, cfg_mn4.rdma_ring_size, cfg_mn4.num_sms, cfg_mn4.use_wg) == (8, 4, 4, 32, True)
 
         cfg_pi = RSComm.get_recommended_config(1, 4)
         assert (cfg_pi.slot_unroll, cfg_pi.nvl_ring_size, cfg_pi.rdma_ring_size, cfg_pi.num_sms, cfg_pi.use_wg) == (32, 0, 4, 32, False)
@@ -543,18 +574,20 @@ def test_cpp20_and_jit_headers_syntax_with_stubs():
             preprocess_strip_ptx_asm(hdr, sanitized_inc / rel)
 
         tma_configs = [
-            # (in_bf16, wire_bf16, mul, out_mode, nl, nr, nn, nvl_r, rdma_r, stages)
-            (False, False, False, 0, 4, 4, 1, 4, 0, 6),   # FP32->FP32 single-node
-            (True,  True,  False, 2, 4, 4, 1, 4, 0, 6),   # BF16->BF16 wire single-node
-            (True,  True,  True,  3, 4, 4, 1, 4, 0, 6),   # BF16->BF16 wire avg+mul
-            (True,  False, False, 0, 4, 4, 1, 4, 0, 8),   # BF16->FP32 wire single-node
-            (False, False, True,  3, 4, 4, 1, 4, 0, 6),   # FP32->BF16 single-node
-            (True,  True,  False, 2, 1, 1, 1, 0, 0, 6),   # Single rank BF16
-            (True,  True,  False, 2, 1, 4, 4, 0, 4, 6),   # Pure-inter RDMA ring
-            (True,  True,  False, 2, 4, 8, 2, 4, 4, 6),   # Mixed multi-node BF16 wire
-            (False, False, False, 1, 4, 8, 2, 4, 4, 6),   # Mixed multi-node FP32 avg
+            # (in_bf16, wire_bf16, mul, out_mode, nl, nr, nn, use_wg, tma_wg, nvl_r, rdma_r, slot_b, stages)
+            (False, False, False, 0, 4, 4, 1, True,  2, 4, 0, 524288, 3),  # FP32->FP32 single-node 2-WG
+            (True,  True,  False, 2, 4, 4, 1, True,  2, 4, 0, 524288, 3),  # BF16->BF16 wire single-node 2-WG
+            (True,  True,  True,  3, 4, 4, 1, True,  2, 4, 0, 524288, 3),  # BF16->BF16 wire avg+mul 2-WG
+            (True,  False, False, 0, 4, 4, 1, True,  2, 4, 0, 524288, 4),  # BF16->FP32 wire single-node 2-WG
+            (False, False, True,  3, 4, 4, 1, True,  2, 4, 0, 524288, 3),  # FP32->BF16 single-node 2-WG
+            (True,  True,  False, 2, 4, 4, 1, False, 1, 4, 0, 524288, 6),  # Single-node 1-WG (use_wg=False)
+            (True,  True,  False, 2, 1, 1, 1, False, 1, 0, 0, 524288, 6),  # Single rank BF16
+            (True,  True,  False, 2, 1, 4, 4, False, 1, 0, 4, 524288, 6),  # Pure-inter RDMA ring
+            (True,  True,  False, 2, 4, 8, 2, True,  2, 4, 4, 131072, 3),  # Mixed multi-node BF16 2-WG (128KB slot)
+            (False, False, False, 1, 4, 8, 2, True,  2, 4, 4, 131072, 3),  # Mixed multi-node FP32 avg 2-WG (128KB slot)
+            (True,  False, False, 1, 4, 8, 2, True,  2, 4, 4, 131072, 4),  # Mixed multi-node BF16->FP32 avg 2-WG
         ]
-        for idx, (in_bf, w_bf, mul, om, nl, nr, nn, nvr, rr, st) in enumerate(tma_configs):
+        for idx, (in_bf, w_bf, mul, om, nl, nr, nn, use_wg, twg, nvr, rr, sb, st) in enumerate(tma_configs):
             tu = stub / f"tma_tu_{idx}.cpp"
             tu.write_text(
                 "#include <cstddef>\n#include <cstdint>\n"
@@ -568,11 +601,12 @@ def test_cpp20_and_jit_headers_syntax_with_stubs():
                 f"constexpr int kNumLocalRanks = {nl};\n"
                 f"constexpr int kNumRanks = {nr};\n"
                 f"constexpr int kNumNodes = {nn};\n"
-                "constexpr bool kUseWG = true;\n"
+                f"constexpr bool kUseWG = {'true' if use_wg else 'false'};\n"
                 "constexpr int kWG = 4;\n"
+                f"constexpr int kTmaWG = {twg};\n"
                 f"constexpr int kNvlRing = {nvr};\n"
                 f"constexpr int kRdmaRing = {rr};\n"
-                "constexpr size_t kSlotBytes = 524288ULL;\n"
+                f"constexpr size_t kSlotBytes = {sb}ULL;\n"
                 "constexpr int kChunkBytes = 16384;\n"
                 f"constexpr int kStages = {st};\n"
                 "constexpr bool kUseF8 = false;\n"
@@ -621,6 +655,7 @@ def test_cpp20_and_jit_headers_syntax_with_stubs():
                 f"constexpr int kNumNodes = {nn};\n"
                 f"constexpr bool kUseWG = {'true' if wg else 'false'};\n"
                 "constexpr int kWG = 4;\n"
+                "constexpr int kTmaWG = 1;\n"
                 f"constexpr int kNvlRing = {nvr};\n"
                 f"constexpr int kRdmaRing = {rr};\n"
                 "constexpr size_t kSlotBytes = 524288ULL;\n"

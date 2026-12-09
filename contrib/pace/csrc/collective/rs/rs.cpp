@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -26,6 +27,7 @@ std::string build_rs_cfg_preamble(
     int num_nodes,
     bool use_wg,
     int wg,
+    int tma_wg,
     int nvl_ring,
     int rdma_ring,
     size_t slot_bytes,
@@ -48,6 +50,7 @@ std::string build_rs_cfg_preamble(
         "constexpr int kNumNodes = {};\n"
         "constexpr bool kUseWG = {};\n"
         "constexpr int kWG = {};\n"
+        "constexpr int kTmaWG = {};\n"
         "constexpr int kNvlRing = {};\n"
         "constexpr int kRdmaRing = {};\n"
         "constexpr size_t kSlotBytes = {}ULL;\n"
@@ -67,6 +70,7 @@ std::string build_rs_cfg_preamble(
         num_nodes,
         use_wg ? "true" : "false",
         wg,
+        tma_wg,
         nvl_ring,
         rdma_ring,
         slot_bytes,
@@ -149,7 +153,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
     const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_ptr);
     const size_t slot_bytes = static_cast<size_t>(rdma_unroll) * static_cast<size_t>(GIN_CTA_THREADS) * 16ULL;
     constexpr int kChunkBytes = 16384;
-    constexpr int kTmaCtaThreads = 192;
+    constexpr int kTmaWgThreads = 128;
 
     auto& rt = pace::jit::get_runtime();
     const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
@@ -173,25 +177,31 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const int device_smem = pace::jit::get_device_smem_bytes();
         const int in_chunk_bytes = (in_is_bf16 && !wire_bf16) ? (kChunkBytes / 2) : kChunkBytes;
         const int stage_bytes = kChunkBytes + in_chunk_bytes;
-        int stages = 4;
-        if (device_smem >= 200 * 1024) {
-            stages = (in_is_bf16 && !wire_bf16) ? 8 : 6;
-        } else if (device_smem < 4 * stage_bytes + 256) {
-            stages = 2;
+        const int usable_smem = device_smem > 4096 ? (device_smem - 4096) : device_smem;
+
+        int tma_num_wg = (use_wg && num_local_ranks > 1) ? 2 : 1;
+        if (tma_num_wg == 2 && (usable_smem / 2 - 256) < 2 * stage_bytes) {
+            tma_num_wg = 1;
         }
-        const int smem_bytes = 256 + stages * stage_bytes;
+        const int max_stages = (usable_smem / tma_num_wg - 256) / stage_bytes;
+        const int target_stages = (tma_num_wg == 2)
+                                      ? ((in_is_bf16 && !wire_bf16) ? 4 : 3)
+                                      : ((in_is_bf16 && !wire_bf16) ? 8 : 6);
+        const int stages = std::max(2, std::min(target_stages, max_stages));
+        const int smem_bytes = tma_num_wg * (256 + stages * stage_bytes);
+        const int tma_cta_threads = tma_num_wg * kTmaWgThreads;
 
         const std::string tag = std::format(
-            "pace_rs_tma_in{}_w{}_m{}_o{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_st{}",
+            "pace_rs_tma_in{}_w{}_m{}_o{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
-            num_local_ranks, num_ranks, use_wg ? 1 : 0, nvl_ring, rdma_ring,
+            num_local_ranks, num_ranks, use_wg ? 1 : 0, tma_num_wg, nvl_ring, rdma_ring,
             slot_bytes, stages);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
             /*aligned=*/true, /*single_tensor=*/true,
             num_local_ranks, num_ranks, num_nodes,
-            use_wg, kRSRingWarpGroups, nvl_ring, rdma_ring,
+            use_wg, kRSRingWarpGroups, tma_num_wg, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, stages,
             /*use_f8=*/false, /*direct16=*/false);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
@@ -204,7 +214,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = smem_bytes,
                 .grid_dim = dim3(static_cast<unsigned int>(num_sms), 1, 1),
-                .block_dim = dim3(kTmaCtaThreads, 1, 1),
+                .block_dim = dim3(static_cast<unsigned int>(tma_cta_threads), 1, 1),
             },
             extra_mul,
             extra_post_mul,
@@ -263,7 +273,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         in_is_bf16, wire_bf16, use_mul, out_mode,
         data_aligned, single_tensor,
         num_local_ranks, num_ranks, num_nodes,
-        use_wg, kRSRingWarpGroups, nvl_ring, rdma_ring,
+        use_wg, kRSRingWarpGroups, /*tma_wg=*/1, nvl_ring, rdma_ring,
         slot_bytes, kChunkBytes, /*stages=*/0,
         use_f8, direct16);
     source += "#include <pace_jit/rs/rs_thread_ring_kernel.cuh>\n";

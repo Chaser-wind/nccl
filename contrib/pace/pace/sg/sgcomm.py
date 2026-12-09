@@ -70,8 +70,7 @@ class SGComm(BaseComm):
             sms = num_sms
 
         if is_blackwell:
-            unroll = 8 if sms >= 64 else 16
-            return CommConfig(unroll, 4, 2, sms)
+            return CommConfig(16, 4, 2, sms)
         return CommConfig(4, 4, 2, sms)
 
     def scatter_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], scatter_dim = 0, gather_dim = 1, out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):

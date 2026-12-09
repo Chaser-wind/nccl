@@ -491,10 +491,10 @@ def test_python_rscomm():
         assert cfg_sn.kernel_backend == "auto"
 
         cfg_mn = RSComm.get_recommended_config(8, 16)
-        assert (cfg_mn.slot_unroll, cfg_mn.nvl_ring_size, cfg_mn.rdma_ring_size, cfg_mn.num_sms, cfg_mn.use_wg) == (8, 4, 4, 32, True)
+        assert (cfg_mn.slot_unroll, cfg_mn.nvl_ring_size, cfg_mn.rdma_ring_size, cfg_mn.num_sms, cfg_mn.use_wg) == (16, 4, 4, 32, True)
 
-        cfg_mn4 = RSComm.get_recommended_config(4, 8)
-        assert (cfg_mn4.slot_unroll, cfg_mn4.nvl_ring_size, cfg_mn4.rdma_ring_size, cfg_mn4.num_sms, cfg_mn4.use_wg) == (8, 4, 4, 32, True)
+        cfg_mn4 = RSComm.get_recommended_config(4, 8, num_sms=64)
+        assert (cfg_mn4.slot_unroll, cfg_mn4.nvl_ring_size, cfg_mn4.rdma_ring_size, cfg_mn4.num_sms, cfg_mn4.use_wg) == (8, 4, 4, 64, True)
 
         cfg_pi = RSComm.get_recommended_config(1, 4)
         assert (cfg_pi.slot_unroll, cfg_pi.nvl_ring_size, cfg_pi.rdma_ring_size, cfg_pi.num_sms, cfg_pi.use_wg) == (32, 0, 4, 32, False)

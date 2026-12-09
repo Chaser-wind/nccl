@@ -42,8 +42,17 @@ class RSComm(BaseComm):
                 return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=0, num_sms=sms, use_wg=True)
         else:
             if num_local_ranks != num_ranks:
-                sms = 32 if num_sms is None else num_sms
-                return CommConfig(slot_unroll=8, nvl_ring_size=4, rdma_ring_size=4, num_sms=sms, use_wg=True)
+                if num_sms is None:
+                    try:
+                        props = torch.cuda.get_device_properties(0)
+                        sm_count = getattr(props, "multi_processor_count", 0)
+                        sms = 64 if (props.major >= 9 and props.major != 12 and sm_count >= 96) else 32
+                    except Exception:
+                        sms = 32
+                else:
+                    sms = num_sms
+                unroll = 8 if sms >= 64 else 16
+                return CommConfig(slot_unroll=unroll, nvl_ring_size=4, rdma_ring_size=4, num_sms=sms, use_wg=True)
             else:
                 if num_sms is None:
                     try:

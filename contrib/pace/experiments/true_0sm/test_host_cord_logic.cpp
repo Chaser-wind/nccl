@@ -26,43 +26,108 @@ struct MockFabric {
     int num_nodes;
     int num_qps;
     size_t buf_bytes;
+    size_t num_signals;
     std::vector<std::vector<uint8_t>> node_bufs;
+
+    struct DeferredSig {
+        size_t sig_idx = 0;
+        uint64_t add_val = 0;
+        int countdown = 0;
+    };
 
     struct NodeQueues {
         std::mutex mu;
         std::deque<uint64_t> send_cqe;
-        std::deque<IbRecvEvent> recv_cqe;
+        std::unique_ptr<std::atomic<uint64_t>[]> signals;
+        std::deque<DeferredSig> deferred_sigs;
         std::atomic<uint64_t> flush_count{0};
         std::atomic<uint64_t> write_count{0};
-        std::atomic<uint64_t> write_imm_count{0};
-        std::atomic<uint64_t> imm_only_count{0};
+        std::atomic<uint64_t> write_atomic_count{0};
+        std::atomic<uint64_t> atomic_only_count{0};
+        std::atomic<uint64_t> ooo_reorders{0};
         std::atomic<uint64_t> bytes_sent{0};
+
+        explicit NodeQueues(size_t n_sigs)
+            : signals(std::make_unique<std::atomic<uint64_t>[]>(n_sigs)) {
+            for (size_t i = 0; i < n_sigs; ++i) {
+                signals[i].store(0, std::memory_order_relaxed);
+            }
+        }
     };
     std::vector<std::unique_ptr<NodeQueues>> queues;
 
-    MockFabric(int n, int qps, size_t bytes)
-        : num_nodes(n), num_qps(qps), buf_bytes(bytes), node_bufs(n) {
+    MockFabric(int n, int qps, size_t bytes, size_t n_signals)
+        : num_nodes(n), num_qps(qps), buf_bytes(bytes), num_signals(n_signals), node_bufs(n) {
         for (int i = 0; i < n; ++i) {
             node_bufs[i].assign(bytes, 0xCC);
-            queues.push_back(std::make_unique<NodeQueues>());
+            queues.push_back(std::make_unique<NodeQueues>(n_signals));
         }
     }
 };
 
 class MockNodeTransport final : public RdmaTransportInterface {
+    static constexpr int kMockMaxSendWr = 128;
+
+    struct MockSqEntry {
+        uint64_t user_wr_id = 0;
+        uint8_t wr_count = 0;
+    };
+
+    struct MockQpSq {
+        int inflight = 0;
+        std::deque<MockSqEntry> ring;
+    };
+
+    struct PendingCqe {
+        int peer_idx = 0;
+        int qp_idx = 0;
+        uint64_t user_wr_id = 0;
+        uint32_t entries_to_drain = 0;
+    };
+
     MockFabric* fab_;
     int my_node_;
-    bool reverse_ooo_;  // simulate out-of-order delivery across multi-QP
+    bool reverse_ooo_;  // simulate out-of-order signal arrival across multi-QP
+    mutable std::mutex sq_mu_;
+    std::vector<std::vector<MockQpSq>> sqs_;
+    std::deque<PendingCqe> send_cq_;
+
+    void deliver_remote_signal(int peer_idx, size_t remote_sig_idx, uint64_t add_val, int qp_hint) {
+        auto& rq = *fab_->queues[peer_idx];
+        if (reverse_ooo_ && fab_->num_qps > 1 && (qp_hint % 2 == 0)) {
+            std::lock_guard<std::mutex> g(rq.mu);
+            rq.deferred_sigs.push_back(MockFabric::DeferredSig{remote_sig_idx, add_val, 3});
+            rq.ooo_reorders.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            rq.signals[remote_sig_idx].fetch_add(add_val, std::memory_order_release);
+        }
+    }
 
 public:
     MockNodeTransport(MockFabric* fab, int my_node, bool reverse_ooo = false)
-        : fab_(fab), my_node_(my_node), reverse_ooo_(reverse_ooo) {}
+        : fab_(fab), my_node_(my_node), reverse_ooo_(reverse_ooo) {
+        sqs_.resize(static_cast<size_t>(fab_->num_nodes));
+        for (int p = 0; p < fab_->num_nodes; ++p) {
+            sqs_[static_cast<size_t>(p)].resize(static_cast<size_t>(fab_->num_qps));
+        }
+    }
 
     bool post_rdma_write(
         int peer_idx, size_t local_off, size_t remote_off, size_t bytes,
-        uint64_t wr_id, bool signaled, int /*qp_hint*/) override {
+        uint64_t wr_id, bool signaled, int qp_hint) override {
         if (peer_idx < 0 || peer_idx >= fab_->num_nodes || peer_idx == my_node_) return false;
         if (local_off + bytes > fab_->buf_bytes || remote_off + bytes > fab_->buf_bytes) return false;
+        const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % fab_->num_qps;
+        {
+            std::lock_guard<std::mutex> g(sq_mu_);
+            auto& sq = sqs_[static_cast<size_t>(peer_idx)][static_cast<size_t>(qp_idx)];
+            if (sq.inflight + 1 > kMockMaxSendWr) return false;
+            sq.inflight += 1;
+            sq.ring.push_back(MockSqEntry{wr_id, 1});
+            if (signaled) {
+                send_cq_.push_back(PendingCqe{peer_idx, qp_idx, wr_id, static_cast<uint32_t>(sq.ring.size())});
+            }
+        }
         if (bytes > 0) {
             std::memcpy(
                 fab_->node_bufs[peer_idx].data() + remote_off,
@@ -72,83 +137,94 @@ public:
         auto& q = *fab_->queues[my_node_];
         q.write_count.fetch_add(1, std::memory_order_relaxed);
         q.bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
-        if (signaled) {
-            std::lock_guard<std::mutex> g(q.mu);
-            q.send_cqe.push_back(wr_id);
-        }
         return true;
     }
 
-    bool post_rdma_write_imm(
+    bool post_rdma_write_atomic_fa(
         int peer_idx, size_t local_off, size_t remote_off, size_t bytes,
-        uint32_t imm_data, uint64_t wr_id, bool signaled, int qp_hint) override {
+        size_t remote_sig_idx, uint64_t add_val, uint64_t wr_id,
+        bool signaled, int qp_hint) override {
         if (peer_idx < 0 || peer_idx >= fab_->num_nodes || peer_idx == my_node_) return false;
+        if (remote_sig_idx >= fab_->num_signals) return false;
         if (local_off + bytes > fab_->buf_bytes || remote_off + bytes > fab_->buf_bytes) return false;
+        const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % fab_->num_qps;
+        const uint8_t need_wr = (bytes > 0) ? 2 : 1;
+        {
+            std::lock_guard<std::mutex> g(sq_mu_);
+            auto& sq = sqs_[static_cast<size_t>(peer_idx)][static_cast<size_t>(qp_idx)];
+            if (sq.inflight + need_wr > kMockMaxSendWr) return false;
+            sq.inflight += need_wr;
+            sq.ring.push_back(MockSqEntry{wr_id, need_wr});
+            if (signaled) {
+                send_cq_.push_back(PendingCqe{peer_idx, qp_idx, wr_id, static_cast<uint32_t>(sq.ring.size())});
+            }
+        }
         if (bytes > 0) {
             std::memcpy(
                 fab_->node_bufs[peer_idx].data() + remote_off,
                 fab_->node_bufs[my_node_].data() + local_off,
                 bytes);
         }
-        {
-            auto& rq = *fab_->queues[peer_idx];
-            std::lock_guard<std::mutex> g(rq.mu);
-            if (reverse_ooo_ && (qp_hint & 1) && !rq.recv_cqe.empty()) {
-                rq.recv_cqe.push_front(IbRecvEvent{my_node_, imm_data});
-            } else {
-                rq.recv_cqe.push_back(IbRecvEvent{my_node_, imm_data});
-            }
-        }
+        deliver_remote_signal(peer_idx, remote_sig_idx, add_val, qp_idx);
         auto& sq = *fab_->queues[my_node_];
-        sq.write_imm_count.fetch_add(1, std::memory_order_relaxed);
+        sq.write_atomic_count.fetch_add(1, std::memory_order_relaxed);
         sq.bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
-        if (signaled) {
-            std::lock_guard<std::mutex> g(sq.mu);
-            sq.send_cqe.push_back(wr_id);
-        }
         return true;
     }
 
-    bool post_imm_only(
-        int peer_idx, uint32_t imm_data, uint64_t wr_id, bool signaled, int qp_hint) override {
+    bool post_atomic_fa(
+        int peer_idx, size_t remote_sig_idx, uint64_t add_val,
+        uint64_t wr_id, bool signaled, int qp_hint) override {
         if (peer_idx < 0 || peer_idx >= fab_->num_nodes || peer_idx == my_node_) return false;
+        if (remote_sig_idx >= fab_->num_signals) return false;
+        const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % fab_->num_qps;
         {
-            auto& rq = *fab_->queues[peer_idx];
-            std::lock_guard<std::mutex> g(rq.mu);
-            if (reverse_ooo_ && (qp_hint & 1) && !rq.recv_cqe.empty()) {
-                rq.recv_cqe.push_front(IbRecvEvent{my_node_, imm_data});
-            } else {
-                rq.recv_cqe.push_back(IbRecvEvent{my_node_, imm_data});
+            std::lock_guard<std::mutex> g(sq_mu_);
+            auto& sq = sqs_[static_cast<size_t>(peer_idx)][static_cast<size_t>(qp_idx)];
+            if (sq.inflight + 1 > kMockMaxSendWr) return false;
+            sq.inflight += 1;
+            sq.ring.push_back(MockSqEntry{wr_id, 1});
+            if (signaled) {
+                send_cq_.push_back(PendingCqe{peer_idx, qp_idx, wr_id, static_cast<uint32_t>(sq.ring.size())});
             }
         }
-        auto& sq = *fab_->queues[my_node_];
-        sq.imm_only_count.fetch_add(1, std::memory_order_relaxed);
-        if (signaled) {
-            std::lock_guard<std::mutex> g(sq.mu);
-            sq.send_cqe.push_back(wr_id);
-        }
+        deliver_remote_signal(peer_idx, remote_sig_idx, add_val, qp_idx);
+        fab_->queues[my_node_]->atomic_only_count.fetch_add(1, std::memory_order_relaxed);
         return true;
+    }
+
+    uint64_t read_signal(size_t sig_idx) const override {
+        if (sig_idx >= fab_->num_signals) return 0;
+        auto& rq = *fab_->queues[my_node_];
+        if (reverse_ooo_ && fab_->num_qps > 1) {
+            std::lock_guard<std::mutex> g(rq.mu);
+            for (auto it = rq.deferred_sigs.begin(); it != rq.deferred_sigs.end(); ) {
+                if (--it->countdown <= 0) {
+                    rq.signals[it->sig_idx].fetch_add(it->add_val, std::memory_order_release);
+                    it = rq.deferred_sigs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return rq.signals[sig_idx].load(std::memory_order_acquire);
     }
 
     int poll_send_cq(uint64_t* out_wr_ids, int max_wc) override {
-        auto& sq = *fab_->queues[my_node_];
-        std::lock_guard<std::mutex> g(sq.mu);
+        std::lock_guard<std::mutex> g(sq_mu_);
         int n = 0;
-        while (n < max_wc && !sq.send_cqe.empty()) {
-            if (out_wr_ids) out_wr_ids[n] = sq.send_cqe.front();
-            sq.send_cqe.pop_front();
-            ++n;
-        }
-        return n;
-    }
-
-    int poll_recv_cq(IbRecvEvent* out_events, int max_wc) override {
-        auto& rq = *fab_->queues[my_node_];
-        std::lock_guard<std::mutex> g(rq.mu);
-        int n = 0;
-        while (n < max_wc && !rq.recv_cqe.empty()) {
-            if (out_events) out_events[n] = rq.recv_cqe.front();
-            rq.recv_cqe.pop_front();
+        while (n < max_wc && !send_cq_.empty()) {
+            const auto cqe = send_cq_.front();
+            send_cq_.pop_front();
+            auto& sq = sqs_[static_cast<size_t>(cqe.peer_idx)][static_cast<size_t>(cqe.qp_idx)];
+            while (!sq.ring.empty()) {
+                const auto ent = sq.ring.front();
+                sq.ring.pop_front();
+                sq.inflight -= static_cast<int>(ent.wr_count);
+                assert(sq.inflight >= 0);
+                if (ent.user_wr_id == cqe.user_wr_id) break;
+            }
+            if (out_wr_ids) out_wr_ids[n] = cqe.user_wr_id;
             ++n;
         }
         return n;
@@ -158,7 +234,13 @@ public:
         fab_->queues[my_node_]->flush_count.fetch_add(1, std::memory_order_relaxed);
     }
 
-    int sq_available(int /*peer_idx*/, int /*qp_hint*/) const override { return 128; }
+    int sq_available(int peer_idx, int qp_hint) const override {
+        if (peer_idx < 0 || peer_idx >= fab_->num_nodes) return 0;
+        const int qp_idx = (qp_hint >= 0 ? qp_hint : 0) % fab_->num_qps;
+        std::lock_guard<std::mutex> g(sq_mu_);
+        return std::max(0, kMockMaxSendWr - sqs_[static_cast<size_t>(peer_idx)][static_cast<size_t>(qp_idx)].inflight);
+    }
+
     int num_qps_per_peer() const override { return fab_->num_qps; }
 };
 
@@ -175,33 +257,36 @@ void wait_flag_geq(const uint64_t* ptr, uint64_t target, const char* label) {
     }
 }
 
-void test_imm_encoding_and_wraparound() {
-    for (int is_ack = 0; is_ack <= 1; ++is_ack) {
-        for (int node : {0, 1, 7, 63, 1024, 2047}) {
-            for (uint64_t slot : {0ULL, 1ULL, 255ULL, 0xFFFFEULL, 0xFFFFFULL, 0x100000ULL, 0x100001ULL, 0x543210ULL}) {
-                uint32_t imm = encode_zero_sm_imm(is_ack != 0, node, slot);
-                auto dec = decode_zero_sm_imm(imm);
-                assert(dec.is_ack == (is_ack != 0));
-                assert(dec.orig_node == node);
-                assert(dec.slot_low20 == (slot & 0xFFFFFu));
-                // Reconstruct around nearby reference slots (including wrap boundaries)
-                for (int delta : {-5, -1, 0, 1, 5, 100}) {
-                    if (static_cast<int64_t>(slot) + delta < 0) continue;
-                    uint64_t ref = static_cast<uint64_t>(static_cast<int64_t>(slot) + delta);
-                    uint64_t rec = reconstruct_slot_u64(dec.slot_low20, ref);
-                    assert(rec == slot);
+void test_signal_index_layout() {
+    for (int num_nodes : {2, 3, 4, 8, 16}) {
+        for (int ring : {1, 2, 4, 8}) {
+            const size_t total = ZeroSmHostCord::required_signals(num_nodes, ring);
+            assert(total == static_cast<size_t>(2 * num_nodes * ring));
+            std::vector<int> seen(total, 0);
+            for (int n = 0; n < num_nodes; ++n) {
+                for (int r = 0; r < ring; ++r) {
+                    const size_t d = ZeroSmHostCord::data_signal_idx(n, static_cast<size_t>(r), ring);
+                    const size_t a = ZeroSmHostCord::ack_signal_idx(n, static_cast<size_t>(r), num_nodes, ring);
+                    assert(d < total && a < total && d != a);
+                    seen[d] += 1;
+                    seen[a] += 1;
                 }
+            }
+            for (size_t i = 0; i < total; ++i) {
+                assert(seen[i] == 1);
             }
         }
     }
-    printf("[PASS] IMM 32-bit encoding/decoding & 20-bit wraparound tests\n");
+    printf("[PASS] One-sided signal buffer index layout (data_sig / ack_sig bijection) verified\n");
 }
 
 void run_ag_case(int num_nodes, int num_local_ranks, int ring, bool use_ring, int num_qps) {
     const size_t slot_bytes = 256;
     const size_t buf_bytes = slot_bytes * static_cast<size_t>(ring) * static_cast<size_t>(num_nodes);
-    MockFabric fab(num_nodes, num_qps, buf_bytes);
+    const size_t num_signals = ZeroSmHostCord::required_signals(num_nodes, ring);
+    MockFabric fab(num_nodes, num_qps, buf_bytes, num_signals);
 
+    std::vector<std::shared_ptr<MockNodeTransport>> transports;
     std::vector<std::unique_ptr<ZeroSmHostCord>> cords;
     for (int n = 0; n < num_nodes; ++n) {
         ZeroSmHostCordConfig cfg;
@@ -215,6 +300,7 @@ void run_ag_case(int num_nodes, int num_local_ranks, int ring, bool use_ring, in
         auto tr = std::make_shared<MockNodeTransport>(&fab, n, num_qps > 1);
         auto cord = std::make_unique<ZeroSmHostCord>(cfg, tr);
         assert(cord->start());
+        transports.push_back(std::move(tr));
         cords.push_back(std::move(cord));
     }
 
@@ -296,6 +382,18 @@ void run_ag_case(int num_nodes, int num_local_ranks, int ring, bool use_ring, in
         assert(!cords[n]->has_error());
         assert(load_acq(cords[n]->host_ag_c1_ready()) == total_slots);
         assert(fab.queues[n]->flush_count.load() == total_slots * static_cast<uint64_t>(num_nodes - 1));
+        assert(fab.queues[n]->write_atomic_count.load() == total_slots * static_cast<uint64_t>(num_nodes - 1));
+        assert(fab.queues[n]->atomic_only_count.load() ==
+               total_slots * static_cast<uint64_t>(use_ring ? 1 : (num_nodes - 1)));
+        if (num_qps > 1) {
+            assert(fab.queues[n]->ooo_reorders.load() > 0);
+        }
+        for (int p = 0; p < num_nodes; ++p) {
+            if (p == n) continue;
+            for (int q = 0; q < num_qps; ++q) {
+                assert(transports[n]->sq_available(p, q) == 128);
+            }
+        }
         cords[n]->stop();
     }
 }
@@ -306,8 +404,10 @@ void run_sg_case(int num_nodes, int num_local_ranks, int ring, int num_qps) {
     const size_t send_area_bytes = batch_slot_bytes * static_cast<size_t>(ring) * static_cast<size_t>(num_nodes);
     const size_t recv_area_bytes = send_area_bytes;
     const size_t buf_bytes = send_area_bytes + recv_area_bytes;
-    MockFabric fab(num_nodes, num_qps, buf_bytes);
+    const size_t num_signals = ZeroSmHostCord::required_signals(num_nodes, ring);
+    MockFabric fab(num_nodes, num_qps, buf_bytes, num_signals);
 
+    std::vector<std::shared_ptr<MockNodeTransport>> transports;
     std::vector<std::unique_ptr<ZeroSmHostCord>> cords;
     for (int n = 0; n < num_nodes; ++n) {
         ZeroSmHostCordConfig cfg;
@@ -320,6 +420,7 @@ void run_sg_case(int num_nodes, int num_local_ranks, int ring, int num_qps) {
         auto tr = std::make_shared<MockNodeTransport>(&fab, n, num_qps > 1);
         auto cord = std::make_unique<ZeroSmHostCord>(cfg, tr);
         assert(cord->start());
+        transports.push_back(std::move(tr));
         cords.push_back(std::move(cord));
     }
 
@@ -433,9 +534,17 @@ void run_sg_case(int num_nodes, int num_local_ranks, int ring, int num_qps) {
         assert(!cords[n]->has_error());
         assert(fab.queues[n]->bytes_sent.load() == expected_total_bytes_per_node);
         assert(fab.queues[n]->flush_count.load() == total_slots * static_cast<uint64_t>(num_nodes - 1));
+        assert(fab.queues[n]->write_atomic_count.load() == total_slots * static_cast<uint64_t>(num_nodes - 1));
+        assert(fab.queues[n]->atomic_only_count.load() == total_slots * static_cast<uint64_t>(num_nodes - 1));
+        if (num_qps > 1) {
+            assert(fab.queues[n]->ooo_reorders.load() > 0);
+        }
         for (int p = 0; p < num_nodes; ++p) {
             if (p == n) continue;
             assert(load_acq(cords[n]->host_sg_c2_ack(p)) == total_slots);
+            for (int q = 0; q < num_qps; ++q) {
+                assert(transports[n]->sq_available(p, q) == 128);
+            }
         }
         cords[n]->stop();
     }
@@ -444,7 +553,7 @@ void run_sg_case(int num_nodes, int num_local_ranks, int ring, int num_qps) {
 }  // namespace
 
 int main() {
-    test_imm_encoding_and_wraparound();
+    test_signal_index_layout();
 
     int ag_cases = 0;
     for (int num_nodes : {2, 3, 4, 8}) {

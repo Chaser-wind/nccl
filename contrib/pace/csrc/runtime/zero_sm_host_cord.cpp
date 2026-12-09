@@ -291,6 +291,8 @@ struct ZeroSmHostCord::Impl {
 
         std::vector<ContigTracker> data_recv;
         std::vector<ContigTracker> ack_recv;
+        std::vector<std::vector<uint64_t>> data_sig_seen;
+        std::vector<std::vector<uint64_t>> ack_sig_seen;
         ContigTracker own_send_done;
         ContigTracker all_relays_done;
         std::array<uint32_t, kSlotWindow> own_sends_remaining{};
@@ -307,6 +309,8 @@ struct ZeroSmHostCord::Impl {
         std::vector<uint64_t> c2_ack_published;
         std::vector<ContigTracker> data_recv;
         std::vector<ContigTracker> ack_recv;
+        std::vector<std::vector<uint64_t>> data_sig_seen;
+        std::vector<std::vector<uint64_t>> ack_sig_seen;
         std::vector<ContigTracker> send_done;
     } sg;
 
@@ -321,17 +325,30 @@ struct ZeroSmHostCord::Impl {
         sg_send_area_bytes = batch_slot_bytes * static_cast<size_t>(cfg.ring) * static_cast<size_t>(num_nodes);
         offsets = FlagOffsets::compute(num_nodes);
 
+        const size_t R = static_cast<size_t>(std::max(1, cfg.ring));
         ag.slot_bytes = cfg.slot_bytes;
         ag.use_ring = cfg.ag_use_ring;
         ag.data_recv.resize(static_cast<size_t>(num_nodes));
         ag.ack_recv.resize(static_cast<size_t>(num_nodes));
+        ag.data_sig_seen.assign(static_cast<size_t>(num_nodes), std::vector<uint64_t>(R, 0));
+        ag.ack_sig_seen.assign(static_cast<size_t>(num_nodes), std::vector<uint64_t>(R, 0));
 
         sg.next_send.assign(static_cast<size_t>(num_nodes), 1);
         sg.next_ack_send.assign(static_cast<size_t>(num_nodes), 1);
         sg.c2_ack_published.assign(static_cast<size_t>(num_nodes), 0);
         sg.data_recv.resize(static_cast<size_t>(num_nodes));
         sg.ack_recv.resize(static_cast<size_t>(num_nodes));
+        sg.data_sig_seen.assign(static_cast<size_t>(num_nodes), std::vector<uint64_t>(R, 0));
+        sg.ack_sig_seen.assign(static_cast<size_t>(num_nodes), std::vector<uint64_t>(R, 0));
         sg.send_done.resize(static_cast<size_t>(num_nodes));
+    }
+
+    size_t data_sig_idx(int src_node, size_t slot_mod_r) const {
+        return ZeroSmHostCord::data_signal_idx(src_node, slot_mod_r, cfg.ring);
+    }
+
+    size_t ack_sig_idx(int peer_node, size_t slot_mod_r) const {
+        return ZeroSmHostCord::ack_signal_idx(peer_node, slot_mod_r, num_nodes, cfg.ring);
     }
 
     uint64_t* ptr_u64(size_t off, int idx = 0) const {
@@ -448,36 +465,36 @@ struct ZeroSmHostCord::Impl {
             }
         }
 
-        // 3. Poll recv CQ.
-        IbRecvEvent recv_evs[32];
-        int n_recv = transport->poll_recv_cq(recv_evs, 32);
-        if (n_recv < 0) {
-            record_error("ZeroSmHostCord(AG): poll_recv_cq failed");
-            return false;
-        }
-        for (int i = 0; i < n_recv; ++i) {
-            did_work = true;
-            const auto imm = decode_zero_sm_imm(recv_evs[i].imm_data);
-            if (imm.is_ack) {
-                const int peer = recv_evs[i].peer_idx;
-                if (peer >= 0 && peer < num_nodes) {
-                    const uint64_t slot = reconstruct_slot_u64(imm.slot_low20, ag.ack_recv[peer].contig + 1);
-                    ag.ack_recv[peer].mark(slot);
+        // 3. Poll one-sided data & ACK signals directly in pinned host memory.
+        for (int n = 0; n < num_nodes; ++n) {
+            if (n == node_id) continue;
+            for (size_t r = 0; r < R; ++r) {
+                const uint64_t dval = transport->read_signal(data_sig_idx(n, r));
+                while (ag.data_sig_seen[n][r] < dval) {
+                    ++ag.data_sig_seen[n][r];
+                    const uint64_t round = ag.data_sig_seen[n][r];
+                    const uint64_t slot = (round - 1) * R + static_cast<uint64_t>(r) + 1;
+                    transport->flush_gpu_recv(ag_recv_offset(n, slot - 1));
+                    if (ag.use_ring && n != next_node) {
+                        ag.pending_relays.push_back(AgPendingRelay{n, slot});
+                    }
+                    if (ag.data_recv[n].mark(slot)) {
+                        store_release_u64(ptr_u64(offsets.ag_c3_ready, n), ag.data_recv[n].contig);
+                    }
+                    did_work = true;
                 }
-            } else {
-                const int orig = imm.orig_node;
-                if (orig >= 0 && orig < num_nodes && orig != node_id) {
-                    const uint64_t slot = reconstruct_slot_u64(imm.slot_low20, ag.data_recv[orig].contig + 1);
-                    transport->flush_gpu_recv(ag_recv_offset(orig, slot - 1));
-                    if (ag.use_ring && orig != next_node) {
-                        ag.pending_relays.push_back(AgPendingRelay{orig, slot});
-                    }
-                    if (ag.data_recv[orig].mark(slot)) {
-                        store_release_u64(ptr_u64(offsets.ag_c3_ready, orig), ag.data_recv[orig].contig);
-                    }
+                const uint64_t aval = transport->read_signal(ack_sig_idx(n, r));
+                while (ag.ack_sig_seen[n][r] < aval) {
+                    ++ag.ack_sig_seen[n][r];
+                    const uint64_t round = ag.ack_sig_seen[n][r];
+                    const uint64_t slot = (round - 1) * R + static_cast<uint64_t>(r) + 1;
+                    ag.ack_recv[n].mark(slot);
+                    did_work = true;
                 }
             }
         }
+
+        const int data_need_wrs = (ag.slot_bytes > 0) ? 2 : 1;
 
         // 4. Issue pending ring relays.
         if (!ag.pending_relays.empty()) {
@@ -485,12 +502,13 @@ struct ZeroSmHostCord::Impl {
                 const uint64_t s = it->slot;
                 const bool ack_ok = (s <= R) || (ag.ack_recv[next_node].contig >= s - R);
                 const int qp_hint = static_cast<int>((s - 1) % static_cast<uint64_t>(Q));
-                if (ack_ok && transport->sq_available(next_node, qp_hint) >= 1) {
+                if (ack_ok && transport->sq_available(next_node, qp_hint) >= data_need_wrs) {
                     const size_t off = ag_recv_offset(it->orig_node, s - 1);
-                    const uint32_t imm = encode_zero_sm_imm(false, it->orig_node, s);
+                    const size_t sig = data_sig_idx(it->orig_node, static_cast<size_t>((s - 1) % R));
                     const uint64_t wr_id = encode_cord_wr_id(SendWrKind::AgRelayData, it->orig_node, s);
-                    if (!transport->post_rdma_write_imm(next_node, off, off, ag.slot_bytes, imm, wr_id, true, qp_hint)) {
-                        record_error("ZeroSmHostCord(AG): post_rdma_write_imm(relay) failed");
+                    if (!transport->post_rdma_write_atomic_fa(
+                            next_node, off, off, ag.slot_bytes, sig, 1ULL, wr_id, true, qp_hint)) {
+                        record_error("ZeroSmHostCord(AG): post_rdma_write_atomic_fa(relay) failed");
                         return false;
                     }
                     ++inflight_sends;
@@ -512,14 +530,15 @@ struct ZeroSmHostCord::Impl {
             const int qp_hint = static_cast<int>((s - 1) % static_cast<uint64_t>(Q));
             const size_t local_off = ag_send_offset(s - 1);
             const size_t remote_off = ag_recv_offset(node_id, s - 1);
-            const uint32_t imm = encode_zero_sm_imm(false, node_id, s);
+            const size_t sig = data_sig_idx(node_id, static_cast<size_t>((s - 1) % R));
 
             if (ag.use_ring) {
-                if (transport->sq_available(next_node, qp_hint) < 1) break;
+                if (transport->sq_available(next_node, qp_hint) < data_need_wrs) break;
                 ag.own_sends_remaining[s & (kSlotWindow - 1)] = 1;
                 const uint64_t wr_id = encode_cord_wr_id(SendWrKind::AgOwnData, next_node, s);
-                if (!transport->post_rdma_write_imm(next_node, local_off, remote_off, ag.slot_bytes, imm, wr_id, true, qp_hint)) {
-                    record_error("ZeroSmHostCord(AG): post_rdma_write_imm(own ring) failed");
+                if (!transport->post_rdma_write_atomic_fa(
+                        next_node, local_off, remote_off, ag.slot_bytes, sig, 1ULL, wr_id, true, qp_hint)) {
+                    record_error("ZeroSmHostCord(AG): post_rdma_write_atomic_fa(own ring) failed");
                     return false;
                 }
                 ++inflight_sends;
@@ -536,13 +555,14 @@ struct ZeroSmHostCord::Impl {
                         ++ag.bcast_send_next_peer;
                         continue;
                     }
-                    if (transport->sq_available(dst, qp_hint) < 1) {
+                    if (transport->sq_available(dst, qp_hint) < data_need_wrs) {
                         stalled = true;
                         break;
                     }
                     const uint64_t wr_id = encode_cord_wr_id(SendWrKind::AgOwnData, dst, s);
-                    if (!transport->post_rdma_write_imm(dst, local_off, remote_off, ag.slot_bytes, imm, wr_id, true, qp_hint)) {
-                        record_error("ZeroSmHostCord(AG): post_rdma_write_imm(own bcast) failed");
+                    if (!transport->post_rdma_write_atomic_fa(
+                            dst, local_off, remote_off, ag.slot_bytes, sig, 1ULL, wr_id, true, qp_hint)) {
+                        record_error("ZeroSmHostCord(AG): post_rdma_write_atomic_fa(own bcast) failed");
                         return false;
                     }
                     ++inflight_sends;
@@ -562,13 +582,13 @@ struct ZeroSmHostCord::Impl {
             if (ag.use_ring && num_nodes > 2 && ag.all_relays_done.contig < s) break;
 
             const int qp_hint = static_cast<int>((s - 1) % static_cast<uint64_t>(Q));
-            const uint32_t imm = encode_zero_sm_imm(true, node_id, s);
+            const size_t sig = ack_sig_idx(node_id, static_cast<size_t>((s - 1) % R));
 
             if (ag.use_ring) {
                 if (transport->sq_available(prev_node, qp_hint) < 1) break;
                 const uint64_t wr_id = encode_cord_wr_id(SendWrKind::Ack, prev_node, s);
-                if (!transport->post_imm_only(prev_node, imm, wr_id, true, qp_hint)) {
-                    record_error("ZeroSmHostCord(AG): post_imm_only(ring ack) failed");
+                if (!transport->post_atomic_fa(prev_node, sig, 1ULL, wr_id, true, qp_hint)) {
+                    record_error("ZeroSmHostCord(AG): post_atomic_fa(ring ack) failed");
                     return false;
                 }
                 ++inflight_sends;
@@ -587,8 +607,8 @@ struct ZeroSmHostCord::Impl {
                         break;
                     }
                     const uint64_t wr_id = encode_cord_wr_id(SendWrKind::Ack, dst, s);
-                    if (!transport->post_imm_only(dst, imm, wr_id, true, qp_hint)) {
-                        record_error("ZeroSmHostCord(AG): post_imm_only(bcast ack) failed");
+                    if (!transport->post_atomic_fa(dst, sig, 1ULL, wr_id, true, qp_hint)) {
+                        record_error("ZeroSmHostCord(AG): post_atomic_fa(bcast ack) failed");
                         return false;
                     }
                     ++inflight_sends;
@@ -664,26 +684,28 @@ struct ZeroSmHostCord::Impl {
             }
         }
 
-        // 3. Poll recv CQ.
-        IbRecvEvent recv_evs[32];
-        int n_recv = transport->poll_recv_cq(recv_evs, 32);
-        if (n_recv < 0) {
-            record_error("ZeroSmHostCord(SG): poll_recv_cq failed");
-            return false;
-        }
-        for (int i = 0; i < n_recv; ++i) {
-            did_work = true;
-            const auto imm = decode_zero_sm_imm(recv_evs[i].imm_data);
-            const int peer = recv_evs[i].peer_idx;
-            if (peer < 0 || peer >= num_nodes || peer == node_id) continue;
-            if (imm.is_ack) {
-                const uint64_t slot = reconstruct_slot_u64(imm.slot_low20, sg.ack_recv[peer].contig + 1);
-                sg.ack_recv[peer].mark(slot);
-            } else {
-                const uint64_t slot = reconstruct_slot_u64(imm.slot_low20, sg.data_recv[peer].contig + 1);
-                transport->flush_gpu_recv(sg_recv_offset(peer, slot - 1));
-                if (sg.data_recv[peer].mark(slot)) {
-                    store_release_u64(ptr_u64(offsets.sg_c3_signal, peer), sg.data_recv[peer].contig);
+        // 3. Poll one-sided data & ACK signals directly in pinned host memory.
+        for (int peer = 0; peer < num_nodes; ++peer) {
+            if (peer == node_id) continue;
+            for (size_t r = 0; r < R; ++r) {
+                const uint64_t dval = transport->read_signal(data_sig_idx(peer, r));
+                while (sg.data_sig_seen[peer][r] < dval) {
+                    ++sg.data_sig_seen[peer][r];
+                    const uint64_t round = sg.data_sig_seen[peer][r];
+                    const uint64_t slot = (round - 1) * R + static_cast<uint64_t>(r) + 1;
+                    transport->flush_gpu_recv(sg_recv_offset(peer, slot - 1));
+                    if (sg.data_recv[peer].mark(slot)) {
+                        store_release_u64(ptr_u64(offsets.sg_c3_signal, peer), sg.data_recv[peer].contig);
+                    }
+                    did_work = true;
+                }
+                const uint64_t aval = transport->read_signal(ack_sig_idx(peer, r));
+                while (sg.ack_sig_seen[peer][r] < aval) {
+                    ++sg.ack_sig_seen[peer][r];
+                    const uint64_t round = sg.ack_sig_seen[peer][r];
+                    const uint64_t slot = (round - 1) * R + static_cast<uint64_t>(r) + 1;
+                    sg.ack_recv[peer].mark(slot);
+                    did_work = true;
                 }
             }
         }
@@ -700,17 +722,20 @@ struct ZeroSmHostCord::Impl {
                 bool is_partial = false;
                 const size_t sub_bytes = sg_sub_bytes_for_slot(s, &is_partial);
                 const int qp_hint = static_cast<int>((s - 1) % static_cast<uint64_t>(Q));
-                const int need_wrs = is_partial ? cfg.num_local_ranks : 1;
+                const int need_wrs = is_partial
+                    ? (cfg.num_local_ranks + (sub_bytes > 0 ? 1 : 0))
+                    : ((batch_slot_bytes > 0) ? 2 : 1);
                 if (transport->sq_available(n, qp_hint) < need_wrs) break;
 
                 const size_t src_base = sg_send_offset(n, s - 1);
                 const size_t dst_base = sg_recv_offset(node_id, s - 1);
-                const uint32_t imm = encode_zero_sm_imm(false, node_id, s);
+                const size_t sig = data_sig_idx(node_id, static_cast<size_t>((s - 1) % R));
                 const uint64_t wr_id = encode_cord_wr_id(SendWrKind::SgData, n, s);
 
                 if (!is_partial) {
-                    if (!transport->post_rdma_write_imm(n, src_base, dst_base, batch_slot_bytes, imm, wr_id, true, qp_hint)) {
-                        record_error("ZeroSmHostCord(SG): post_rdma_write_imm(full) failed");
+                    if (!transport->post_rdma_write_atomic_fa(
+                            n, src_base, dst_base, batch_slot_bytes, sig, 1ULL, wr_id, true, qp_hint)) {
+                        record_error("ZeroSmHostCord(SG): post_rdma_write_atomic_fa(full) failed");
                         return false;
                     }
                 } else {
@@ -722,8 +747,9 @@ struct ZeroSmHostCord::Impl {
                                 return false;
                             }
                         } else {
-                            if (!transport->post_rdma_write_imm(n, src_base + sub_off, dst_base + sub_off, sub_bytes, imm, wr_id, true, qp_hint)) {
-                                record_error("ZeroSmHostCord(SG): post_rdma_write_imm(partial tail) failed");
+                            if (!transport->post_rdma_write_atomic_fa(
+                                    n, src_base + sub_off, dst_base + sub_off, sub_bytes, sig, 1ULL, wr_id, true, qp_hint)) {
+                                record_error("ZeroSmHostCord(SG): post_rdma_write_atomic_fa(partial tail) failed");
                                 return false;
                             }
                         }
@@ -764,10 +790,10 @@ struct ZeroSmHostCord::Impl {
                 if (load_acquire_u64(ptr_u64(offsets.sg_c3_ack, n)) < s) break;
                 const int qp_hint = static_cast<int>((s - 1) % static_cast<uint64_t>(Q));
                 if (transport->sq_available(n, qp_hint) < 1) break;
-                const uint32_t imm = encode_zero_sm_imm(true, node_id, s);
+                const size_t sig = ack_sig_idx(node_id, static_cast<size_t>((s - 1) % R));
                 const uint64_t wr_id = encode_cord_wr_id(SendWrKind::Ack, n, s);
-                if (!transport->post_imm_only(n, imm, wr_id, true, qp_hint)) {
-                    record_error("ZeroSmHostCord(SG): post_imm_only(ack) failed");
+                if (!transport->post_atomic_fa(n, sig, 1ULL, wr_id, true, qp_hint)) {
+                    record_error("ZeroSmHostCord(SG): post_atomic_fa(ack) failed");
                     return false;
                 }
                 ++inflight_sends;

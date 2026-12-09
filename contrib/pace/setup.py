@@ -113,7 +113,7 @@ def get_extension_gin_cpp():
         'csrc/collective/ag/ag_zero_sm.cpp',
         'csrc/collective/ag/ag_ring.cpp',
         'csrc/collective/pp/ppcomm.cpp',
-        'csrc/collective/pp/pp_transport.cpp',
+        'csrc/collective/pp/pp_ib_backend.cpp',
         'csrc/device/sync.cpp',
     ]
     include_dirs = [

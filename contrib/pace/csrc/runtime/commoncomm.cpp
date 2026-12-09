@@ -473,9 +473,15 @@ int Comm::Connect(pybind11::bytearray head_info) {
             if (try_ib_verbs) {
                 auto ib = std::make_shared<IbVerbsTransport>();
                 std::string ib_fail_reason;
+                const int cord_ring = std::max(1, std::max(launch.nvl_ring, launch.rdma_ring));
+                const size_t num_ib_signals =
+                    ZeroSmHostCord::required_signals(topo.n_lsa_teams, cord_ring);
                 bool local_init_ok = ib->init_device(topo.cuda_device_id);
                 if (local_init_ok) {
                     local_init_ok = ib->register_gpu_mr(buffer.data_buffer, buffer.buffer_bytes);
+                }
+                if (local_init_ok) {
+                    local_init_ok = ib->allocate_signal_buffer(num_ib_signals);
                 }
                 if (!local_init_ok) {
                     ib_fail_reason = ib->last_error();
@@ -504,7 +510,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                         cord_cfg.rank = topo.rank;
                         cord_cfg.num_local_ranks = topo.nvl_local_ranks;
                         cord_cfg.num_ranks = topo.num_ranks;
-                        cord_cfg.ring = std::max(1, std::max(launch.nvl_ring, launch.rdma_ring));
+                        cord_cfg.ring = cord_ring;
                         cord_cfg.slot_bytes = transport.host_cord_slot_bytes;
                         cord_cfg.ag_use_ring = transport.host_cord_ag_use_ring;
 

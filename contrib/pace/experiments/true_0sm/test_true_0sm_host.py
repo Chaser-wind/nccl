@@ -149,12 +149,25 @@ def test_setup_py_and_no_hard_ibverbs_link():
     assert 'dlopen("libibverbs.so.1"' in ib_cpp
     assert 'dlopen("libibverbs.so"' in ib_cpp
     assert "__has_include(<infiniband/verbs.h>)" in ib_cpp
+    assert "IBV_WR_ATOMIC_FETCH_AND_ADD" in ib_cpp
+    assert "IBV_ACCESS_REMOTE_ATOMIC" in ib_cpp
+    assert "mlx5dv_reg_dmabuf_mr" in ib_cpp
+    assert "mlx5dv_get_data_direct_sysfs_path" in ib_cpp
+    for forbidden in ("IBV_WR_RDMA_WRITE_WITH_IMM", "ibv_post_recv", "poll_recv_cq", "post_rdma_write_imm", "post_imm_only"):
+        assert forbidden not in ib_cpp, f"Forbidden two-sided symbol {forbidden} found in ib_verbs_transport.cpp"
+
+    cord_cpp = (PACE_ROOT / "csrc" / "runtime" / "zero_sm_host_cord.cpp").read_text(encoding="utf-8")
+    for forbidden in ("IBV_WR_RDMA_WRITE_WITH_IMM", "ibv_post_recv", "poll_recv_cq", "post_rdma_write_imm", "post_imm_only"):
+        assert forbidden not in cord_cpp, f"Forbidden two-sided symbol {forbidden} found in zero_sm_host_cord.cpp"
+    assert "post_rdma_write_atomic_fa" in cord_cpp
+    assert "post_atomic_fa" in cord_cpp
+    assert "read_signal" in cord_cpp
 
     bindings_cpp = (PACE_ROOT / "csrc" / "bindings.cpp").read_text(encoding="utf-8")
     assert bindings_cpp.count('def_property_readonly("zero_sm_rdma_backend"') == 2
     assert bindings_cpp.count('pybind11::arg("zero_sm_rdma_backend") = 0') == 2
 
-    print("[PASS] setup.py includes new .cpp files with zero -libverbs link dependency; dlopen('libibverbs.so.1') & bindings verified")
+    print("[PASS] setup.py includes new .cpp files with zero -libverbs link dependency; pure one-sided RDMA_WRITE + ATOMIC_FA invariants & bindings verified")
 
 
 def _write_full_stubs(stub: Path, with_ibverbs: bool):
@@ -343,7 +356,11 @@ def _write_full_stubs(stub: Path, with_ibverbs: bool):
             "enum ibv_mtu { IBV_MTU_256 = 1, IBV_MTU_512 = 2, IBV_MTU_1024 = 3, IBV_MTU_2048 = 4, IBV_MTU_4096 = 5 };\n"
             "enum ibv_port_state { IBV_PORT_DOWN = 1, IBV_PORT_ACTIVE = 4 };\n"
             "enum { IBV_LINK_LAYER_INFINIBAND = 1, IBV_LINK_LAYER_ETHERNET = 2 };\n"
-            "enum ibv_access_flags { IBV_ACCESS_LOCAL_WRITE = 1, IBV_ACCESS_REMOTE_WRITE = 2, IBV_ACCESS_REMOTE_READ = 4 };\n"
+            "enum ibv_access_flags {\n"
+            "  IBV_ACCESS_LOCAL_WRITE = 1, IBV_ACCESS_REMOTE_WRITE = 2,\n"
+            "  IBV_ACCESS_REMOTE_READ = 4, IBV_ACCESS_REMOTE_ATOMIC = 8,\n"
+            "};\n"
+            "enum ibv_atomic_cap { IBV_ATOMIC_NONE = 0, IBV_ATOMIC_HCA = 1, IBV_ATOMIC_GLOB = 2 };\n"
             "enum ibv_qp_type { IBV_QPT_RC = 2 };\n"
             "enum ibv_qp_state { IBV_QPS_RESET = 0, IBV_QPS_INIT = 1, IBV_QPS_RTR = 2, IBV_QPS_RTS = 3 };\n"
             "enum ibv_qp_attr_mask {\n"
@@ -354,15 +371,17 @@ def _write_full_stubs(stub: Path, with_ibverbs: bool):
             "  IBV_QP_MIN_RNR_TIMER = 1 << 17, IBV_QP_SQ_PSN = 1 << 18,\n"
             "  IBV_QP_MAX_DEST_RD_ATOMIC = 1 << 19, IBV_QP_DEST_QPN = 1 << 20,\n"
             "};\n"
-            "enum ibv_wr_opcode { IBV_WR_RDMA_WRITE = 0, IBV_WR_RDMA_WRITE_WITH_IMM = 1, IBV_WR_RDMA_READ = 4 };\n"
+            "enum ibv_wr_opcode { IBV_WR_RDMA_WRITE = 0, IBV_WR_RDMA_READ = 4, IBV_WR_ATOMIC_FETCH_AND_ADD = 6 };\n"
             "enum ibv_send_flags { IBV_SEND_SIGNALED = 2 };\n"
             "enum ibv_wc_status { IBV_WC_SUCCESS = 0 };\n"
-            "enum ibv_wc_flags { IBV_WC_WITH_IMM = 2 };\n"
             "struct ibv_device { int dummy; };\n"
             "struct ibv_comp_channel { int dummy; };\n"
             "struct ibv_pd { int dummy; };\n"
             "struct ibv_mr { uint32_t lkey; uint32_t rkey; };\n"
-            "struct ibv_device_attr { uint8_t phys_port_cnt; int max_qp_wr; };\n"
+            "struct ibv_device_attr {\n"
+            "  uint8_t phys_port_cnt; int max_qp_wr; int max_cqe;\n"
+            "  int max_qp_rd_atomic; enum ibv_atomic_cap atomic_cap;\n"
+            "};\n"
             "struct ibv_port_attr { enum ibv_port_state state; enum ibv_mtu active_mtu; int gid_tbl_len; uint16_t lid; uint8_t link_layer; };\n"
             "struct ibv_global_route { union ibv_gid dgid; uint32_t flow_label; uint8_t sgid_index; uint8_t hop_limit; uint8_t traffic_class; };\n"
             "struct ibv_ah_attr { struct ibv_global_route grh; uint16_t dlid; uint8_t sl; uint8_t src_path_bits; uint8_t is_global; uint8_t port_num; };\n"
@@ -377,23 +396,23 @@ def _write_full_stubs(stub: Path, with_ibverbs: bool):
             "struct ibv_sge { uint64_t addr; uint32_t length; uint32_t lkey; };\n"
             "struct ibv_send_wr {\n"
             "  uint64_t wr_id; struct ibv_send_wr* next; struct ibv_sge* sg_list; int num_sge;\n"
-            "  enum ibv_wr_opcode opcode; unsigned int send_flags; uint32_t imm_data;\n"
-            "  union { struct { uint64_t remote_addr; uint32_t rkey; } rdma; } wr;\n"
+            "  enum ibv_wr_opcode opcode; unsigned int send_flags;\n"
+            "  union {\n"
+            "    struct { uint64_t remote_addr; uint32_t rkey; } rdma;\n"
+            "    struct { uint64_t remote_addr; uint64_t compare_add; uint64_t swap; uint32_t rkey; } atomic;\n"
+            "  } wr;\n"
             "};\n"
-            "struct ibv_recv_wr { uint64_t wr_id; struct ibv_recv_wr* next; struct ibv_sge* sg_list; int num_sge; };\n"
-            "struct ibv_wc { uint64_t wr_id; enum ibv_wc_status status; uint32_t imm_data; unsigned int wc_flags; };\n"
+            "struct ibv_wc { uint64_t wr_id; enum ibv_wc_status status; unsigned int wc_flags; };\n"
             "struct ibv_qp; struct ibv_cq;\n"
             "struct ibv_context_ops {\n"
             "  int (*poll_cq)(struct ibv_cq*, int, struct ibv_wc*);\n"
             "  int (*post_send)(struct ibv_qp*, struct ibv_send_wr*, struct ibv_send_wr**);\n"
-            "  int (*post_recv)(struct ibv_qp*, struct ibv_recv_wr*, struct ibv_recv_wr**);\n"
             "};\n"
             "struct ibv_context { struct ibv_context_ops ops; };\n"
             "struct ibv_cq { struct ibv_context* context; };\n"
             "struct ibv_qp { struct ibv_context* context; uint32_t qp_num; };\n"
             "static inline int ibv_poll_cq(struct ibv_cq* cq, int n, struct ibv_wc* wc) { return cq->context->ops.poll_cq(cq, n, wc); }\n"
             "static inline int ibv_post_send(struct ibv_qp* qp, struct ibv_send_wr* wr, struct ibv_send_wr** bad) { return qp->context->ops.post_send(qp, wr, bad); }\n"
-            "static inline int ibv_post_recv(struct ibv_qp* qp, struct ibv_recv_wr* wr, struct ibv_recv_wr** bad) { return qp->context->ops.post_recv(qp, wr, bad); }\n"
             "// rdma-core macro traps: ensure code never collides with these macros!\n"
             "#define ibv_query_port(c, p, a) ___ibv_query_port_macro_trap(c, p, a)\n"
             "#define ibv_reg_mr(pd, addr, len, acc) ___ibv_reg_mr_macro_trap(pd, addr, len, acc)\n"

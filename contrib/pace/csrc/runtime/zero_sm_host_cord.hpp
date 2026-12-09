@@ -16,47 +16,6 @@ enum class ZeroSmHostCordMode : int {
     SG = 2,
 };
 
-// 32-bit IB immediate-data encoding shared by AG and SG host coordinators:
-//   Bit  31     : is_ack (0 = data, 1 = ack)
-//   Bits 30..20 : orig_node (11 bits -> up to 2048 nodes)
-//   Bits 19..0  : slot_low20 (20 bits, reconstructed monotonically to 64-bit)
-constexpr uint32_t kZeroSmImmAckBit = 1u << 31;
-constexpr uint32_t kZeroSmImmNodeShift = 20;
-constexpr uint32_t kZeroSmImmNodeMask = 0x7FFu;
-constexpr uint32_t kZeroSmImmSlotMask = 0xFFFFFu;
-
-inline uint32_t encode_zero_sm_imm(bool is_ack, int orig_node, uint64_t slot) {
-    return (is_ack ? kZeroSmImmAckBit : 0u) |
-           ((static_cast<uint32_t>(orig_node) & kZeroSmImmNodeMask) << kZeroSmImmNodeShift) |
-           static_cast<uint32_t>(slot & kZeroSmImmSlotMask);
-}
-
-struct DecodedZeroSmImm {
-    bool is_ack = false;
-    int orig_node = 0;
-    uint32_t slot_low20 = 0;
-};
-
-inline DecodedZeroSmImm decode_zero_sm_imm(uint32_t imm) {
-    return DecodedZeroSmImm{
-        (imm & kZeroSmImmAckBit) != 0,
-        static_cast<int>((imm >> kZeroSmImmNodeShift) & kZeroSmImmNodeMask),
-        imm & kZeroSmImmSlotMask,
-    };
-}
-
-inline uint64_t reconstruct_slot_u64(uint32_t low20, uint64_t ref_slot) {
-    constexpr uint64_t kMask = (1ULL << 20) - 1;
-    constexpr int64_t kHalf = 1LL << 19;
-    int64_t diff = static_cast<int64_t>(low20) - static_cast<int64_t>(ref_slot & kMask);
-    if (diff < -kHalf) {
-        diff += (1LL << 20);
-    } else if (diff >= kHalf) {
-        diff -= (1LL << 20);
-    }
-    return static_cast<uint64_t>(static_cast<int64_t>(ref_slot) + diff);
-}
-
 struct AgHostOp {
     uint64_t base_slot = 0;
     int send_times = 0;
@@ -89,6 +48,26 @@ public:
 
     ZeroSmHostCord(const ZeroSmHostCord&) = delete;
     ZeroSmHostCord& operator=(const ZeroSmHostCord&) = delete;
+
+    // Symmetric one-sided RDMA signal layout per rank:
+    //   data_sig(src_node, slot) = src_node * R + (slot % R)             in [0, N*R)
+    //   ack_sig(peer_node, slot) = N * R + peer_node * R + (slot % R)    in [N*R, 2*N*R)
+    static size_t required_signals(int num_nodes, int ring) {
+        const size_t n = static_cast<size_t>(num_nodes > 0 ? num_nodes : 1);
+        const size_t r = static_cast<size_t>(ring > 0 ? ring : 1);
+        return 2 * n * r;
+    }
+
+    static size_t data_signal_idx(int src_node, size_t slot, int ring) {
+        const size_t r = static_cast<size_t>(ring > 0 ? ring : 1);
+        return static_cast<size_t>(src_node) * r + (slot % r);
+    }
+
+    static size_t ack_signal_idx(int peer_node, size_t slot, int num_nodes, int ring) {
+        const size_t n = static_cast<size_t>(num_nodes > 0 ? num_nodes : 1);
+        const size_t r = static_cast<size_t>(ring > 0 ? ring : 1);
+        return n * r + static_cast<size_t>(peer_node) * r + (slot % r);
+    }
 
     // Allocate pinned host-mapped flags (cudaHostAllocMapped) and launch the
     // dedicated background progress thread.

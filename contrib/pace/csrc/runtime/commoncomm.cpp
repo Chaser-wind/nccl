@@ -290,7 +290,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
             NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, i, buffer.p2p_ptrs + i));
         }
 
-        if (topo.n_lsa_teams > 1) {
+        if (topo.n_lsa_teams > 1 && (transport.gin_sigs > 0 || transport.gin_qps > 0)) {
             HOST_ASSERT(transport.gin_sigs > 0);
             const size_t signal_count = transport.gin_sigs;
             const int gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
@@ -377,7 +377,7 @@ void Comm::Destroy() {
         // Gate on topo.n_lsa_teams (set in Connect from ncclCommQueryProperties)
         // — not num_nodes — so hypernode-intranode (single LSA team spanning
         // multiple physical boxes) skips the destroy since no gdaki was set up.
-        if (topo.n_lsa_teams > 1) {
+        if (topo.n_lsa_teams > 1 && (transport.gin_sigs > 0 || transport.gin_qps > 0)) {
             NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
         }
 

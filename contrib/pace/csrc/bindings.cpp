@@ -13,6 +13,7 @@
 #include <torch/types.h>
 #include "jit/pace_jit.hpp"
 #include "runtime/gincomm.hpp"
+#include "collective/pp/ppcomm.hpp"
 #include "services/nccl_comm_cache.hpp"
 #include <cstring>
 #include <vector>
@@ -109,5 +110,41 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_property_readonly("p2p_domain_size", &pace::RSComm::p2p_domain_size)
         .def_property_readonly("num_p2p_domains", &pace::RSComm::num_p2p_domains)
         .def_property_readonly("nccl_lsa_team_size", &pace::RSComm::nccl_lsa_team_size);
+
+    pybind11::class_<pace::PPComm>(m, "PPComm")
+        .def(pybind11::init<int, int, int, int, int, int, int, std::vector<int>, bool, int>(),
+             pybind11::arg("rank"), pybind11::arg("num_ranks"), pybind11::arg("num_local_ranks"),
+             pybind11::arg("unroll") = 16, pybind11::arg("nvl_ring") = 4, pybind11::arg("rdma_ring") = 4,
+             pybind11::arg("device_id") = -1, pybind11::arg("topo_key") = std::vector<int>{},
+             pybind11::arg("has_nccl_comm") = true, pybind11::arg("p2p_domain_size") = 0)
+        .def("get_head_info", [](pace::PPComm& s) { return s.comm.GenHeadInfo(); })
+        .def("get_stream", [](pace::PPComm& s) { return s.comm.GetStream(); })
+        .def("get_shared_memory_bytes", [](pace::PPComm& s) { return s.comm.GetSharedMemoryBytes(); })
+        .def("connect", &pace::PPComm::Connect, pybind11::arg("head_info") = pybind11::bytearray())
+        .def("connect_ipc", &pace::PPComm::ConnectIpc, pybind11::arg("head_info") = pybind11::bytearray())
+        .def("connect_nccl", &pace::PPComm::ConnectNccl, pybind11::arg("head_info") = pybind11::bytearray())
+        .def("destroy", &pace::PPComm::Destroy)
+        .def("has_nccl_comm", &pace::PPComm::has_nccl_comm)
+        .def("is_p2p_peer", &pace::PPComm::is_p2p_peer, pybind11::arg("peer_rank"))
+        .def("inter_backend_name", &pace::PPComm::inter_backend_name)
+        .def_property_readonly("nvl_local_ranks", &pace::PPComm::nvl_local_ranks)
+        .def_property_readonly("p2p_domain_size", &pace::PPComm::p2p_domain_size)
+        .def_property_readonly("num_p2p_domains", &pace::PPComm::num_p2p_domains)
+        .def_property_readonly("nccl_lsa_team_size", &pace::PPComm::nccl_lsa_team_size)
+        .def_property_readonly("slot_bytes", &pace::PPComm::slot_bytes)
+        .def_property_readonly("ring_size", &pace::PPComm::ring_size)
+        .def("send", &pace::PPComm::Send,
+             pybind11::arg("tensor"), pybind11::arg("dst"),
+             pybind11::arg("stream_ptr") = 0, pybind11::arg("async_op") = false,
+             py::call_guard<py::gil_scoped_release>())
+        .def("recv", &pace::PPComm::Recv,
+             pybind11::arg("tensor"), pybind11::arg("src"),
+             pybind11::arg("stream_ptr") = 0, pybind11::arg("async_op") = false,
+             py::call_guard<py::gil_scoped_release>())
+        .def("batch_isend_irecv", &pace::PPComm::BatchIsendIrecv,
+             pybind11::arg("send_tensors"), pybind11::arg("send_dsts"),
+             pybind11::arg("recv_tensors"), pybind11::arg("recv_srcs"),
+             pybind11::arg("stream_ptr") = 0, pybind11::arg("async_op") = false,
+             py::call_guard<py::gil_scoped_release>());
 
 }

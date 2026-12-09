@@ -112,6 +112,8 @@ def get_extension_gin_cpp():
         'csrc/collective/ag/agcomm.cpp',
         'csrc/collective/ag/ag_zero_sm.cpp',
         'csrc/collective/ag/ag_ring.cpp',
+        'csrc/collective/pp/ppcomm.cpp',
+        'csrc/collective/pp/pp_transport.cpp',
         'csrc/device/sync.cpp',
     ]
     include_dirs = [
@@ -170,7 +172,7 @@ if __name__ == '__main__':
         name='pace',
         version='0.1.0',
         packages=setuptools.find_packages(
-            include=['pace', 'pace.sg', 'pace.rs', 'pace.ag']
+            include=['pace', 'pace.sg', 'pace.rs', 'pace.ag', 'pace.pp']
         ),
         package_data={
             'pace': ['include/pace_jit/*.cuh', 'include/pace_jit/*/*.cuh'],

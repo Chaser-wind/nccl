@@ -88,12 +88,12 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
             comm.buffer.buffer_bytes = (nvl_recv_area + rdma_send_area + rdma_recv_area)
                 * static_cast<size_t>(eng);
         }
-        // GIN signals: ring kernel (num_sms>0) uses 2 per engine (data + ack);
-        // cord path (num_sms==0) uses 2 per source-node (the cord kernel's
-        // broadcast/ring wait-loops both index by source).
+        // GIN signals: ring kernel (num_sms>0) uses 2 per (SM, WG) up to
+        // AG_RING_MAX_WG WGs per SM (data + ack); cord path (num_sms==0) uses
+        // 2 per source-node (broadcast/ring wait-loops both index by source).
         comm.transport.gin_sigs = (num_nodes == 1)
             ? 0u
-            : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (2 * eng));
+            : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (AG_RING_GIN_SIGS_PER_ENGINE * eng));
 #ifdef PACE_TIMEOUT_DEBUG
         // Reserve num_ranks GIN sig slots for the kernel-entry arrival debug. Only
         // meaningful in the multi-node case (single-node has no inter-rank gin

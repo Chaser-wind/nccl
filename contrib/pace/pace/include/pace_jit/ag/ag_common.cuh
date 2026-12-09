@@ -27,21 +27,92 @@ constexpr int kAgMaxTensors = 256;
 constexpr int kAgImapNone = 0;
 constexpr int kAgImapFp32ToBf16 = 1;
 
-// Maximum warp groups per SM that maintain independent NVL signal pairs.
-// TMA (kWG=1) and ThreadCopy (kWG=1 or kWG=4) share this signal layout so
-// consecutive calls on the same AGComm can freely switch between TMA and
-// ThreadCopy without signal-counter mismatch.
+// Maximum warp groups per SM that maintain independent NVL and GIN signal pairs.
+// TMA (kTmaWG=1 or 2) and ThreadCopy (kWG=1, 2, or 4) share this signal layout so
+// consecutive calls on the same AGComm can freely switch backends without mismatch.
 constexpr int kAgMaxWG = 4;
 
-// Per-SM GIN signal indices for multi-node rail-aligned RDMA ring.
-constexpr uint32_t kAgGinSigsPerSm = 2;
+// Per-(SM, WG) GIN signal indices for multi-node rail-aligned RDMA ring.
+constexpr uint32_t kAgGinSigsPerWg = 2;
 
-__device__ __forceinline__ uint32_t rdma_data_sig_idx(uint32_t sm_id) {
-    return sm_id * kAgGinSigsPerSm + 0u;
+__device__ __forceinline__ uint32_t rdma_data_sig_idx(uint32_t sm_id, uint32_t wg = 0u) {
+    return (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 0u;
 }
 
-__device__ __forceinline__ uint32_t rdma_ack_sig_idx(uint32_t sm_id) {
-    return sm_id * kAgGinSigsPerSm + 1u;
+__device__ __forceinline__ uint32_t rdma_ack_sig_idx(uint32_t sm_id, uint32_t wg = 0u) {
+    return (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 1u;
+}
+
+// CTA-local spinlock serializing gin.put / gin.signal doorbell posts when multiple
+// WGs share one per-SM exclusive GIN QP context. Must only be called by a single
+// elected lane per WG (never two lanes in the same warp).
+__device__ __forceinline__ void gin_lock(int* lock_ptr) {
+    while (atomicCAS_block(lock_ptr, 0, 1) != 0) {}
+    __threadfence_block();
+}
+
+__device__ __forceinline__ void gin_unlock(int* lock_ptr) {
+    __threadfence_block();
+    atomicExch_block(lock_ptr, 0);
+}
+
+// Unified (s, n) traversal order shared by TMA Load/Store warps and ThreadCopy WGs:
+//   - Single-node (N_n == 1): linear s = 0 .. total_slots-1, n = 0.
+//   - 2-node (N_n == 2): continuous lead-ahead L = min(total_slots, kRdmaRing - 1),
+//     keeping up to kRdmaRing - 1 RDMA puts continuously in flight per WG (zero bubbles).
+//   - N_n >= 3 (even or odd): windowed W = kRdmaRing - 1 schedule keeping W puts in
+//     flight across every hop n = 0 .. N_n - 1 with guaranteed liveness for kRdmaRing >= 2.
+template <bool kSingleNode, int kNumNodes, int kRdmaRing, typename Fn>
+__device__ __forceinline__ void for_each_sn(
+    uint64_t base_slot, uint64_t total_slots_for_sm, Fn&& fn) {
+    if constexpr (kSingleNode) {
+        uint64_t nvl_step = base_slot;
+        for (uint64_t s = 0; s < total_slots_for_sm; ++s) {
+            fn(s, 0, 0ull, 0ull, nvl_step++);
+        }
+    } else if constexpr (kNumNodes == 2) {
+        static_assert(kRdmaRing >= 1, "kRdmaRing must be >= 1");
+        if constexpr (kRdmaRing >= 2) {
+            const uint64_t lead = ag_min<uint64_t>(
+                total_slots_for_sm, static_cast<uint64_t>(kRdmaRing - 1));
+            uint64_t r_push = base_slot;
+            uint64_t r_recv = base_slot;
+            uint64_t nvl_step = base_slot * 2ull;
+            for (uint64_t s = 0; s < total_slots_for_sm; ++s) {
+                fn(s, 0, r_push++, 0ull, nvl_step++);
+                if (s >= lead) {
+                    fn(s - lead, 1, 0ull, r_recv++, nvl_step++);
+                }
+            }
+            for (uint64_t s = total_slots_for_sm - lead; s < total_slots_for_sm; ++s) {
+                fn(s, 1, 0ull, r_recv++, nvl_step++);
+            }
+        } else {
+            uint64_t r_push = base_slot;
+            uint64_t r_recv = base_slot;
+            uint64_t nvl_step = base_slot * 2ull;
+            for (uint64_t s = 0; s < total_slots_for_sm; ++s) {
+                fn(s, 0, r_push++, 0ull, nvl_step++);
+                fn(s, 1, 0ull, r_recv++, nvl_step++);
+            }
+        }
+    } else {
+        static_assert(kRdmaRing >= 2, "kRdmaRing must be >= 2 for num_nodes >= 3");
+        constexpr uint64_t kWin = static_cast<uint64_t>(kRdmaRing - 1);
+        uint64_t r_push = base_slot * static_cast<uint64_t>(kNumNodes - 1);
+        uint64_t r_recv = base_slot * static_cast<uint64_t>(kNumNodes - 1);
+        uint64_t nvl_step = base_slot * static_cast<uint64_t>(kNumNodes);
+        for (uint64_t s_base = 0; s_base < total_slots_for_sm; s_base += kWin) {
+            const uint64_t w_len = ag_min<uint64_t>(kWin, total_slots_for_sm - s_base);
+            for (int n = 0; n < kNumNodes; ++n) {
+                for (uint64_t j = 0; j < w_len; ++j) {
+                    const uint64_t p_seq = (n < kNumNodes - 1) ? r_push++ : 0ull;
+                    const uint64_t c_seq = (n >= 1) ? r_recv++ : 0ull;
+                    fn(s_base + j, n, p_seq, c_seq, nvl_step++);
+                }
+            }
+        }
+    }
 }
 
 // Per-SM buffer partitioning inside gin_buffer (must match agcomm.cpp post_connect_fn):
@@ -83,20 +154,20 @@ struct SmBufferLayout {
         return rdma_recv + slot_idx * kSlotBytes;
     }
 
-    __device__ __forceinline__ size_t rdma_send_offset(uint64_t slot_idx) const {
-        return static_cast<size_t>(rdma_send_slot(slot_idx) - gin_base);
+    __device__ __forceinline__ size_t rdma_send_offset(uint64_t slot_idx, size_t sub_off = 0) const {
+        return static_cast<size_t>(rdma_send_slot(slot_idx) - gin_base) + sub_off;
     }
 
-    __device__ __forceinline__ size_t rdma_recv_offset(uint64_t slot_idx) const {
-        return static_cast<size_t>(rdma_recv_slot(slot_idx) - gin_base);
+    __device__ __forceinline__ size_t rdma_recv_offset(uint64_t slot_idx, size_t sub_off = 0) const {
+        return static_cast<size_t>(rdma_recv_slot(slot_idx) - gin_base) + sub_off;
     }
 };
 
 // NVL signal layout inside signal_buffer:
 //   [ header: align_up(kNumLocalRanks * sizeof(void*), 64) bytes (p2p table)
 //   | per-SM block: kAgMaxWG * 2 uint64_t (64 bytes, 1 cache line per SM):
-//       wg * 2 + 0 = nvl_data_sig[wg]
-//       wg * 2 + 1 = nvl_ack_sig[wg] ]
+//       w * 2 + 0 = nvl_data_sig[w]
+//       w * 2 + 1 = nvl_ack_sig[w] ]
 template <int kNumLocalRanks>
 __device__ __forceinline__ uint64_t* nvl_sig_block_local(void* signal_buffer, uint32_t sm_id) {
     constexpr size_t kHeaderBytes = align_up<size_t>(static_cast<size_t>(kNumLocalRanks) * sizeof(void*), 64);

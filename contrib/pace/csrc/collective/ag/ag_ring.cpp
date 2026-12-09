@@ -18,20 +18,33 @@ namespace {
 constexpr int kRingMaxTensors = 256;
 constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
 
-int select_tma_stages(int device_smem_bytes) {
-    if (device_smem_bytes >= 170 * 1024) {
-        return 10;  // 160 KB ring (fits 227 KB opt-in smem on H100/H200/B200/B300/GB300)
+void select_tma_config(int device_smem_bytes, int num_ranks, int& out_tma_wg, int& out_stages) {
+    if (num_ranks == 1) {
+        out_tma_wg = 1;
+        if (device_smem_bytes >= 170 * 1024) {
+            out_stages = 10;
+        } else if (device_smem_bytes >= 136 * 1024) {
+            out_stages = 8;
+        } else {
+            out_stages = 4;
+        }
+        return;
     }
-    if (device_smem_bytes >= 136 * 1024) {
-        return 8;   // 128 KB ring
+    // 2 independent TMA WGs per CTA (4 warps = 128 threads): hides wait_group 0 & peer wait latency.
+    out_tma_wg = 2;
+    if (device_smem_bytes >= 200 * 1024) {
+        out_stages = 6;   // 2 * 6 * 16 KB = 192 KB (fits 227 KB opt-in smem on H100/H200/B200/B300/GB300)
+    } else if (device_smem_bytes >= 136 * 1024) {
+        out_stages = 4;   // 2 * 4 * 16 KB = 128 KB
+    } else {
+        out_stages = 2;   // 2 * 2 * 16 KB = 64 KB
     }
-    return 4;       // 64 KB fallback
 }
 
 std::string build_tma_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
     int nvl_ring, int rdma_ring, size_t slot_bytes,
-    int chunk_bytes, int stages, bool use_bidirectional)
+    int chunk_bytes, int stages, int tma_wg, bool use_bidirectional)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -44,6 +57,7 @@ std::string build_tma_source(
         "constexpr size_t kSlotBytes = {}ull;\n"
         "constexpr int kChunkBytes = {};\n"
         "constexpr int kStages = {};\n"
+        "constexpr int kTmaWG = {};\n"
         "constexpr bool kUseBidirectional = {};\n"
         "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
         num_local_ranks,
@@ -55,6 +69,7 @@ std::string build_tma_source(
         slot_bytes,
         chunk_bytes,
         stages,
+        tma_wg,
         use_bidirectional ? "true" : "false");
 }
 
@@ -164,15 +179,17 @@ void allgather_ring_func(
         && (single_tensor_bytes > 0);
 
     if (use_tma) {
-        const int stages = select_tma_stages(pace::jit::get_device_smem_bytes());
-        const int smem_bytes = stages * kTmaChunkBytes;
+        int tma_wg = 2;
+        int stages = 6;
+        select_tma_config(pace::jit::get_device_smem_bytes(), num_ranks, tma_wg, stages);
+        const int smem_bytes = tma_wg * stages * kTmaChunkBytes;
         const std::string tag = std::format(
-            "pace_ag_tma_ring_nl{}_nr{}_r{}_{}_sb{}_st{}_bi{}",
+            "pace_ag_tma_ring_nl{}_nr{}_r{}_{}_sb{}_st{}_wg{}_bi{}",
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes,
-            stages, use_bidirectional ? 1 : 0);
+            stages, tma_wg, use_bidirectional ? 1 : 0);
         const std::string src = build_tma_source(
             num_local_ranks, num_ranks, num_nodes, single_node,
-            nvl_ring, rdma_ring, slot_bytes, kTmaChunkBytes, stages, use_bidirectional);
+            nvl_ring, rdma_ring, slot_bytes, kTmaChunkBytes, stages, tma_wg, use_bidirectional);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -180,7 +197,7 @@ void allgather_ring_func(
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = smem_bytes,
                 .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
-                .block_dim = dim3(64, 1, 1),
+                .block_dim = dim3(static_cast<unsigned int>(tma_wg * 64), 1, 1),
                 .cooperative = false,
             },
             single_in_ptr,
@@ -207,7 +224,9 @@ void allgather_ring_func(
             && ((single_in_ptr & 0x1Fu) == 0u)
             && ((single_out_ptr & 0x1Fu) == 0u)
             && ((single_tensor_bytes & 0x1Fu) == 0u);
-        const int wg = (single_node && num_local_ranks > 1) ? 4 : 1;
+        // Single-node: kWG=4 (256 threads/WG) hides NVLink latency across 4 pipelines/SM.
+        // Multi-node: kWG=2 (512 threads/WG) overlaps RDMA & NVLink and matches TMA kTmaWG=2.
+        const int wg = (num_ranks == 1) ? 1 : (single_node ? 4 : 2);
 
         const std::string tag = std::format(
             "pace_ag_thread_ring_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}",

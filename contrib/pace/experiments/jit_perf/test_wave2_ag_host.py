@@ -125,11 +125,19 @@ def test_ag_jit_headers_and_single_kernel_rules():
     assert "(node_id - hop + num_nodes) % num_nodes" in cord_text
     assert "if (hop < num_nodes - 1)" in cord_text
 
-    # Verify TMA kernel uses wait_group.read 1, wait_group 0, and .sys fence
+    # Verify TMA kernel uses wait_group.read 1, wait_group 0, <1> fence for NVL, <2> for RDMA, and kTmaWG
     tma_text = (AG_JIT_DIR / "ag_tma_ring_kernel.cuh").read_text(encoding="utf-8")
     assert "tma_store_wait<1>()" in tma_text
     assert "tma_store_wait_complete<0>()" in tma_text
+    assert "tma_store_gmem_fence<1>()" in tma_text
     assert "tma_store_gmem_fence<2>()" in tma_text
+    assert "kTmaWG" in tma_text
+    assert "evict_first=*/false" not in tma_text
+
+    # Verify ThreadCopy kernel has no unconditional single-node __threadfence_system()
+    thread_text = (AG_JIT_DIR / "ag_thread_ring_kernel.cuh").read_text(encoding="utf-8")
+    assert "if constexpr (!kSingleNode)" in thread_text
+    assert "if (do_rdma_stage) {\n                        __threadfence_system();" in thread_text
 
     print(f"[PASS] AG JIT headers ({len(ag_files)} files): zero quoted includes, acyclic, single extern \"C\" __global__ per TU")
 
@@ -251,7 +259,63 @@ def test_ring_topology_and_alignment_logic():
     aligned16 = (0x1000 & 0xF) == 0 and (0x2000 & 0xF) == 0 and (tensor_bytes_65537 & 0xF) == 0
     assert not aligned16, "65537 FP32 elements must NOT take aligned16 / TMA / float8 fast path"
 
-    print("[PASS] Hierarchical ring topology (N=1..5, P=1..8, bidirectional), 0SM relay order, and 65537 alignment verified")
+    # Verify Wave 3 pipelined for_each_sn RDMA schedule (lead-ahead for N=2, windowed for N>=3):
+    # Checks exact slot/signal matching and liveness (no wait on un-produced push or un-acked slot).
+    for num_nodes in (2, 3, 4, 5):
+        for rdma_ring in (2, 4):
+            for total_slots in (1, 2, 3, 4, 5, 16):
+                base_slot = 7
+                seq_list = []
+                if num_nodes == 2:
+                    lead = min(total_slots, rdma_ring - 1)
+                    rp, rr, ns = base_slot, base_slot, base_slot * 2
+                    for s in range(total_slots):
+                        seq_list.append((s, 0, rp, 0, ns)); rp += 1; ns += 1
+                        if s >= lead:
+                            seq_list.append((s - lead, 1, 0, rr, ns)); rr += 1; ns += 1
+                    for s in range(total_slots - lead, total_slots):
+                        seq_list.append((s, 1, 0, rr, ns)); rr += 1; ns += 1
+                else:
+                    win = rdma_ring - 1
+                    rp = base_slot * (num_nodes - 1)
+                    rr = base_slot * (num_nodes - 1)
+                    ns = base_slot * num_nodes
+                    for s_base in range(0, total_slots, win):
+                        w_len = min(win, total_slots - s_base)
+                        for n in range(num_nodes):
+                            for j in range(w_len):
+                                p = rp if n < num_nodes - 1 else 0
+                                if n < num_nodes - 1:
+                                    rp += 1
+                                c = rr if n >= 1 else 0
+                                if n >= 1:
+                                    rr += 1
+                                seq_list.append((s_base + j, n, p, c, ns))
+                                ns += 1
+
+                assert len(seq_list) == total_slots * num_nodes
+                visited = set()
+                # Track completed pushes and acks (all ranks run identical step sequence symmetrically)
+                completed_pushes = base_slot * (num_nodes - 1)
+                completed_acks = base_slot * (num_nodes - 1)
+                slot_payload = {}
+                for s, n, p, c, _ns in seq_list:
+                    assert (s, n) not in visited
+                    visited.add((s, n))
+                    if n >= 1:
+                        # Must have already been pushed by prev node in an earlier step
+                        assert c + 1 <= completed_pushes, f"RDMA data deadlock N={num_nodes} R={rdma_ring} S={total_slots}"
+                        assert slot_payload[c % rdma_ring] == (s, n - 1)
+                    if n < num_nodes - 1:
+                        if p + 1 > rdma_ring:
+                            assert p + 1 - rdma_ring <= completed_acks, f"RDMA ack deadlock N={num_nodes} R={rdma_ring} S={total_slots}"
+                        slot_payload[p % rdma_ring] = (s, n)
+                        completed_pushes += 1
+                    if n >= 1:
+                        completed_acks += 1
+                assert len(visited) == total_slots * num_nodes
+
+    print("[PASS] Hierarchical ring topology (N=1..5, P=1..8, bidirectional), pipelined RDMA schedule, 0SM relay order, and 65537 alignment verified")
 
 
 def test_python_agcomm():
@@ -312,13 +376,13 @@ def test_python_agcomm():
         c0_rdma = AGComm.get_recommended_config(1, 3, num_sms=0)
         assert (c0_rdma.slot_unroll, c0_rdma.nvl_ring_size, c0_rdma.rdma_ring_size, c0_rdma.num_sms) == (1024, 4, 4, 0)
 
-        # SM mode
+        # SM mode (Wave 3 tuned: unroll=64 single-node, unroll=32 multi-node)
         c_sm = AGComm.get_recommended_config(8, 8, num_sms=32)
-        assert (c_sm.slot_unroll, c_sm.nvl_ring_size, c_sm.rdma_ring_size, c_sm.num_sms) == (16, 4, 4, 32)
+        assert (c_sm.slot_unroll, c_sm.nvl_ring_size, c_sm.rdma_ring_size, c_sm.num_sms) == (64, 4, 4, 32)
         assert c_sm.kernel_backend == "auto"
 
         c_sm_mn = AGComm.get_recommended_config(4, 12, num_sms=64)
-        assert (c_sm_mn.slot_unroll, c_sm_mn.nvl_ring_size, c_sm_mn.rdma_ring_size, c_sm_mn.num_sms) == (16, 4, 4, 64)
+        assert (c_sm_mn.slot_unroll, c_sm_mn.nvl_ring_size, c_sm_mn.rdma_ring_size, c_sm_mn.num_sms) == (32, 4, 4, 64)
     finally:
         for k, v in saved.items():
             if v is None:
@@ -577,6 +641,8 @@ def test_cpp20_syntax_with_stubs():
             "inline void __trap() {}\n"
             "inline uint64_t clock64() { return 0; }\n"
             "inline int atomicAdd_block(int* p, int v) { int o = *p; *p += v; return o; }\n"
+            "inline int atomicCAS_block(int* p, int c, int v) { int o = *p; if (o == c) *p = v; return o; }\n"
+            "inline int atomicExch_block(int* p, int v) { int o = *p; *p = v; return o; }\n"
             "template <typename T> inline T __ldg(const T* p) { return *p; }\n"
             "template <typename T> inline T __shfl_sync(unsigned, T v, int) { return v; }\n"
             "template <typename T> inline T __shfl_xor_sync(unsigned, T v, int) { return v; }\n"
@@ -585,7 +651,7 @@ def test_cpp20_syntax_with_stubs():
 
         jit_cases = [
             (
-                "tma_single_node_4gpu",
+                "tma_single_node_4gpu_wg2",
                 "#define __CUDA_ARCH__ 1030\n"
                 "#include <cstddef>\n"
                 "constexpr int kNumLocalRanks = 4;\n"
@@ -594,14 +660,32 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr bool kSingleNode = true;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr int kChunkBytes = 16384;\n"
-                "constexpr int kStages = 10;\n"
+                "constexpr int kStages = 6;\n"
+                "constexpr int kTmaWG = 2;\n"
                 "constexpr bool kUseBidirectional = true;\n"
                 "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
             ),
             (
-                "tma_multi_node_odd_3x4",
+                "tma_multi_node_2x4_wg2",
+                "#define __CUDA_ARCH__ 1030\n"
+                "#include <cstddef>\n"
+                "constexpr int kNumLocalRanks = 4;\n"
+                "constexpr int kNumRanks = 8;\n"
+                "constexpr int kNumNodes = 2;\n"
+                "constexpr bool kSingleNode = false;\n"
+                "constexpr int kNvlRing = 4;\n"
+                "constexpr int kRdmaRing = 4;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
+                "constexpr int kChunkBytes = 16384;\n"
+                "constexpr int kStages = 6;\n"
+                "constexpr int kTmaWG = 2;\n"
+                "constexpr bool kUseBidirectional = true;\n"
+                "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
+            ),
+            (
+                "tma_multi_node_odd_3x4_wg2",
                 "#define __CUDA_ARCH__ 1030\n"
                 "#include <cstddef>\n"
                 "constexpr int kNumLocalRanks = 4;\n"
@@ -610,14 +694,15 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr bool kSingleNode = false;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
                 "constexpr int kChunkBytes = 16384;\n"
-                "constexpr int kStages = 10;\n"
+                "constexpr int kStages = 6;\n"
+                "constexpr int kTmaWG = 2;\n"
                 "constexpr bool kUseBidirectional = true;\n"
                 "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
             ),
             (
-                "tma_pure_rdma_odd_3x1",
+                "tma_pure_rdma_odd_3x1_wg2",
                 "#define __CUDA_ARCH__ 900\n"
                 "#include <cstddef>\n"
                 "constexpr int kNumLocalRanks = 1;\n"
@@ -626,9 +711,10 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr bool kSingleNode = false;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
                 "constexpr int kChunkBytes = 16384;\n"
-                "constexpr int kStages = 8;\n"
+                "constexpr int kStages = 4;\n"
+                "constexpr int kTmaWG = 2;\n"
                 "constexpr bool kUseBidirectional = false;\n"
                 "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
             ),
@@ -644,11 +730,30 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 0;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr bool kAligned16 = true;\n"
                 "constexpr bool kUseF8 = true;\n"
                 "constexpr bool kUseBidirectional = true;\n"
                 "constexpr int kWG = 4;\n"
+                "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
+            ),
+            (
+                "thread_multi_node_2x4_f8_wg2",
+                "#define __CUDA_ARCH__ 1030\n"
+                "#include <cstddef>\n"
+                "constexpr int kNumLocalRanks = 4;\n"
+                "constexpr int kNumRanks = 8;\n"
+                "constexpr int kNumNodes = 2;\n"
+                "constexpr bool kSingleNode = false;\n"
+                "constexpr bool kSingleTensor = true;\n"
+                "constexpr int kImap = 0;\n"
+                "constexpr int kNvlRing = 4;\n"
+                "constexpr int kRdmaRing = 4;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
+                "constexpr bool kAligned16 = true;\n"
+                "constexpr bool kUseF8 = true;\n"
+                "constexpr bool kUseBidirectional = true;\n"
+                "constexpr int kWG = 2;\n"
                 "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
             ),
             (
@@ -663,7 +768,7 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 0;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr bool kAligned16 = false;\n"
                 "constexpr bool kUseF8 = false;\n"
                 "constexpr bool kUseBidirectional = true;\n"
@@ -671,7 +776,7 @@ def test_cpp20_syntax_with_stubs():
                 "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
             ),
             (
-                "thread_multitensor_fp32_to_bf16_odd_3x4",
+                "thread_multitensor_fp32_to_bf16_odd_3x4_wg2",
                 "#define __CUDA_ARCH__ 1000\n"
                 "#include <cstddef>\n"
                 "constexpr int kNumLocalRanks = 4;\n"
@@ -682,11 +787,11 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 1;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
                 "constexpr bool kAligned16 = false;\n"
                 "constexpr bool kUseF8 = false;\n"
                 "constexpr bool kUseBidirectional = true;\n"
-                "constexpr int kWG = 1;\n"
+                "constexpr int kWG = 2;\n"
                 "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
             ),
             (
@@ -699,9 +804,10 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr bool kSingleNode = true;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr int kChunkBytes = 16384;\n"
                 "constexpr int kStages = 10;\n"
+                "constexpr int kTmaWG = 1;\n"
                 "constexpr bool kUseBidirectional = false;\n"
                 "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
             ),
@@ -717,7 +823,7 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 0;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr bool kAligned16 = true;\n"
                 "constexpr bool kUseF8 = true;\n"
                 "constexpr bool kUseBidirectional = false;\n"
@@ -736,7 +842,7 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 1;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 1048576ull;\n"
                 "constexpr bool kAligned16 = true;\n"
                 "constexpr bool kUseF8 = false;\n"
                 "constexpr bool kUseBidirectional = true;\n"
@@ -744,7 +850,7 @@ def test_cpp20_syntax_with_stubs():
                 "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
             ),
             (
-                "thread_pure_rdma_odd_3x1_f8",
+                "thread_pure_rdma_odd_3x1_f8_wg2",
                 "#define __CUDA_ARCH__ 1200\n"
                 "#include <cstddef>\n"
                 "constexpr int kNumLocalRanks = 1;\n"
@@ -755,11 +861,11 @@ def test_cpp20_syntax_with_stubs():
                 "constexpr int kImap = 0;\n"
                 "constexpr int kNvlRing = 4;\n"
                 "constexpr int kRdmaRing = 4;\n"
-                "constexpr size_t kSlotBytes = 262144ull;\n"
+                "constexpr size_t kSlotBytes = 524288ull;\n"
                 "constexpr bool kAligned16 = true;\n"
                 "constexpr bool kUseF8 = true;\n"
                 "constexpr bool kUseBidirectional = false;\n"
-                "constexpr int kWG = 1;\n"
+                "constexpr int kWG = 2;\n"
                 "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
             ),
             (

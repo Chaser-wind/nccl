@@ -32,14 +32,21 @@
 
 namespace pace {
 
-RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_wg(use_wg) {
+RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend, int p2p_domain_size): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_wg(use_wg) {
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.transport.gin_qps = num_sms;
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, use_wg]() {
         const int num_ultra_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
-        if (comm.topo.nvl_local_ranks == 1) comm.launch.nvl_ring = 0;
+        if (comm.topo.nvl_local_ranks == 1) {
+            comm.launch.nvl_ring = 0;
+        }
+        if (num_ultra_nodes > 1 && comm.launch.rdma_ring <= 0) {
+            comm.launch.rdma_ring = std::max(nvl_ring, 4);
+        }
+        const int eff_nvl_ring = comm.launch.nvl_ring;
+        const int eff_rdma_ring = comm.launch.rdma_ring;
         const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * unroll * std::max(num_sms, 1);
-        comm.buffer.buffer_bytes = (use_wg ? kRSRingWarpGroups : 1) * slot_bytes * ((comm.topo.nvl_local_ranks == 1 ? 0 : 1) * nvl_ring + (num_ultra_nodes == 1 ? 0 : 2) * rdma_ring);
+        comm.buffer.buffer_bytes = (use_wg ? kRSRingWarpGroups : 1) * slot_bytes * ((comm.topo.nvl_local_ranks == 1 ? 0 : 1) * eff_nvl_ring + (num_ultra_nodes == 1 ? 0 : 2) * eff_rdma_ring);
 
         // All-ring path indexes inter GIN signals as (blockIdx.x * WG + wg) * 2,
         // so the kernel uses up to gridDim.x * WG * 2 sigs regardless of which

@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 from typing import Any, Optional, Tuple, Union
@@ -180,6 +181,37 @@ _KERNEL_BACKEND_CODES = {
 }
 
 
+def resolve_p2p_domain_size(p2p_domain_size: int = 0) -> int:
+    """Resolve effective P2P domain size override (0 = auto-detect from NCCL LSA team).
+
+    When ``p2p_domain_size == 0``, falls back to env var ``PACE_P2P_DOMAIN_SIZE``
+    if set. Raises ``ValueError`` for negative or non-integer values.
+    """
+    if isinstance(p2p_domain_size, bool) or not isinstance(p2p_domain_size, int) or p2p_domain_size < 0:
+        raise ValueError(
+            f"Invalid p2p_domain_size={p2p_domain_size!r}; expected integer >= 0 (0 = auto-detect)"
+        )
+    if p2p_domain_size > 0:
+        return p2p_domain_size
+    raw = os.environ.get("PACE_P2P_DOMAIN_SIZE")
+    if raw is None:
+        return 0
+    trimmed = raw.strip()
+    if not trimmed:
+        return 0
+    try:
+        val = int(trimmed, 10)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid PACE_P2P_DOMAIN_SIZE={raw!r}; expected integer >= 0 (0 = auto-detect)"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"Invalid PACE_P2P_DOMAIN_SIZE={raw!r}; expected integer >= 0 (0 = auto-detect)"
+        )
+    return val
+
+
 @dataclass
 class CommConfig:
     """Tuning knobs shared by all four collectives (one dataclass, no subclasses).
@@ -201,12 +233,20 @@ class CommConfig:
     sg_zero_sm: SGZeroSMConfig = field(default_factory=SGZeroSMConfig)
     # Kernel data-movement backend: "auto", "tma", or "thread".
     kernel_backend: str = "auto"
+    # Optional P2P domain size override (0 = auto-detect from NCCL LSA team size;
+    # falls back to env var PACE_P2P_DOMAIN_SIZE when 0).
+    p2p_domain_size: int = 0
 
     def __post_init__(self) -> None:
         if self.kernel_backend not in _KERNEL_BACKEND_CODES:
             raise ValueError(
                 f"Invalid kernel_backend={self.kernel_backend!r}; "
                 f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
+            )
+        if isinstance(self.p2p_domain_size, bool) or not isinstance(self.p2p_domain_size, int) or self.p2p_domain_size < 0:
+            raise ValueError(
+                f"Invalid p2p_domain_size={self.p2p_domain_size!r}; "
+                f"expected integer >= 0 (0 = auto-detect)"
             )
 
     def kernel_backend_code(self) -> int:
@@ -216,6 +256,9 @@ class CommConfig:
                 f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
             )
         return _KERNEL_BACKEND_CODES[self.kernel_backend]
+
+    def resolved_p2p_domain_size(self) -> int:
+        return resolve_p2p_domain_size(self.p2p_domain_size)
 
 
 class BaseComm:
@@ -262,3 +305,18 @@ class BaseComm:
         """Return the comm's internal stream as a torch.cuda.Stream."""
         stream_id, device_index, device_type = self.runtime.get_stream()
         return torch.cuda.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
+
+    @property
+    def p2p_domain_size(self) -> int:
+        """Effective P2P domain size (topo.nvl_local_ranks)."""
+        return self.runtime.p2p_domain_size
+
+    @property
+    def num_p2p_domains(self) -> int:
+        """Effective number of logical P2P domains (topo.n_lsa_teams)."""
+        return self.runtime.num_p2p_domains
+
+    @property
+    def nccl_lsa_team_size(self) -> int:
+        """Hardware/NCCL LSA team size before any p2p_domain_size override."""
+        return self.runtime.nccl_lsa_team_size

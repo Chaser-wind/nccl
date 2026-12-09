@@ -858,6 +858,9 @@ pace_reduce_scatter_thread_ring(
                 run_step(static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x),
                          seg_u_off, seg_units, wrank, peer_seg, dst_seg, has_peer_in, is_final_out);
 
+                if (!is_final_out) {
+                    asm volatile("fence.acq_rel.sys;" ::: "memory");
+                }
                 __syncthreads();
                 if (threadIdx.x == 0) {
                     if (has_peer_in) {
@@ -889,6 +892,12 @@ pace_reduce_scatter_thread_ring(
     else if constexpr (kNumNodes > 1 && kNumLocalRanks > 1) {
         ncclGin gin{devComm, sm_id};
         ncclTeam world = ncclTeamWorld(devComm);
+
+        __shared__ int s_gin_lock;
+        if (threadIdx.x == 0) {
+            s_gin_lock = 0;
+        }
+        __syncthreads();
 
         const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
         constexpr int kWGthreads = kThreadCtaThreads / kWG;
@@ -1022,16 +1031,23 @@ pace_reduce_scatter_thread_ring(
                     wlocal = (wlocal == 0) ? (kNumLocalRanks - 1) : (wlocal - 1);
                 }
 
-                if (has_rdma_in && wg_tid == kLaneRdmaData) {
-                    gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
+                if (has_rdma_out && wg_tid == 0) {
+                    asm volatile("fence.acq_rel.sys;" ::: "memory");
                 }
-                if (has_rdma_out && wg_tid == kLaneRdmaAck) {
-                    const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                        num_sms, sm_id, wg, rdma_write_slot);
-                    const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                        num_sms, sm_id, wg, rdma_write_slot);
-                    gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
-                            seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
+                if ((has_rdma_in || has_rdma_out) && wg_tid == 0) {
+                    if (wg_work) rs_gin_lock(&s_gin_lock);
+                    if (has_rdma_in) {
+                        gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
+                    }
+                    if (has_rdma_out) {
+                        const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
+                            num_sms, sm_id, wg, rdma_write_slot);
+                        const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
+                            num_sms, sm_id, wg, rdma_write_slot);
+                        gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
+                                seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
+                    }
+                    if (wg_work) rs_gin_unlock(&s_gin_lock);
                 }
 
                 wnode = (wnode == 0) ? (kNumNodes - 1) : (wnode - 1);

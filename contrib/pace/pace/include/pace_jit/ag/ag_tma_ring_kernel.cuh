@@ -355,13 +355,15 @@ pace_ag_tma_ring_kernel(
                                         gin, r_data_sig, rdma_recv_seq + 1ull, rdma_prev_rank, "rdma_data",
                                         dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                                 }
-                                if (from_nvl) {
-                                    wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
-                                        nvl_recv_seq + 1ull, nvl_data_local, nvl_prev_rank,
-                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
-                                }
-                                if (will_nvl_fwd) {
-                                    wait_nvl_ack_fn(nvl_push_seq + 1ull);
+                                if constexpr (kNumLocalRanks > 1) {
+                                    if (from_nvl) {
+                                        wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                            nvl_recv_seq + 1ull, nvl_data_local, nvl_prev_rank,
+                                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                    }
+                                    if (will_nvl_fwd) {
+                                        wait_nvl_ack_fn(nvl_push_seq + 1ull);
+                                    }
                                 }
                                 if (do_rdma_stage && (rdma_push_seq + 1ull > static_cast<uint64_t>(kRdmaRing))) {
                                     wait_rdma_sig<kNumLocalRanks, kNumNodes>(
@@ -369,8 +371,10 @@ pace_ag_tma_ring_kernel(
                                         rdma_next_rank, "rdma_ack",
                                         dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                                 }
-                                if (will_nvl_fwd) {
-                                    st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                                if constexpr (kNumLocalRanks > 1) {
+                                    if (will_nvl_fwd) {
+                                        st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                                    }
                                 }
                                 if (do_rdma_stage) {
                                     post_gin_signal(rdma_next_rank, r_data_sig);
@@ -378,8 +382,10 @@ pace_ag_tma_ring_kernel(
                                 if (from_rdma) {
                                     post_gin_signal(rdma_prev_rank, r_ack_sig);
                                 }
-                                if (from_nvl) {
-                                    st_release_sys_global(nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                                if constexpr (kNumLocalRanks > 1) {
+                                    if (from_nvl) {
+                                        st_release_sys_global(nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                                    }
                                 }
                             } else {
                                 if (from_nvl) {
@@ -479,8 +485,10 @@ pace_ag_tma_ring_kernel(
                             } else {
                                 tma_store_gmem_fence<1>();
                             }
-                            if (will_nvl_fwd) {
-                                st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                            if constexpr (kNumLocalRanks > 1) {
+                                if (will_nvl_fwd) {
+                                    st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                                }
                             }
                         }
 
@@ -491,8 +499,10 @@ pace_ag_tma_ring_kernel(
                                 post_gin_signal(rdma_prev_rank, r_ack_sig);
                             }
                         }
-                        if (from_nvl) {
-                            st_release_sys_global(nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                        if constexpr (kNumLocalRanks > 1) {
+                            if (from_nvl) {
+                                st_release_sys_global(nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                            }
                         }
                     }
                 });

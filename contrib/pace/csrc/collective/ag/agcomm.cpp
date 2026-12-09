@@ -32,7 +32,7 @@
 
 namespace pace {
 
-AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
+AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p, int kernel_backend, int p2p_domain_size): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_ring(use_ring), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes) {
     // The 0SM mem_layout aliases the local send buffer onto recv_area[node_id]
     // using a single ring-depth dimension R. The Python AGComm wrapper already
     // equalizes nvl_ring_size / rdma_ring_size to their max before constructing
@@ -42,7 +42,7 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // function that reads them.
     const int R = (num_sms > 0)
         ? std::max(2, std::max(nvl_ring, rdma_ring))
-        : std::max(nvl_ring, rdma_ring);
+        : std::max(1, std::max(nvl_ring, rdma_ring));
     comm.launch.nvl_ring = R;
     comm.launch.rdma_ring = R;
     nvl_ring = R;
@@ -71,9 +71,14 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         if (num_sms == 0) {
             const size_t per_node = slot_bytes * static_cast<size_t>(R);
             comm.buffer.buffer_bytes = per_node * static_cast<size_t>(num_nodes);
-            if (d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
-                // Exclusively used by our predecessor's serial copy stream.
-                comm.buffer.scratch_bytes = slot_bytes;
+            if (d2d_over_p2p) {
+                if (comm.topo.nvl_local_ranks > 1) {
+                    // Exclusively used by our predecessor's serial copy stream.
+                    comm.buffer.scratch_bytes = slot_bytes;
+                } else if (comm.topo.rank == 0) {
+                    printf("[rank %d]: AGComm disabling d2d_over_p2p because effective p2p_domain_size=%d (no local P2P peer)\n",
+                           comm.topo.rank, comm.topo.nvl_local_ranks);
+                }
             }
         } else {
             const size_t nvl_recv_area = (num_nodes == 1 || comm.topo.nvl_local_ranks > 1)
@@ -223,7 +228,7 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
     if (comm.launch.num_sms == 0) {
         const bool eff_use_ring = use_ring && (comm.topo.nvl_local_ranks != comm.topo.num_ranks);
         void* peer_scratch = nullptr;
-        if (comm.buffer.scratch_bytes != 0) {
+        if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {
             const int next = (comm.topo.rank + 1) % comm.topo.nvl_local_ranks;
             peer_scratch = static_cast<uint8_t*>(comm.buffer.p2p_ptrs[next])
                          + comm.buffer.buffer_bytes + SIGNAL_BYTES;

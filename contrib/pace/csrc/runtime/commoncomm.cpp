@@ -28,6 +28,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <string>
 #include <stdexcept>
 #include <atomic>
@@ -41,6 +44,77 @@ namespace {
 // the same topo_key hash don't collide on the same /pace_ipc_<hash> shm
 // segment.
 std::atomic<uint64_t> g_ipc_seq{0};
+
+int resolve_p2p_domain_size_override(int requested) {
+    if (requested < 0) {
+        throw std::invalid_argument(
+            "Invalid p2p_domain_size=" + std::to_string(requested) +
+            "; expected integer >= 0 (0 = auto-detect)");
+    }
+    if (requested > 0) {
+        return requested;
+    }
+    const char* env = std::getenv("PACE_P2P_DOMAIN_SIZE");
+    if (env == nullptr) {
+        return 0;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return 0;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    errno = 0;
+    char* endptr = nullptr;
+    const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val < 0 || val > INT_MAX) {
+        throw std::invalid_argument(
+            "Invalid PACE_P2P_DOMAIN_SIZE='" + raw +
+            "'; expected integer >= 0 (0 = auto-detect)");
+    }
+    return static_cast<int>(val);
+}
+
+template <typename PropsT, typename ReqsT>
+void configure_gin_connection(
+    const PropsT& props, ReqsT& reqs, int nvl_local_ranks, int nccl_lsa_team_size) {
+    if (nvl_local_ranks == nccl_lsa_team_size) {
+        reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
+        return;
+    }
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION) && (NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0))
+    if constexpr (requires { props.ginMinStride; reqs.ginCustomStride; }) {
+        if (props.ginMinStride > 0 &&
+            nvl_local_ranks >= props.ginMinStride &&
+            (nvl_local_ranks % props.ginMinStride == 0)) {
+            reqs.ginConnectionType = NCCL_GIN_CONNECTION_CUSTOM_STRIDE;
+            reqs.ginCustomStride = nvl_local_ranks;
+            return;
+        }
+        throw std::runtime_error(
+            "requested p2p_domain_size=" + std::to_string(nvl_local_ranks) +
+            " < nccl ginMinStride=" + std::to_string(props.ginMinStride) +
+            " (or not a multiple; nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+            "); set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
+            " or NCCL_CROSS_NIC=1, or use 0SM ib_verbs backend");
+    }
+#endif
+    (void)props;
+    (void)reqs;
+    throw std::runtime_error(
+        "requested p2p_domain_size=" + std::to_string(nvl_local_ranks) +
+        " < nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+        ", but this NCCL build lacks NCCL_GIN_CONNECTION_CUSTOM_STRIDE; "
+        "set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
+        " or use 0SM ib_verbs backend");
+}
 
 // The LSA team scope at construction time. NCCL is the source of truth for
 // the natural scope (queried via ncclCommQueryProperties().nLsaTeams in
@@ -79,7 +153,7 @@ LaunchContext::LaunchContext()
       c2_stream(at::cuda::getStreamFromPool(true)),
       c3_stream(at::cuda::getStreamFromPool(true)) {}
 
-Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args, int kernel_backend) {
+Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args, int kernel_backend, int p2p_domain_size) {
     // Topology / launch scalars (the remaining fields keep their in-struct
     // defaults: round_n=0, active=false, use_ipc_path=false,
     // buffer_bytes/gin_sigs/gin_qps/send_slots=0 — the latter
@@ -87,9 +161,18 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
     topo.rank = rank;
     topo.num_ranks = num_ranks;
     topo.num_local_ranks = num_local_ranks;
-    // nvl_local_ranks at ctor time = num_local_ranks (conservative; Connect()
-    // overwrites with NCCL's authoritative value via ncclCommQueryProperties).
-    topo.nvl_local_ranks = num_local_ranks;
+    topo.p2p_domain_size_override = resolve_p2p_domain_size_override(p2p_domain_size);
+    if (topo.p2p_domain_size_override > 0 && (num_ranks % topo.p2p_domain_size_override != 0)) {
+        throw std::invalid_argument(
+            "Invalid p2p_domain_size=" + std::to_string(topo.p2p_domain_size_override) +
+            ": must evenly divide num_ranks=" + std::to_string(num_ranks));
+    }
+    // nvl_local_ranks at ctor time = override (if set) else num_local_ranks
+    // (conservative; Connect() overwrites with NCCL's authoritative value or
+    // validates the override against nccl_lsa_team_size).
+    topo.nvl_local_ranks = (topo.p2p_domain_size_override > 0)
+        ? topo.p2p_domain_size_override
+        : num_local_ranks;
     HOST_ASSERT(topo.nvl_local_ranks > 0);
     topo.topo_key = std::move(topo_key);
     launch.unroll = unroll;
@@ -136,22 +219,25 @@ int Comm::Connect(pybind11::bytearray head_info) {
     const int local_rank = topo.rank % topo.num_local_ranks;
     constexpr size_t signal_bytes = SIGNAL_BYTES;
 
-    buffer.use_ipc_path = (num_nodes == 1);
+    buffer.use_ipc_path = (num_nodes == 1 &&
+        (topo.p2p_domain_size_override == 0 || topo.p2p_domain_size_override == topo.num_ranks));
     // Rationale: the IPC path uses cudaMalloc + cudaIpcMemHandle (no ncclComm),
-    // so gdaki/ncclDevComm can't be set up. On a single physical box the whole
-    // group is intranode — take the cheap IPC path. Any multi-node (GIN) case
-    // takes the ncclComm + gdaki path below.
+    // so gdaki/ncclDevComm can't be set up. On a single physical box with no
+    // smaller P2P domain override, the whole group is intranode — take the
+    // cheap IPC path. Any multi-node case OR single-node override with
+    // p2p_domain_size < num_ranks takes the ncclComm + GIN path below.
 
     if (buffer.use_ipc_path) {
         // Pure intranode without multicast: use cudaMalloc + cudaIpc, no ncclComm needed.
         transport.global_comm = nullptr;
         buffer.gin_win = nullptr;
 
-        // IPC path = single physical box, default (no override). Conservative
-        // topo.nvl_local_ranks (= num_local_ranks = num_ranks for single box)
-        // is the authoritative value here — no NCCL query needed. Run
-        // post_connect_fn to size buffer_bytes + gin_sigs accordingly.
-        // (gin_sigs will be 0 since num_nodes==1 — no gdaki needed.)
+        // IPC path = single physical box, default (no smaller override).
+        // Authoritative LSA team size and effective P2P domain size both equal
+        // num_ranks with a single domain.
+        topo.nccl_lsa_team_size = topo.num_ranks;
+        topo.nvl_local_ranks = topo.num_ranks;
+        topo.n_lsa_teams = 1;
         if (post_connect_fn) post_connect_fn();
 
         CUDACHECK(cudaMalloc(&buffer.data_buffer, GetSharedMemoryBytes()));
@@ -249,45 +335,76 @@ int Comm::Connect(pybind11::bytearray head_info) {
         const int nccl_lsa_team_size = topo.num_ranks / props.nLsaTeams;
         HOST_ASSERT(nccl_lsa_team_size > 0);
         HOST_ASSERT(topo.num_ranks % nccl_lsa_team_size == 0);
-        HOST_ASSERT(nccl_lsa_team_size % topo.num_local_ranks == 0);
-        // Accept NCCL's natural LSA team scope (hypernode auto-detect — e.g.
-        // NVL72 spanning multiple physical boxes). The conservative
-        // num_local_ranks placeholder set in Comm::Comm is overwritten here,
-        // BEFORE post_connect_fn sizes the buffer.
-        topo.nvl_local_ranks = nccl_lsa_team_size;
-        HOST_ASSERT(topo.nvl_local_ranks % topo.num_local_ranks == 0);
+        topo.nccl_lsa_team_size = nccl_lsa_team_size;
+
+        if (topo.p2p_domain_size_override == 0) {
+            // Accept NCCL's natural LSA team scope (hypernode auto-detect — e.g.
+            // NVL72 spanning multiple physical boxes).
+            topo.nvl_local_ranks = nccl_lsa_team_size;
+        } else {
+            const int ov = topo.p2p_domain_size_override;
+            if (ov < 1 || ov > nccl_lsa_team_size ||
+                (topo.num_ranks % ov != 0) ||
+                (nccl_lsa_team_size % ov != 0)) {
+                NcclCommRegistry::instance().release(topo.topo_key);
+                transport.global_comm = nullptr;
+                throw std::invalid_argument(
+                    "Invalid p2p_domain_size=" + std::to_string(ov) +
+                    " for num_ranks=" + std::to_string(topo.num_ranks) +
+                    ", nccl_lsa_team_size=" + std::to_string(nccl_lsa_team_size) +
+                    ": must satisfy 1 <= p2p_domain_size <= nccl_lsa_team_size, "
+                    "num_ranks % p2p_domain_size == 0, and "
+                    "nccl_lsa_team_size % p2p_domain_size == 0");
+            }
+            topo.nvl_local_ranks = ov;
+        }
         HOST_ASSERT(topo.num_ranks % topo.nvl_local_ranks == 0);
-        // Effective n_lsa_teams: num_ranks / nvl_local_ranks — equals
-        // props.nLsaTeams (NCCL's natural scope). Gates the gdaki setup below.
+        // Effective number of logical P2P domains ("nodes"): num_ranks / nvl_local_ranks.
+        // Gates the GIN / ncclDevComm setup below.
         topo.n_lsa_teams = topo.num_ranks / topo.nvl_local_ranks;
+
+        // Pre-validate GIN stride compatibility before allocating / registering
+        // memory so invalid overrides fail fast without leaking comm resources.
+        ncclDevCommRequirements gin_reqs_probe = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+        if (topo.n_lsa_teams > 1) {
+            try {
+                configure_gin_connection(props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
+            } catch (...) {
+                NcclCommRegistry::instance().release(topo.topo_key);
+                transport.global_comm = nullptr;
+                throw;
+            }
+        }
+
         // Run post_connect_fn now that topo.nvl_local_ranks + n_lsa_teams
         // are authoritative. Sizes buffer_bytes + gin_sigs based on the real
-        // values. (The child *Comm ctor body ran BEFORE Connect and so couldn't
-        // size buffers correctly for the hypernode case — this deferral fixes
-        // the buffer-vs-kernel-view mismatch.)
+        // values.
         if (post_connect_fn) post_connect_fn();
         NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
         if (topo.rank == 0) {
-            printf("[rank %d]: Pace Communicator allocates %lu bytes at %p (nvl_local_ranks=%d, n_lsa_teams=%d, nccl_n_lsa_teams=%d)\n",
-                   topo.rank, buffer.buffer_bytes, buffer.data_buffer, topo.nvl_local_ranks, topo.n_lsa_teams, props.nLsaTeams);
+            printf("[rank %d]: Pace Communicator allocates %lu bytes at %p (nvl_local_ranks=%d, n_lsa_teams=%d, nccl_lsa_team_size=%d, nccl_n_lsa_teams=%d)\n",
+                   topo.rank, buffer.buffer_bytes, buffer.data_buffer, topo.nvl_local_ranks, topo.n_lsa_teams, topo.nccl_lsa_team_size, props.nLsaTeams);
         }
         NCCLCHECK(ncclCommWindowRegister(transport.global_comm, buffer.data_buffer, GetSharedMemoryBytes(), &buffer.gin_win, NCCL_WIN_COLL_SYMMETRIC));
 
-        // Per-peer pointers within this rank's effective NVL group
-        // [(rank / nvl_local_ranks) * nvl_local_ranks, ...]. The downstream
-        // kernels index p2p_ptrs[peer % nvl_local_ranks], so p2p_ptrs[i] must
-        // point to the i-th peer in THIS rank's effective group, not LSA-local
-        // rank i globally.
+        // Per-peer pointers within this rank's effective P2P domain
+        // [(rank / nvl_local_ranks) * nvl_local_ranks, ...]. When
+        // nvl_local_ranks < nccl_lsa_team_size, this rank's P2P domain starts
+        // at lsa_group_base = my_lsa_rank - effective_local_rank inside the
+        // hardware NCCL LSA team, so ncclGetLsaDevicePointer must be indexed
+        // by (lsa_group_base + i), not bare i.
         buffer.p2p_ptrs = (void**)malloc(sizeof(void*) * topo.nvl_local_ranks);
+        const int my_lsa_rank = topo.rank % topo.nccl_lsa_team_size;
         const int effective_local_rank = topo.rank % topo.nvl_local_ranks;
+        const int lsa_group_base = my_lsa_rank - effective_local_rank;
         for (int i = 0; i < topo.nvl_local_ranks; ++i) {
             if (i == effective_local_rank) {
                 buffer.p2p_ptrs[i] = buffer.data_buffer;
                 continue;
             }
             // The API takes an LSA-team rank, not the global rank of this peer.
-            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, i, buffer.p2p_ptrs + i));
+            NCCLCHECK(ncclGetLsaDevicePointer(buffer.gin_win, 0, lsa_group_base + i, buffer.p2p_ptrs + i));
         }
 
         if (topo.n_lsa_teams > 1) {
@@ -299,7 +416,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
             reqs.ginContextCount = gin_context_count;
             reqs.ginExclusiveContexts = true;
             reqs.ginQueueDepth = 1024;
-            reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
+            configure_gin_connection(props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
             NCCLCHECK(ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm));
             if (transport.dev_comm.ginSignalCount < signal_count) {
                 printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);

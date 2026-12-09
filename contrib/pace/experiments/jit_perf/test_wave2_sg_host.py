@@ -533,6 +533,8 @@ def test_cpp20_syntax_with_stubs():
             "inline void __syncwarp(unsigned = 0xffffffffu) {}\n"
             "inline void __threadfence_block() {}\n"
             "inline void __threadfence_system() {}\n"
+            "inline int atomicCAS_block(int* p, int c, int v) { int o = *p; if (o == c) *p = v; return o; }\n"
+            "inline int atomicExch_block(int* p, int v) { int o = *p; *p = v; return o; }\n"
             "inline void __trap() {}\n"
             "inline float2 make_float2(float x, float y) { return {x, y}; }\n"
             "inline long long clock64() { return 0; }\n"

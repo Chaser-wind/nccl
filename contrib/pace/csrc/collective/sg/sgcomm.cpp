@@ -43,7 +43,7 @@
 
 namespace pace {
 
-SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
+SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend, int p2p_domain_size): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
@@ -51,14 +51,22 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         // push-based SG p2p protocol (slot % R). The send_area must be sized
         // for R slots, not nvl_ring, otherwise rdma_ring > nvl_ring would
         // overflow the send buffer.
-        const int R = std::max(nvl_ring, rdma_ring);
+        const int R = std::max(1, std::max(nvl_ring, rdma_ring));
+        if (comm.launch.nvl_ring == 0 && comm.launch.rdma_ring == 0) {
+            comm.launch.rdma_ring = R;
+        }
         const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * unroll * std::max(num_sms, 1);
         const size_t batch_slot_bytes = slot_bytes * comm.topo.nvl_local_ranks;
         const size_t send_area = batch_slot_bytes * R * num_nodes;
         const size_t recv_area = (num_nodes == 1) ? 0 : batch_slot_bytes * R * num_nodes;
         comm.buffer.buffer_bytes = send_area + recv_area;
-        if (num_sms == 0 && d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
-            comm.buffer.scratch_bytes = slot_bytes;
+        if (num_sms == 0 && d2d_over_p2p) {
+            if (comm.topo.nvl_local_ranks > 1) {
+                comm.buffer.scratch_bytes = slot_bytes;
+            } else if (comm.topo.rank == 0) {
+                printf("[rank %d]: SGComm disabling d2d_over_p2p because effective p2p_domain_size=%d (no local P2P peer)\n",
+                       comm.topo.rank, comm.topo.nvl_local_ranks);
+            }
         }
         comm.transport.gin_sigs = num_nodes * 2 * std::max(1, num_sms);
         comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
@@ -203,7 +211,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             scatter_dim, comm.launch.kernel_backend, static_cast<uint64_t>(size2 * esize));
     } else {
         void* peer_scratch = nullptr;
-        if (comm.buffer.scratch_bytes != 0) {
+        if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {
             const int next = (comm.topo.rank + 1) % comm.topo.nvl_local_ranks;
             peer_scratch = static_cast<uint8_t*>(comm.buffer.p2p_ptrs[next])
                          + comm.buffer.buffer_bytes + SIGNAL_BYTES;

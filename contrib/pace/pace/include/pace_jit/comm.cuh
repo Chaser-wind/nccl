@@ -116,8 +116,8 @@ __device__ __forceinline__ void dump_arrival_status(
     }
     ncclGin g{devComm, sm_id};
     const uint64_t expected = static_cast<uint64_t>(round_n) + 1ULL;
-    uint64_t nvl_mask = (1ULL << local_rank);
-    uint64_t rail_mask = (1ULL << node_id);
+    uint64_t nvl_mask = (local_rank < 64) ? (1ULL << local_rank) : 0ULL;
+    uint64_t rail_mask = (node_id < 64) ? (1ULL << node_id) : 0ULL;
     for (int p = 0; p < num_local_ranks && p < 64; ++p) {
         if (p == local_rank) continue;
         const int peer = node_id * num_local_ranks + p;

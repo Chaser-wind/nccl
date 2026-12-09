@@ -3,7 +3,7 @@ import torch.distributed as dist
 from typing import List, Tuple, Union, Optional
 
 import pace_cpp
-from ..utils import EventOverlap, CommConfig, BaseComm
+from ..utils import EventOverlap, CommConfig, BaseComm, resolve_p2p_domain_size
 import copy
 
 class RSComm(BaseComm):
@@ -16,7 +16,10 @@ class RSComm(BaseComm):
                 num_local_ranks: the number of local ranks in a node.
         """
         if config is None:
-            self.config = self.get_recommended_config(num_local_ranks, group.size())
+            env_p2p = resolve_p2p_domain_size(0)
+            eff_local = env_p2p if (0 < env_p2p <= num_local_ranks and group.size() % env_p2p == 0) else num_local_ranks
+            self.config = self.get_recommended_config(eff_local, group.size())
+            self.config.p2p_domain_size = env_p2p
         else:
             self.config = copy.deepcopy(config)
         super().__init__(group, num_local_ranks)
@@ -26,7 +29,7 @@ class RSComm(BaseComm):
         return pace_cpp.RSComm(
             self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll,
             c.nvl_ring_size, c.rdma_ring_size, c.num_sms, c.use_wg, topo_key,
-            c.kernel_backend_code(),
+            c.kernel_backend_code(), c.resolved_p2p_domain_size(),
         )
 
     @staticmethod

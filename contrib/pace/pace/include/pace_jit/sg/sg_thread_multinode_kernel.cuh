@@ -38,6 +38,16 @@ constexpr int kUnrollFactor = PACE_SG_UNROLL_FACTOR;
 constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);
 constexpr bool kGeneralStridedH = (PACE_SG_GENERAL_STRIDED_H != 0);
 
+__device__ __forceinline__ void sg_gin_lock(int* lock_ptr) {
+    while (atomicCAS_block(lock_ptr, 0, 1) != 0) {}
+    __threadfence_block();
+}
+
+__device__ __forceinline__ void sg_gin_unlock(int* lock_ptr) {
+    __threadfence_block();
+    atomicExch_block(lock_ptr, 0);
+}
+
 }  // namespace pace_sg_mn
 
 extern "C" __global__ void __launch_bounds__(GIN_CTA_THREADS, 1)
@@ -75,9 +85,13 @@ pace_sg_thread_multinode_kernel(
     __shared__ int prefix_f4[SG_MAX_TENSORS];
     __shared__ int tensor_f4[SG_MAX_TENSORS];
     __shared__ uint64_t cached_args[SG_MAX_TENSORS * 8];
+    __shared__ int s_gin_lock;
 
     DEVICE_ASSERT(nargs <= SG_MAX_TENSORS);
 
+    if (threadIdx.x == 0) {
+        s_gin_lock = 0;
+    }
     for (size_t i = threadIdx.x; i < nargs * 8; i += blockDim.x) {
         cached_args[i] = args[i];
     }
@@ -330,6 +344,7 @@ pace_sg_thread_multinode_kernel(
                             const int target = N * num_local_ranks + local_rank;
                             const uint64_t dst_base = rdma_recv_offset(node_id, pending_slot - 1);
                             const uint64_t src_base = rdma_send_offset(N, pending_slot - 1);
+                            sg_gin_lock(&s_gin_lock);
                             if (valid_sub_bytes >= slot_bytes) {
                                 const size_t batch_bytes = slot_bytes * num_local_ranks;
                                 gin.put(world, target, gin_win, dst_base, gin_win, src_base,
@@ -347,6 +362,7 @@ pace_sg_thread_multinode_kernel(
                                     }
                                 }
                             }
+                            sg_gin_unlock(&s_gin_lock);
                         }
                         __syncwarp();
                     }
@@ -400,55 +416,57 @@ pace_sg_thread_multinode_kernel(
                     }
                     __syncwarp();
                     if (elect_one_sync()) {
+                        sg_gin_lock(&s_gin_lock);
                         for (int N = 0; N < num_nodes; ++N) {
                             if (N == node_id) continue;
                             gin.signal(world, N * num_local_ranks + local_rank,
                                        ncclGin_SignalInc{rdma_picked_sig_w_index()});
                         }
+                        sg_gin_unlock(&s_gin_lock);
                     }
                     __syncwarp();
                 }
             }
         }
     } else {
-        DEVICE_ASSERT(num_local_ranks <= 32 && num_nodes <= 32);
+        DEVICE_ASSERT(num_local_ranks <= 32 && num_nodes <= 64);
         const int c_tid = threadIdx.x - (C1_WARPS + CORD_WARPS) * 32;
         const int c_first_warp = C1_WARPS + CORD_WARPS;
-        uint32_t c2_target = 0;
-        for (int s = 0; s < num_local_ranks; ++s) c2_target |= (1u << s);
-        uint32_t c3_target = 0;
+        uint64_t c2_target = 0;
+        for (int s = 0; s < num_local_ranks; ++s) c2_target |= (1ull << s);
+        uint64_t c3_target = 0;
         if constexpr (!kSingleNode) {
             for (int N = 0; N < num_nodes; ++N) {
-                if (N != node_id) c3_target |= (1u << N);
+                if (N != node_id) c3_target |= (1ull << N);
             }
         }
-        __shared__ uint32_t c2_new_mask;
-        __shared__ uint32_t c3_new_mask;
+        __shared__ uint64_t c2_new_mask;
+        __shared__ uint64_t c3_new_mask;
         uint32_t c_progress = 0;
         while (c_progress < static_cast<uint32_t>(seg_batch)) {
             const uint32_t slot_idx = c_progress;
             const size_t gslot = gstart_id + slot_idx;
-            uint32_t c2_processed = 0;
-            uint32_t c3_processed = 0;
+            uint64_t c2_processed = 0;
+            uint64_t c3_processed = 0;
             while (c2_processed != c2_target || c3_processed != c3_target) {
                 if (warp_id == c_first_warp) {
-                    uint32_t c2_new = 0, c3_new = 0;
+                    uint64_t c2_new = 0, c3_new = 0;
                     auto bt = clock64();
                     while (c2_new == 0 && c3_new == 0) {
-                        uint32_t c2_ready = 0, c3_ready = 0;
+                        uint64_t c2_ready = 0, c3_ready = 0;
                         for (int s = 0; s < num_local_ranks; ++s) {
-                            if (s == local_rank) { c2_ready |= (1u << s); continue; }
-                            if (c2_processed & (1u << s)) continue;
+                            if (s == local_rank) { c2_ready |= (1ull << s); continue; }
+                            if (c2_processed & (1ull << s)) continue;
                             if (ld_acquire_sys_global(c2_got_ld_ptr(node_id, s)) >= gslot + 1) {
-                                c2_ready |= (1u << s);
+                                c2_ready |= (1ull << s);
                             }
                         }
                         if constexpr (!kSingleNode) {
                             for (int N = 0; N < num_nodes; ++N) {
                                 if (N == node_id) continue;
-                                if (c3_processed & (1u << N)) continue;
+                                if (c3_processed & (1ull << N)) continue;
                                 if (ld_acquire_sys_global(c3_signal_ptr(N)) >= gslot + 1) {
-                                    c3_ready |= (1u << N);
+                                    c3_ready |= (1ull << N);
                                 }
                             }
                         }
@@ -466,14 +484,14 @@ pace_sg_thread_multinode_kernel(
                     c3_new_mask = c3_new;
                 }
                 WG_BAR_SYNC(2, C_THREADS);
-                const uint32_t c2_new = c2_new_mask;
-                const uint32_t c3_new = c3_new_mask;
+                const uint64_t c2_new = c2_new_mask;
+                const uint64_t c3_new = c3_new_mask;
                 const auto f4start = smf4start + static_cast<int>(slot_idx) * slot_f4;
                 const auto nfloat4 = (static_cast<int>(slot_idx) < unrolled_times) ? slot_f4 : tailf4;
                 for (int __p = 0; __p < num_local_ranks; ++__p) {
                     const int _p = (__p + static_cast<int>(sm_id)) % num_local_ranks;
                     if (_p == local_rank) continue;
-                    if (!(c2_new & (1u << _p))) continue;
+                    if (!(c2_new & (1ull << _p))) continue;
                     const int src_rank = node_id * num_local_ranks + _p;
                     auto ld_ptr = my_send_ld_ptr(gslot, _p);
                     int out_tidx = -1, out_cbound = -1, out_lb = 0;
@@ -498,7 +516,7 @@ pace_sg_thread_multinode_kernel(
                     for (int __node = 0; __node < num_nodes; ++__node) {
                         const int _node = (__node + static_cast<int>(sm_id)) % num_nodes;
                         if (_node == node_id) continue;
-                        if (!(c3_new & (1u << _node))) continue;
+                        if (!(c3_new & (1ull << _node))) continue;
                         for (int __p = 0; __p < num_local_ranks; ++__p) {
                             const int _p = (__p + static_cast<int>(sm_id)) % num_local_ranks;
                             const int src_rank = _node * num_local_ranks + _p;
@@ -527,13 +545,13 @@ pace_sg_thread_multinode_kernel(
                 WG_BAR_SYNC(2, C_THREADS);
                 if (warp_id == c_first_warp) {
                     for (int s = 0; s < num_local_ranks; ++s) {
-                        if (!(c2_new & (1u << s))) continue;
+                        if (!(c2_new & (1ull << s))) continue;
                         st_release_sys_global(c2_ack_st_ptr(node_id, s), gslot + 1);
                     }
                     if constexpr (!kSingleNode) {
                         for (int N = 0; N < num_nodes; ++N) {
                             if (N == node_id) continue;
-                            if (!(c3_new & (1u << N))) continue;
+                            if (!(c3_new & (1ull << N))) continue;
                             st_release_sys_global(c3_ack_ptr(N), gslot + 1);
                         }
                     }

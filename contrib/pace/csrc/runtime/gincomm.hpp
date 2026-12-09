@@ -27,6 +27,12 @@ constexpr int kMaxArgs = 256;
 // Where this rank sits in the group. Leaf value type; no owned resources.
 struct Topology {
     int rank = 0, num_ranks = 0, num_local_ranks = 0;
+    // Actual hardware/NCCL LSA team size (num_ranks / props.nLsaTeams on the
+    // NCCL path, or num_ranks on pure IPC single-node). Populated in Connect().
+    int nccl_lsa_team_size = 0;
+    // Requested override for the P2P domain size (0 = auto-detect from NCCL
+    // LSA team size; >0 = logical P2P domain size partitioning each LSA team).
+    int p2p_domain_size_override = 0;
     // nvl_local_ranks: effective NVL fabric scope (the set of ranks treated as
     // "intranode" for buffer sizing + p2p_ptrs indexing). NCCL is the source of
     // truth for the natural scope (queried via ncclCommQueryProperties().nLsaTeams
@@ -35,12 +41,12 @@ struct Topology {
     // we use num_local_ranks as a conservative placeholder (over-allocates
     // buffer for hypernode); Connect() overwrites with the authoritative NCCL
     // LSA team size (hypernode auto-detect — e.g. NVL72 spanning multiple
-    // physical boxes).
+    // physical boxes) or the validated p2p_domain_size_override.
     int nvl_local_ranks = 0;
-    // Effective number of "LSA teams" = num_ranks / nvl_local_ranks — equals
-    // NCCL's nLsaTeams (the natural scope). Set in Connect(); used as the gdaki
-    // gate (and the Destroy gate — comms may be torn down before we could
-    // re-query NCCL, so we stash the value).
+    // Effective number of "LSA teams" (logical P2P domains) = num_ranks /
+    // nvl_local_ranks. Set in Connect(); used as the gdaki gate (and the
+    // Destroy gate — comms may be torn down before we could re-query NCCL, so
+    // we stash the value).
     int n_lsa_teams = 0;
     // CUDA device ordinal (cudaGetDevice at construction). Plumbed into RS/AG
     // ring kernels so timeout/arrival dumps can identify the physical GPU,
@@ -97,7 +103,13 @@ public:
     CommBuffer buffer;
     LaunchContext launch;
 
-    Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args = true, int kernel_backend = 0);
+    Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args = true, int kernel_backend = 0, int p2p_domain_size = 0);
+
+    // Inspection properties for the resolved P2P domain topology (authoritative
+    // after Connect()).
+    int p2p_domain_size() const { return topo.nvl_local_ranks; }
+    int num_p2p_domains() const { return topo.n_lsa_teams; }
+    int nccl_lsa_team_size() const { return topo.nccl_lsa_team_size; }
 
     // Set by each *Comm (AG/RS/SG/EP) ctor; called by Connect() AFTER the
     // NCCL query has set the authoritative topo.nvl_local_ranks (and
@@ -137,7 +149,11 @@ class RSComm {
     std::mutex lock;
 public:
     Comm comm;
-    RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend = 0);
+    RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend = 0, int p2p_domain_size = 0);
+
+    int p2p_domain_size() const { return comm.p2p_domain_size(); }
+    int num_p2p_domains() const { return comm.num_p2p_domains(); }
+    int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
 
     int out_numel_alignment() const;
 
@@ -159,8 +175,12 @@ public:
     bool d2d_over_p2p = false;
 
     SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key,
-           bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, bool d2d_over_p2p = false, int kernel_backend = 0);
+           bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0);
     ~SGComm();
+
+    int p2p_domain_size() const { return comm.p2p_domain_size(); }
+    int num_p2p_domains() const { return comm.num_p2p_domains(); }
+    int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
 
     bool is_ring_mode() const { return ring_mode; };
 
@@ -195,8 +215,12 @@ public:
     // launch streams.
     std::mutex lock;
 
-    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false, int kernel_backend = 0);
+    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false, int kernel_backend = 0, int p2p_domain_size = 0);
     ~AGComm();
+
+    int p2p_domain_size() const { return comm.p2p_domain_size(); }
+    int num_p2p_domains() const { return comm.num_p2p_domains(); }
+    int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
 
     std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping);
 };

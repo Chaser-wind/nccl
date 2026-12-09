@@ -461,25 +461,33 @@ pace_ag_thread_ring_kernel(
                                 dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                         }
                     }
-                } else if (from_nvl) {
-                    need_wait_sync = true;
-                    if (wg_tid == 0) {
-                        wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
-                            nvl_recv_seq + 1ull, my_nvl_data_sig, nvl_prev_rank,
-                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                } else if constexpr (kNumLocalRanks > 1) {
+                    if (from_nvl) {
+                        need_wait_sync = true;
+                        if (wg_tid == 0) {
+                            wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                nvl_recv_seq + 1ull, my_nvl_data_sig, nvl_prev_rank,
+                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
                     }
                 }
 
-                if (will_nvl_fwd && (nvl_push_seq + 1ull > static_cast<uint64_t>(kNvlRing))) {
-                    need_wait_sync = true;
-                    if (wg_tid == kAckWaitLane) {
-                        const uint64_t ack_target = nvl_push_seq + 1ull - static_cast<uint64_t>(kNvlRing);
-                        if constexpr (kSingleNode && kSigStride > 1) {
-                            if (ack_target <= nvl_base_push) {
-                                #pragma unroll
-                                for (int d = 0; d < kSigStride; ++d) {
+                if constexpr (kNumLocalRanks > 1) {
+                    if (will_nvl_fwd && (nvl_push_seq + 1ull > static_cast<uint64_t>(kNvlRing))) {
+                        need_wait_sync = true;
+                        if (wg_tid == kAckWaitLane) {
+                            const uint64_t ack_target = nvl_push_seq + 1ull - static_cast<uint64_t>(kNvlRing);
+                            if constexpr (kSingleNode && kSigStride > 1) {
+                                if (ack_target <= nvl_base_push) {
+                                    #pragma unroll
+                                    for (int d = 0; d < kSigStride; ++d) {
+                                        wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                            ack_target, local_sigs + (primary_sig + d) * 2 + 1, nvl_next_rank,
+                                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                    }
+                                } else {
                                     wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
-                                        ack_target, local_sigs + (primary_sig + d) * 2 + 1, nvl_next_rank,
+                                        ack_target, my_nvl_ack_sig, nvl_next_rank,
                                         dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                                 }
                             } else {
@@ -487,10 +495,6 @@ pace_ag_thread_ring_kernel(
                                     ack_target, my_nvl_ack_sig, nvl_next_rank,
                                     dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                             }
-                        } else {
-                            wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
-                                ack_target, my_nvl_ack_sig, nvl_next_rank,
-                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                         }
                     }
                 }
@@ -564,8 +568,10 @@ pace_ag_thread_ring_kernel(
                 wg_sync();
 
                 if (wg_tid == 0) {
-                    if (will_nvl_fwd) {
-                        st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                    if constexpr (kNumLocalRanks > 1) {
+                        if (will_nvl_fwd) {
+                            st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                        }
                     }
                     if constexpr (!kSingleNode) {
                         if (do_rdma_stage) {
@@ -592,8 +598,10 @@ pace_ag_thread_ring_kernel(
                             if constexpr (kWG > 1) gin_unlock(&s_gin_lock);
                         }
                     }
-                    if (from_nvl) {
-                        st_release_sys_global(my_nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                    if constexpr (kNumLocalRanks > 1) {
+                        if (from_nvl) {
+                            st_release_sys_global(my_nvl_ack_at_prev, nvl_recv_seq + 1ull);
+                        }
                     }
                 }
             }

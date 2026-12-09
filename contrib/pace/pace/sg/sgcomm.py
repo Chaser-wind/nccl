@@ -37,7 +37,7 @@ class SGComm(BaseComm):
         Selection logic:
           0-SM (num_sms == 0):
               Intranode: unroll=1024 (16 MiB/slot), nvl_ring=2, rdma_ring=0, num_sms=0.
-              Multinode: unroll=512  (8 MiB/slot),  nvl_ring=2, rdma_ring=2, num_sms=0.
+              Multinode: unroll=256  (4 MiB/slot),  nvl_ring=4, rdma_ring=4, num_sms=0.
           SM-resident (num_sms > 0):
               Multinode (any GPU):
                   unroll=16, nvl_ring=4, rdma_ring=4, num_sms=num_sms.
@@ -47,7 +47,7 @@ class SGComm(BaseComm):
         is_multinode = (num_local_ranks != num_ranks)
         if num_sms == 0:
             if is_multinode:
-                return CommConfig(slot_unroll=512, nvl_ring_size=2, rdma_ring_size=2, num_sms=0)
+                return CommConfig(slot_unroll=256, nvl_ring_size=4, rdma_ring_size=4, num_sms=0)
             return CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
 
         if is_multinode:

@@ -152,7 +152,10 @@ struct SGZeroSmSchedule {
     // Used in single-node dual-stream mode: [slot][peer]
     std::vector<std::vector<std::vector<SGCopyOp>>> c1_peer_ops;
     std::vector<std::vector<std::vector<SGCopyOp>>> c2_peer_ops;
-    // Used in multi-node or single-stream (d2d_over_p2p) mode: [slot]
+    // Used in multi-node dual-stream mode (remote-first to start IB ASAP): [slot]
+    std::vector<std::vector<SGCopyOp>> c1_remote_ops;
+    std::vector<std::vector<SGCopyOp>> c1_local_ops;
+    // Used in single-stream (d2d_over_p2p) mode, and c2/c3 in multi-node: [slot]
     std::vector<std::vector<SGCopyOp>> c1_ops;
     std::vector<std::vector<SGCopyOp>> c2_ops;
     std::vector<std::vector<SGCopyOp>> c3_ops;
@@ -198,6 +201,7 @@ static SGZeroSmSchedule build_sg_zero_sm_schedule(
     sched.last_slot_bytes = total_chunk_bytes - static_cast<size_t>(sched.send_times - 1) * slot_bytes;
 
     const bool sn_dual = sched.is_single_node && sched.dual_stream;
+    const bool mn_dual = !sched.is_single_node && sched.dual_stream;
     if (sn_dual) {
         sched.c1_peer_ops.resize(sched.send_times);
         sched.c2_peer_ops.resize(sched.send_times);
@@ -205,6 +209,11 @@ static SGZeroSmSchedule build_sg_zero_sm_schedule(
             sched.c1_peer_ops[st].resize(num_local_ranks);
             sched.c2_peer_ops[st].resize(num_local_ranks);
         }
+    } else if (mn_dual) {
+        sched.c1_remote_ops.resize(sched.send_times);
+        sched.c1_local_ops.resize(sched.send_times);
+        sched.c2_ops.resize(sched.send_times);
+        sched.c3_ops.resize(sched.send_times);
     } else {
         sched.c1_ops.resize(sched.send_times);
         sched.c2_ops.resize(sched.send_times);
@@ -357,7 +366,10 @@ static SGZeroSmSchedule build_sg_zero_sm_schedule(
                         emit_local_drain_2d(sched.c2_peer_ops[st][peer], optr, c2_src,
                                             common_bytes, dst_stride, blocks, src_piecewise);
                     } else {
-                        emit_c1_2d(sched.c1_ops[st], c1_dst, iptr,
+                        auto& c1_vec = mn_dual
+                            ? ((node == sched.node_id) ? sched.c1_local_ops[st] : sched.c1_remote_ops[st])
+                            : sched.c1_ops[st];
+                        emit_c1_2d(c1_vec, c1_dst, iptr,
                                    common_bytes, src_stride, blocks, src_piecewise, src_strided, peer);
                         if (node == sched.node_id) {
                             const uint8_t* c2_src = ml.my_send_ld_ptr<uint8_t>(gslot, peer) + slot_off;
@@ -388,7 +400,10 @@ static SGZeroSmSchedule build_sg_zero_sm_schedule(
                         const uint8_t* c2_src = ml.my_send_ld_ptr<uint8_t>(gslot, peer) + slot_off;
                         emit_local_drain_frag(sched.c2_peer_ops[st][peer], optr, c2_src, work_bytes);
                     } else {
-                        emit_c1_frag(sched.c1_ops[st], c1_dst, iptr, work_bytes, peer);
+                        auto& c1_vec = mn_dual
+                            ? ((node == sched.node_id) ? sched.c1_local_ops[st] : sched.c1_remote_ops[st])
+                            : sched.c1_ops[st];
+                        emit_c1_frag(c1_vec, c1_dst, iptr, work_bytes, peer);
                         if (node == sched.node_id) {
                             const uint8_t* c2_src = ml.my_send_ld_ptr<uint8_t>(gslot, peer) + slot_off;
                             emit_local_drain_frag(sched.c2_ops[st], optr, c2_src, work_bytes);
@@ -674,23 +689,46 @@ static CUresult sg_walk_c1_stream(
                 }
             }
         } else {
-            // Multi-node dual-stream: c1_stream runs all c1 pushes + flow control.
-            const int n_entries = s.num_nodes * s.num_local_ranks;
+            // Multi-node dual-stream: push remote-node c1 FIRST and signal
+            // immediately so IB RDMA starts without waiting for local NVL c1.
+            const int n_remote_entries = (s.num_nodes - 1) * s.num_local_ranks;
+            auto remote_node_of = [&](int r_idx) {
+                return (r_idx < s.node_id) ? r_idx : (r_idx + 1);
+            };
             for (int st = 0; st < s.send_times; ++st) {
                 const size_t gslot = base_gslot + static_cast<size_t>(st);
                 const uint64_t wait_val = (gslot >= static_cast<size_t>(R)) ? (gslot + 1 - static_cast<size_t>(R)) : 0;
                 CUresult r = b.wait_batch(
-                    n_entries,
-                    [&](int idx) { return D(ml.c1_picked_ld_ptr(idx / s.num_local_ranks, idx % s.num_local_ranks)); },
+                    n_remote_entries,
+                    [&](int idx) {
+                        return D(ml.c1_picked_ld_ptr(remote_node_of(idx / s.num_local_ranks), idx % s.num_local_ranks));
+                    },
                     wait_val);
                 if (r != CUDA_SUCCESS) return r;
-                for (const auto& op : s.c1_ops[st]) {
+                for (const auto& op : s.c1_remote_ops[st]) {
                     r = b.copy(op);
                     if (r != CUDA_SUCCESS) return r;
                 }
                 r = b.write_batch(
-                    n_entries,
-                    [&](int idx) { return D(ml.c1_done_st_ptr(idx / s.num_local_ranks, idx % s.num_local_ranks)); },
+                    n_remote_entries,
+                    [&](int idx) {
+                        return D(ml.c1_done_st_ptr(remote_node_of(idx / s.num_local_ranks), idx % s.num_local_ranks));
+                    },
+                    gslot + 1);
+                if (r != CUDA_SUCCESS) return r;
+
+                r = b.wait_batch(
+                    s.num_local_ranks,
+                    [&](int dst) { return D(ml.c1_picked_ld_ptr(s.node_id, dst)); },
+                    wait_val);
+                if (r != CUDA_SUCCESS) return r;
+                for (const auto& op : s.c1_local_ops[st]) {
+                    r = b.copy(op);
+                    if (r != CUDA_SUCCESS) return r;
+                }
+                r = b.write_batch(
+                    s.num_local_ranks,
+                    [&](int dst) { return D(ml.c1_done_st_ptr(s.node_id, dst)); },
                     gslot + 1);
                 if (r != CUDA_SUCCESS) return r;
             }
@@ -854,7 +892,7 @@ static CUresult sg_walk_c2_stream(
         return CUDA_SUCCESS;
     }
 
-    const int K = std::min(s.send_times, s.R);
+    const int K = std::min(s.send_times, std::min(s.R, 2));
     auto do_c3 = [&](int c3_st) -> CUresult {
         const size_t c3_gslot = base_gslot + static_cast<size_t>(c3_st);
         const int n_remote = s.num_nodes - 1;
@@ -1505,31 +1543,18 @@ void scattergather_kernel_func(
         num_local_ranks <= 8) {
         const size_t num_rows = static_cast<size_t>((scatter_dim == 0) ? args_host[5] : args_host[1]);
         const size_t row_bytes = static_cast<size_t>((scatter_dim == 0) ? args_host[7] : args_host[3]);
-        const bool use_transpose =
-            (num_rows > 1) && (row_bytes < 16384) &&
-            (static_cast<size_t>(num_local_ranks) * row_bytes <= 32768);
-        const int tma_mode = use_transpose ? 1 : 0;
+        const bool use_hybrid = (num_rows > 1) && (row_bytes < 16384);
+        const int tma_mode = use_hybrid ? 1 : 0;
         const int device_smem = pace::jit::get_device_smem_bytes();
 
         int flat_stages = 0;
         int smem_bytes = 0;
-        if (tma_mode == 0) {
-            for (int cand : {6, 5, 4, 2}) {
-                const int need = 1024 + 2 * cand * 16384;
-                if (need <= device_smem) {
-                    flat_stages = cand;
-                    smem_bytes = need;
-                    break;
-                }
-            }
-        } else {
-            for (int cand : {5, 4, 3, 2}) {
-                const int need = 1024 + cand * 16384 + 131072;
-                if (need <= device_smem) {
-                    flat_stages = cand;
-                    smem_bytes = need;
-                    break;
-                }
+        for (int cand : {6, 5, 4, 2}) {
+            const int need = 1024 + 2 * cand * 16384;
+            if (need <= device_smem) {
+                flat_stages = cand;
+                smem_bytes = need;
+                break;
             }
         }
 
@@ -1653,20 +1678,33 @@ void scattergather_kernel_func(
     // ------------------------------------------------------------------------
     // Path 3: ThreadCopy Multi-Node / Fallback Kernel
     // ------------------------------------------------------------------------
-    const int c1_warps = is_single_node ? 16 : 8;
+    const int c1_warps = is_single_node ? 16 : 12;
     const int cord_warps = is_single_node ? 0 : 4;
-    const int c_warps = is_single_node ? 16 : 20;
+    const int c_warps = is_single_node ? 16 : 16;
+
+    bool mn_log_z = true;
+    for (int i = 0; i < num_tensors; ++i) {
+        const uint64_t src_Z = args_host[8 * i + 3];
+        const uint64_t dst_Z = args_host[8 * i + 7];
+        if (src_Z == 0 || (src_Z & (src_Z - 1)) != 0 ||
+            dst_Z == 0 || (dst_Z & (dst_Z - 1)) != 0) {
+            mn_log_z = false;
+            break;
+        }
+    }
 
     std::ostringstream tag;
     tag << "pace_sg_mn_sn" << (is_single_node ? 1 : 0)
         << "_f8_" << (f8_aligned ? 1 : 0)
         << "_fl" << flat_mode
+        << "_lz" << (mn_log_z ? 1 : 0)
         << "_sd" << scatter_dim;
 
     std::ostringstream src;
     src << "#define PACE_SG_F8 " << (f8_aligned ? 1 : 0) << "\n"
         << "#define PACE_SG_SINGLE_NODE " << (is_single_node ? 1 : 0) << "\n"
         << "#define PACE_SG_FLAT " << flat_mode << "\n"
+        << "#define PACE_SG_LOG_Z " << (mn_log_z ? 1 : 0) << "\n"
         << "#define PACE_SG_SCATTER_DIM " << scatter_dim << "\n"
         << "#define PACE_SG_UNROLL_FACTOR 2\n"
         << "#include <pace_jit/sg/sg_thread_multinode_kernel.cuh>\n";

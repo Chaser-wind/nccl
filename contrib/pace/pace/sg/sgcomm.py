@@ -85,14 +85,17 @@ class SGComm(BaseComm):
             `async_finish`: whether to make current stream await sgcomm stream immediately. If not, function will return an event, which can be called when you need to make current stream await sgcomm stream.
             `out`: optional pre-allocated output tensor(s) to write the result into (in-place). Must match `tensor` in count and, per tensor, the computed result shape ((S // num_ranks, H * num_ranks, D) for scatter 0 gather 1, else (S * num_ranks, H // num_ranks, D)), dtype, be contiguous CUDA, and 16-byte (int4) aligned. If None, the library allocates the result.
 
-            Strided input (ulysses CP / USP qkv split): the source may be a
-            non-contiguous (S, H, D) view whose only non-contiguous axis is
-            dim 0 (S). Required strides (validated before launch):
-              stride(2) == 1,  stride(1) == D,  stride(0) >= H*D,
-              and (stride(0) * element_size) % 16 == 0,  with size(2)*element_size % 16 == 0.
-            Canonical case: Q = storage[:, 0, :, :] of a (S, G, H, D) C-order
-            storage, with strides (G*H*D, D, 1). The strided source is read
-            directly (no copy-in). See `_validate_sg_input` for the exact checks.
+            Strided input: the source may be any non-contiguous 3-D (S, H, D)
+            view whose innermost axis D is contiguous and 16-byte aligned, with
+            non-negative 16-byte-aligned strides along S and H (strictly
+            positive when extent > 1) and a 16-byte-aligned base pointer:
+              stride(2) == 1,  (D * element_size) % 16 == 0,
+              stride(1) >= 0 (and > 0 if H > 1),  (stride(1) * element_size) % 16 == 0,
+              stride(0) >= 0 (and > 0 if S > 1),  (stride(0) * element_size) % 16 == 0,
+              data_ptr() % 16 == 0.
+            Covers strided-S (e.g. qkv[:, 0, :, :]), strided-H (qkv[:, :, 0, :]),
+            strided-S+H, and transposed (H, S, D).transpose(0, 1) views.
+            See `_validate_sg_input` for the exact checks.
 
         Output:
             `result` (Union[torch.Tensor, List[torch.Tensor]]): the result tensor, shaped like (S // num_ranks, H * num_ranks, D) if scatter 0 gather 1 else (S * num_ranks, H // num_ranks, D). Same object(s) as `out` when provided.
@@ -120,13 +123,12 @@ class SGComm(BaseComm):
         result = result[0] if list_trans else result
         return result, evt
 
-    # --- Strided-input layout contract (ulysses CP / USP qkv split) ----------
-    # The strided axis is S = dim 0 of the (S, H, D) source, in both s1g0 and
-    # s0g1. dims 1,2 must be contiguous (the inner H*D block); dim 0 may carry
-    # a group stride (e.g. Q = storage[:,0] of (S, G, H, D) C-order, stride
-    # (G*H*D, D, 1)). The SG kernels read the source directly, no copy.
-    # Mirrors the C++ host checks in sgcomm.cpp ScatterGather; keep these in
-    # sync with the kernel's contract.
+    # --- General 3-D strided-input layout contract ---------------------------
+    # Any 3-D (S, H, D) view with contiguous 16B-aligned innermost D, non-negative
+    # 16B-aligned stride(0) and stride(1) (strictly positive when extent > 1),
+    # and 16B-aligned data_ptr() is accepted (strided-S, strided-H, strided-S+H,
+    # and transposed (H, S, D).transpose(0, 1)). Mirrors the C++ host checks in
+    # sgcomm.cpp ScatterGather; keep these in sync with the kernel's contract.
     _STRIDE_ALIGN = 16  # sizeof(float4) / int4
 
     def _validate_sg_input(self, t: torch.Tensor, idx: int) -> None:
@@ -135,29 +137,28 @@ class SGComm(BaseComm):
         if t.dim() != 3:
             raise ValueError(
                 f"[SGComm] input {idx}: expected a 3-D (S, H, D) tensor, got dim={t.dim()}")
-        D, H, esize = t.size(2), t.size(1), t.element_size()
+        S, H, D = t.size(0), t.size(1), t.size(2)
+        esize = t.element_size()
         st = t.stride()
         reasons = []
         if st[2] != 1:
             reasons.append(f"stride(2)=={st[2]} (must be 1)")
-        if st[1] != D:
-            reasons.append(f"stride(1)=={st[1]} (must equal size(2)={D})")
-        if st[0] < H * D:
-            reasons.append(f"stride(0)=={st[0]} (must be >= size(1)*size(2)={H * D})")
-        if (st[0] * esize) % self._STRIDE_ALIGN != 0:
-            reasons.append(f"stride(0)*element_size={st[0] * esize} (must be %{self._STRIDE_ALIGN} == 0)")
         if (D * esize) % self._STRIDE_ALIGN != 0:
             reasons.append(f"size(2)*element_size={D * esize} (must be %{self._STRIDE_ALIGN} == 0)")
+        if st[1] < 0 or (H > 1 and st[1] <= 0):
+            reasons.append(f"stride(1)=={st[1]} (must be >= 0, and > 0 when size(1)={H} > 1)")
+        if (st[1] * esize) % self._STRIDE_ALIGN != 0:
+            reasons.append(f"stride(1)*element_size={st[1] * esize} (must be %{self._STRIDE_ALIGN} == 0)")
+        if st[0] < 0 or (S > 1 and st[0] <= 0):
+            reasons.append(f"stride(0)=={st[0]} (must be >= 0, and > 0 when size(0)={S} > 1)")
+        if (st[0] * esize) % self._STRIDE_ALIGN != 0:
+            reasons.append(f"stride(0)*element_size={st[0] * esize} (must be %{self._STRIDE_ALIGN} == 0)")
+        if (t.data_ptr() % self._STRIDE_ALIGN) != 0:
+            reasons.append(f"data_ptr()={t.data_ptr()} (must be %{self._STRIDE_ALIGN} == 0)")
         if reasons:
             raise ValueError(
-                f"[SGComm] input {idx}: non-contiguous tensor does not satisfy the strided-S "
-                f"contract (the only non-contiguous axis may be dim 0 / S): " + "; ".join(reasons))
-        # The contract holds — every SG engine reads the strided-S source
-        # directly (no copy-in): the SM-resident kernels honor the S-row stride
-        # in the in-Y arg slot, and the 0-SM stream path walks rows at the
-        # per-tensor src_row_strides pitch. So a valid strided input is accepted
-        # unconditionally (there is no strided-capability gate; kernel selection
-        # is gated by num_sms instead, see runtime.num_sms()).
+                f"[SGComm] input {idx}: non-contiguous tensor does not satisfy the 3-D strided "
+                f"contract: " + "; ".join(reasons))
         return
 
     def get_split_tensors(self, tensors : Union[torch.Tensor, List[torch.Tensor]], output: torch.Tensor):

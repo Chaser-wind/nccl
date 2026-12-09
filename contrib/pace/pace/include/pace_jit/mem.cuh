@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cuda.h>
 #include <type_traits>
 #include <pace_jit/configs.cuh>
 #include <pace_jit/math.cuh>
@@ -958,7 +959,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar_ptr, uint32_
         "@P1 bra DONE;\n\t"
         "bra     LAB_WAIT;\n\t"
         "DONE:\n\t"
-        "}" :: "r"(mbar_int_ptr), "r"(parity), "r"(0x989680));
+        "}" :: "r"(mbar_int_ptr), "r"(parity), "r"(0x989680) : "memory");
 }
 
 template <bool kWithMultiStages = false>
@@ -971,12 +972,12 @@ __device__ __forceinline__ void mbarrier_wait(uint64_t* mbar_ptr, uint32_t& phas
 __device__ __forceinline__ void mbarrier_arrive_and_expect_tx(uint64_t* mbar_ptr, int num_bytes) {
     auto mbar_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0;\n\t"
-                 :: "r"(num_bytes), "r"(mbar_int_ptr));
+                 :: "r"(num_bytes), "r"(mbar_int_ptr) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_arrive(uint64_t* mbar_ptr) {
     auto mbar_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n\t" :: "r"(mbar_int_ptr));
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n\t" :: "r"(mbar_int_ptr) : "memory");
 }
 
 __device__ __forceinline__ void tma_store_fence() {
@@ -1018,6 +1019,37 @@ __device__ __forceinline__ void tma_store_1d(
     asm volatile(
         "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n"
         :: "l"(gmem_ptr), "r"(smem_int_ptr), "r"(num_bytes), "l"(cache_hint)
+        : "memory");
+    if constexpr (kCommitGroup) {
+        tma_commit_group();
+    }
+}
+
+__device__ __forceinline__ void tma_load_3d(
+    void* smem_ptr, const void* tmap, uint64_t* mbar_ptr,
+    int32_t c0, int32_t c1, int32_t c2, bool evict_first = true) {
+    auto smem_int = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    auto mbar_int = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
+    const auto cache_hint = evict_first ? kEvictFirst : kEvictNormal;
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1, {%2, %3, %4}], [%5], %6;\n"
+        :: "r"(smem_int), "l"(reinterpret_cast<uint64_t>(tmap)), "r"(c0), "r"(c1), "r"(c2),
+           "r"(mbar_int), "l"(cache_hint)
+        : "memory");
+}
+
+template <bool kCommitGroup = true>
+__device__ __forceinline__ void tma_store_3d(
+    const void* smem_ptr, const void* tmap,
+    int32_t c0, int32_t c1, int32_t c2, bool evict_first = true) {
+    auto smem_int = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    const auto cache_hint = evict_first ? kEvictFirst : kEvictNormal;
+    asm volatile(
+        "cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint "
+        "[%0, {%1, %2, %3}], [%4], %5;\n"
+        :: "l"(reinterpret_cast<uint64_t>(tmap)), "r"(c0), "r"(c1), "r"(c2),
+           "r"(smem_int), "l"(cache_hint)
         : "memory");
     if constexpr (kCommitGroup) {
         tma_commit_group();
@@ -1119,6 +1151,67 @@ __device__ __forceinline__ void tma_ring_store_chunk(
     bool evict_first = true) {
     tma_ring_store_chunk<kStages, kReadWaitGroup>(
         meta, smem_base, chunk_stride_bytes, dst_gmem, num_bytes, iter, iter, evict_first);
+}
+
+template <int kStages>
+__device__ __forceinline__ void tma_ring_load_3d(
+    TmaRingMeta<kStages>& meta,
+    void* smem_base,
+    size_t chunk_stride_bytes,
+    const void* tmap,
+    int32_t c0,
+    int32_t c1,
+    int32_t c2,
+    int tile_bytes,
+    uint32_t iter,
+    bool evict_first = true) {
+    const uint32_t stage = iter % static_cast<uint32_t>(kStages);
+    const uint32_t phase = (iter / static_cast<uint32_t>(kStages)) & 1u;
+    mbarrier_wait_parity(&meta.empty[stage], phase);
+    void* smem_slot = static_cast<uint8_t*>(smem_base) + static_cast<size_t>(stage) * chunk_stride_bytes;
+    mbarrier_arrive_and_expect_tx(&meta.full[stage], tile_bytes);
+    tma_load_3d(smem_slot, tmap, &meta.full[stage], c0, c1, c2, evict_first);
+}
+
+template <int kStages, int kReadWaitGroup = 1>
+__device__ __forceinline__ void tma_ring_store_3d(
+    TmaRingMeta<kStages>& meta,
+    const void* smem_base,
+    size_t chunk_stride_bytes,
+    const void* tmap,
+    int32_t c0,
+    int32_t c1,
+    int32_t c2,
+    uint32_t iter,
+    uint32_t batch_local_iter,
+    bool evict_first = true) {
+    static_assert(kReadWaitGroup >= 0 && kReadWaitGroup < kStages,
+                  "kReadWaitGroup must satisfy 0 <= M < kStages");
+    const uint32_t stage = iter % static_cast<uint32_t>(kStages);
+    const uint32_t phase = (iter / static_cast<uint32_t>(kStages)) & 1u;
+    mbarrier_wait_parity(&meta.full[stage], phase);
+    const void* smem_slot = static_cast<const uint8_t*>(smem_base) + static_cast<size_t>(stage) * chunk_stride_bytes;
+    tma_store_3d<true>(smem_slot, tmap, c0, c1, c2, evict_first);
+    tma_store_wait<kReadWaitGroup>();
+    if (batch_local_iter >= static_cast<uint32_t>(kReadWaitGroup)) {
+        const uint32_t done_stage = (iter - static_cast<uint32_t>(kReadWaitGroup)) % static_cast<uint32_t>(kStages);
+        mbarrier_arrive(&meta.empty[done_stage]);
+    }
+}
+
+template <int kStages, int kReadWaitGroup = 1>
+__device__ __forceinline__ void tma_ring_store_3d(
+    TmaRingMeta<kStages>& meta,
+    const void* smem_base,
+    size_t chunk_stride_bytes,
+    const void* tmap,
+    int32_t c0,
+    int32_t c1,
+    int32_t c2,
+    uint32_t iter,
+    bool evict_first = true) {
+    tma_ring_store_3d<kStages, kReadWaitGroup>(
+        meta, smem_base, chunk_stride_bytes, tmap, c0, c1, c2, iter, iter, evict_first);
 }
 
 // Fanout-2 variant: stores one smem chunk to two global destinations in a single

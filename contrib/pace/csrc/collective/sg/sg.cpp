@@ -1462,7 +1462,7 @@ void scattergatherfunc(
 }
 
 // ============================================================================
-// SM-Resident SG DeepJIT Dispatcher (TMA / ThreadCopy P2P / Multi-Node)
+// SM-Resident SG DeepJIT Dispatcher (3D TMA / 1D TMA / ThreadCopy P2P / Multi-Node)
 // ============================================================================
 void scattergather_kernel_func(
     uint64_t* args_host,
@@ -1483,7 +1483,8 @@ void scattergather_kernel_func(
     int num_sms,
     cudaStream_t stream,
     int scatter_dim,
-    int kernel_backend) {
+    int kernel_backend,
+    uint64_t in_D_bytes) {
     if (num_tensors == 0) return;
 
     const bool is_single_node = (num_local_ranks == num_ranks);
@@ -1494,15 +1495,17 @@ void scattergather_kernel_func(
     bool f4_aligned = true;
     bool f8_aligned = true;
     bool all_dense = true;
+    bool any_general_strided_h = false;
     size_t total_f4_host = 0;
 
     for (int i = 0; i < num_tensors; ++i) {
         const uint64_t in_ptr = args_host[8 * i + 0];
         const uint64_t in_X = args_host[8 * i + 1];
-        const uint64_t in_stride = args_host[8 * i + 2];
+        const uint64_t in_stride_s = args_host[8 * i + 2];
         const uint64_t in_Z = args_host[8 * i + 3];
         const uint64_t out_ptr = args_host[8 * i + 4];
         const uint64_t out_X = args_host[8 * i + 5];
+        const uint64_t in_stride_h = args_host[8 * i + 6];
         const uint64_t out_Z = args_host[8 * i + 7];
 
         const int this_tensor_flat = (in_X == 1 ? 1 : 0) | ((out_X == 1 ? 1 : 0) << 1);
@@ -1512,7 +1515,8 @@ void scattergather_kernel_func(
         f4_aligned &= (in_Z % 16 == 0);
         f4_aligned &= (out_ptr % 16 == 0);
         f4_aligned &= (out_Z % 16 == 0);
-        f4_aligned &= (in_stride % 16 == 0);
+        f4_aligned &= (in_stride_s % 16 == 0);
+        f4_aligned &= (in_stride_h % 16 == 0);
 
         f8_aligned &= (in_ptr % 32 == 0);
         f8_aligned &= (in_Z % 32 == 0);
@@ -1520,11 +1524,25 @@ void scattergather_kernel_func(
         f8_aligned &= (out_Z % 32 == 0);
 
         const uint64_t row_bytes = (scatter_dim == 0) ? out_Z : (in_Z * static_cast<uint64_t>(num_ranks));
-        if (in_stride != row_bytes) {
+        const uint64_t S_i = (scatter_dim == 0) ? (out_X * static_cast<uint64_t>(num_ranks)) : in_X;
+        const uint64_t H_i = (in_D_bytes > 0)
+            ? ((scatter_dim == 0) ? (out_Z / in_D_bytes) : ((in_Z / in_D_bytes) * static_cast<uint64_t>(num_ranks)))
+            : 1;
+        const bool general_strided_h =
+            (in_D_bytes > 0) &&
+            ((H_i > 1 && in_stride_h != in_D_bytes) || (S_i > 1 && in_stride_s < row_bytes));
+        if (general_strided_h) {
+            any_general_strided_h = true;
+            all_dense = false;
+            f8_aligned = false;
+        } else if (S_i > 1 && in_stride_s != row_bytes) {
             all_dense = false;
             f8_aligned = false;
         }
         total_f4_host += static_cast<size_t>(in_X * in_Z / sizeof(float4));
+    }
+    if (any_general_strided_h) {
+        flat_mode &= ~1;
     }
     HOST_ASSERT(f4_aligned);
     if (total_f4_host == 0) return;
@@ -1533,7 +1551,188 @@ void scattergather_kernel_func(
     const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
 
     // ------------------------------------------------------------------------
-    // Path 1: TMA 1D Single-Node Kernel (H/B/R series, single-tensor, dense, 16B-aligned)
+    // Path 0: Hardware 3D TMA Single-Node Kernel (contiguous OR arbitrary
+    //         non-contiguous 3D (S, H, D) inputs, zero software pack/unpack)
+    // ------------------------------------------------------------------------
+    if (backend == pace::jit::KernelBackend::TMA &&
+        is_single_node &&
+        num_tensors == 1 &&
+        num_local_ranks >= 2 &&
+        num_local_ranks <= 8 &&
+        in_D_bytes >= 16 &&
+        (in_D_bytes % 16) == 0 &&
+        (in_D_bytes / 8) <= 256 &&
+        rdma_unroll >= 1) {
+        const uint64_t D_u64 = in_D_bytes / 8;
+        const uint64_t S_chunk = (scatter_dim == 0) ? args_host[5] : args_host[1];
+        const uint64_t H_chunk = ((scatter_dim == 0) ? args_host[7] : args_host[3]) / in_D_bytes;
+        const uint64_t S_full = (scatter_dim == 0) ? (S_chunk * static_cast<uint64_t>(num_local_ranks)) : S_chunk;
+        const uint64_t H_full = (scatter_dim == 1) ? (H_chunk * static_cast<uint64_t>(num_local_ranks)) : H_chunk;
+        const uint64_t out_H_full = (scatter_dim == 0) ? (H_chunk * static_cast<uint64_t>(num_local_ranks)) : H_chunk;
+        const uint64_t out_S_full = (scatter_dim == 1) ? (S_chunk * static_cast<uint64_t>(num_local_ranks)) : S_chunk;
+        const uint64_t in_stride_s = args_host[2];
+        const uint64_t in_stride_h = args_host[6];
+        const size_t slot_bytes = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
+
+        constexpr size_t kTma3dChunkBytes = 16384;
+        const size_t max_box_H = std::min<size_t>(
+            static_cast<size_t>(H_chunk),
+            std::min<size_t>(256, kTma3dChunkBytes / static_cast<size_t>(in_D_bytes)));
+        size_t box_H = 0;
+        if (H_chunk <= max_box_H) {
+            box_H = static_cast<size_t>(H_chunk);
+        } else {
+            for (size_t d = max_box_H; d >= 1; --d) {
+                if (H_chunk % d == 0) {
+                    box_H = d;
+                    break;
+                }
+            }
+        }
+        const size_t tile_row_bytes = box_H * static_cast<size_t>(in_D_bytes);
+        const size_t max_box_S = (tile_row_bytes > 0)
+            ? std::min<size_t>(
+                  static_cast<size_t>(S_chunk),
+                  std::min<size_t>(256, kTma3dChunkBytes / tile_row_bytes))
+            : 0;
+        size_t box_S = max_box_S;
+        const bool out_use_3d = (scatter_dim == 0) || (box_H < H_chunk);
+        if (scatter_dim == 1 && box_H < H_chunk) {
+            box_S = 0;
+            for (size_t d = max_box_S; d >= 1; --d) {
+                if (S_chunk % d == 0) {
+                    box_S = d;
+                    break;
+                }
+            }
+        }
+        const size_t tile_bytes = box_S * tile_row_bytes;
+
+        const uint64_t in_stride_h_safe = (in_stride_h > 0) ? in_stride_h : in_D_bytes;
+        const uint64_t in_stride_s_safe = (in_stride_s > 0)
+            ? in_stride_s
+            : std::max<uint64_t>(in_D_bytes, H_full * in_stride_h_safe);
+        const uint64_t out_stride_s = out_H_full * in_D_bytes;
+
+        constexpr uint64_t kMaxTmaStride = (1ULL << 40);
+        constexpr uint64_t kMaxTmaDim = 0xFFFFFFFFULL;
+        const bool tma3d_geom_ok =
+            (S_chunk >= 1 && H_chunk >= 1) &&
+            (box_H >= 1 && box_S >= 1) &&
+            (tile_bytes >= 16 && tile_bytes <= kTma3dChunkBytes && tile_bytes <= slot_bytes) &&
+            (H_full <= kMaxTmaDim && S_full <= kMaxTmaDim) &&
+            (out_H_full <= kMaxTmaDim && out_S_full <= kMaxTmaDim) &&
+            (in_stride_h_safe < kMaxTmaStride && in_stride_s_safe < kMaxTmaStride) &&
+            (!out_use_3d || out_stride_s < kMaxTmaStride);
+
+        if (tma3d_geom_ok) {
+            CUtensorMap in_tmap{};
+            CUtensorMap out_tmap{};
+            const cuuint64_t in_dims[3] = {D_u64, H_full, S_full};
+            const cuuint64_t in_strides[2] = {in_stride_h_safe, in_stride_s_safe};
+            const cuuint32_t box_dims[3] = {
+                static_cast<cuuint32_t>(D_u64),
+                static_cast<cuuint32_t>(box_H),
+                static_cast<cuuint32_t>(box_S),
+            };
+            const cuuint32_t elem_strides[3] = {1u, 1u, 1u};
+
+            CUresult tmap_res = deep_jit::cuda::driver::lazy_cuTensorMapEncodeTiled(
+                &in_tmap,
+                CU_TENSOR_MAP_DATA_TYPE_UINT64,
+                3u,
+                reinterpret_cast<void*>(args_host[0]),
+                in_dims,
+                in_strides,
+                box_dims,
+                elem_strides,
+                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                CU_TENSOR_MAP_SWIZZLE_NONE,
+                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+
+            if (tmap_res == CUDA_SUCCESS && out_use_3d) {
+                const cuuint64_t out_dims[3] = {D_u64, out_H_full, out_S_full};
+                const cuuint64_t out_strides[2] = {in_D_bytes, out_stride_s};
+                tmap_res = deep_jit::cuda::driver::lazy_cuTensorMapEncodeTiled(
+                    &out_tmap,
+                    CU_TENSOR_MAP_DATA_TYPE_UINT64,
+                    3u,
+                    reinterpret_cast<void*>(args_host[4]),
+                    out_dims,
+                    out_strides,
+                    box_dims,
+                    elem_strides,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE,
+                    CU_TENSOR_MAP_SWIZZLE_NONE,
+                    CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+
+            if (tmap_res == CUDA_SUCCESS) {
+                const int device_smem = pace::jit::get_device_smem_bytes();
+                constexpr int tma3d_self_stages = 2;
+                int tma3d_stages = 0;
+                int smem_bytes = 0;
+                for (int cand : {6, 5, 4, 2}) {
+                    const int need = 1024 + (2 * cand + tma3d_self_stages) * static_cast<int>(kTma3dChunkBytes);
+                    if (need <= device_smem) {
+                        tma3d_stages = cand;
+                        smem_bytes = need;
+                        break;
+                    }
+                }
+
+                if (tma3d_stages >= 2) {
+                    std::ostringstream tag;
+                    tag << "pace_sg_tma3d_nlr" << num_local_ranks
+                        << "_sd" << scatter_dim
+                        << "_o3d" << (out_use_3d ? 1 : 0)
+                        << "_s" << tma3d_stages;
+                    std::ostringstream src;
+                    src << "#define PACE_SG_TMA3D_NLR " << num_local_ranks << "\n"
+                        << "#define PACE_SG_TMA3D_SCATTER_DIM " << scatter_dim << "\n"
+                        << "#define PACE_SG_TMA3D_OUT_USE_3D " << (out_use_3d ? 1 : 0) << "\n"
+                        << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
+                        << "#define PACE_SG_TMA3D_SELF_STAGES " << tma3d_self_stages << "\n"
+                        << "#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n";
+
+                    const auto kernel = rt.compile(tag.str(), src.str());
+                    uint8_t* out_ptr = reinterpret_cast<uint8_t*>(args_host[4]);
+                    int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
+
+                    rt.launch(
+                        kernel,
+                        deep_jit::cuda::LaunchOptions{
+                            .stream = static_cast<CUstream>(stream),
+                            .num_smem_bytes = smem_bytes,
+                            .grid_dim = dim3(static_cast<unsigned>(num_sms), 1, 1),
+                            .block_dim = dim3(192u, 1, 1),
+                        },
+                        in_tmap,
+                        out_tmap,
+                        out_ptr,
+                        static_cast<size_t>(S_chunk),
+                        static_cast<size_t>(H_chunk),
+                        box_H,
+                        box_S,
+                        tile_row_bytes,
+                        tile_bytes,
+                        gin_buffer,
+                        p2p_ptrs_dev,
+                        gmem_barrier,
+                        nvl_ring,
+                        rdma_ring,
+                        rdma_unroll,
+                        rank);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 1: TMA 1D Single-Node Kernel (fallback when D_bytes > 2048 B, dense)
     // ------------------------------------------------------------------------
     if (backend == pace::jit::KernelBackend::TMA &&
         is_single_node &&
@@ -1633,7 +1832,8 @@ void scattergather_kernel_func(
             << "_fl" << flat_mode
             << "_uv" << (p2p_unified_view ? 1 : 0)
             << "_lz" << (p2p_log_z ? 1 : 0)
-            << "_sd" << scatter_dim;
+            << "_sd" << scatter_dim
+            << "_gsh" << (any_general_strided_h ? 1 : 0);
 
         std::ostringstream src;
         src << "#define PACE_SG_NLR " << num_local_ranks << "\n"
@@ -1644,6 +1844,7 @@ void scattergather_kernel_func(
             << "#define PACE_SG_UNIFIED_VIEW " << (p2p_unified_view ? 1 : 0) << "\n"
             << "#define PACE_SG_LOG_Z " << (p2p_log_z ? 1 : 0) << "\n"
             << "#define PACE_SG_SCATTER_DIM " << scatter_dim << "\n"
+            << "#define PACE_SG_GENERAL_STRIDED_H " << (any_general_strided_h ? 1 : 0) << "\n"
             << "#include <pace_jit/sg/sg_thread_p2p_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag.str(), src.str());
@@ -1671,7 +1872,8 @@ void scattergather_kernel_func(
             rank,
             num_ranks,
             dev_comm,
-            scatter_dim);
+            scatter_dim,
+            in_D_bytes);
         return;
     }
 
@@ -1698,7 +1900,8 @@ void scattergather_kernel_func(
         << "_f8_" << (f8_aligned ? 1 : 0)
         << "_fl" << flat_mode
         << "_lz" << (mn_log_z ? 1 : 0)
-        << "_sd" << scatter_dim;
+        << "_sd" << scatter_dim
+        << "_gsh" << (any_general_strided_h ? 1 : 0);
 
     std::ostringstream src;
     src << "#define PACE_SG_F8 " << (f8_aligned ? 1 : 0) << "\n"
@@ -1706,6 +1909,7 @@ void scattergather_kernel_func(
         << "#define PACE_SG_FLAT " << flat_mode << "\n"
         << "#define PACE_SG_LOG_Z " << (mn_log_z ? 1 : 0) << "\n"
         << "#define PACE_SG_SCATTER_DIM " << scatter_dim << "\n"
+        << "#define PACE_SG_GENERAL_STRIDED_H " << (any_general_strided_h ? 1 : 0) << "\n"
         << "#define PACE_SG_UNROLL_FACTOR 2\n"
         << "#include <pace_jit/sg/sg_thread_multinode_kernel.cuh>\n";
 
@@ -1738,7 +1942,8 @@ void scattergather_kernel_func(
         c1_warps,
         cord_warps,
         c_warps,
-        scatter_dim);
+        scatter_dim,
+        in_D_bytes);
 }
 
 }  // namespace pace

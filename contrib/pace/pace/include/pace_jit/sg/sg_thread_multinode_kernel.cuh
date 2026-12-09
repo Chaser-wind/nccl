@@ -24,6 +24,9 @@
 #ifndef PACE_SG_LOG_Z
 #define PACE_SG_LOG_Z 0
 #endif
+#ifndef PACE_SG_GENERAL_STRIDED_H
+#define PACE_SG_GENERAL_STRIDED_H 0
+#endif
 
 namespace pace_sg_mn {
 
@@ -33,6 +36,7 @@ constexpr int kFlat = PACE_SG_FLAT;
 constexpr int kScatterDim = PACE_SG_SCATTER_DIM;
 constexpr int kUnrollFactor = PACE_SG_UNROLL_FACTOR;
 constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);
+constexpr bool kGeneralStridedH = (PACE_SG_GENERAL_STRIDED_H != 0);
 
 }  // namespace pace_sg_mn
 
@@ -56,7 +60,8 @@ pace_sg_thread_multinode_kernel(
     const int c1_warps,
     const int cord_warps,
     const int c_warps,
-    const int scatter_dim) {
+    const int scatter_dim,
+    const uint64_t d_bytes) {
     using namespace pace_sg;
     using namespace pace_sg_mn;
 
@@ -247,16 +252,16 @@ pace_sg_thread_multinode_kernel(
                     const auto dst_rank = _p * num_local_ranks + local_rank_;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
-                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0;
+                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0, ciHStride = 0;
                     auto ld_func = [&](const int& f4idx) {
-                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4>(
+                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                             nargs, cached_args, prefix_f4, tensor_f4, dst_rank, num_ranks, f4idx,
-                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                     };
                     auto f8_ld_func = [&](const int& f8idx) {
-                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8>(
+                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8, kGeneralStridedH>(
                             nargs, cached_args, prefix_f4, tensor_f4, dst_rank, num_ranks, f8idx * 2,
-                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                     };
                     if (dst_rank == rank) {
                         int out_tidx = -1, out_cbound = -1, out_lb = 0;

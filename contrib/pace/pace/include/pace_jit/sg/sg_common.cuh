@@ -54,7 +54,37 @@ __device__ __forceinline__ uint64_t sg_strided_s0g1_offset(
     return row * row_stride + off % row_bytes;
 }
 
-template <bool kFlat = false, bool kLogZ = false, int kScatterDim = -1, typename T = float4>
+template <int kScatterDim = -1>
+__device__ __forceinline__ uint64_t sg_general_3d_offset(
+    const uint64_t dst_rank,
+    const uint64_t in_Z,
+    const uint64_t out_Z,
+    const uint64_t local_byte,
+    const uint64_t stride_s_bytes,
+    const uint64_t stride_h_bytes,
+    const uint64_t d_bytes,
+    const int scatter_dim) {
+    const int sdim = (kScatterDim >= 0) ? kScatterDim : scatter_dim;
+    uint64_t s, h, d_byte;
+    if (sdim == 0) {
+        const uint64_t s_sub = in_Z / out_Z;
+        const uint64_t s_local = local_byte / out_Z;
+        const uint64_t rem_hd = local_byte - s_local * out_Z;
+        s = dst_rank * s_sub + s_local;
+        h = rem_hd / d_bytes;
+        d_byte = rem_hd - h * d_bytes;
+    } else {
+        const uint64_t h_sub = in_Z / d_bytes;
+        s = local_byte / in_Z;
+        const uint64_t rem_hd = local_byte - s * in_Z;
+        const uint64_t h_local = rem_hd / d_bytes;
+        h = dst_rank * h_sub + h_local;
+        d_byte = rem_hd - h_local * d_bytes;
+    }
+    return s * stride_s_bytes + h * stride_h_bytes + d_byte;
+}
+
+template <bool kFlat = false, bool kLogZ = false, int kScatterDim = -1, typename T = float4, bool kGeneralStridedH = false>
 __device__ __forceinline__ T sg_unified_ld(
     const size_t& nargs,
     const uint64_t* cached_args,
@@ -72,7 +102,9 @@ __device__ __forceinline__ T sg_unified_ld(
     uint64_t& cache_ptr,
     uint64_t& cache_row_stride,
     uint64_t& cache_row_bytes,
-    const int scatter_dim) {
+    const int scatter_dim,
+    uint64_t& cache_h_stride,
+    const uint64_t d_bytes) {
     (void)tensor_f4;
     if (t == -1) {
         t = nargs == 1 ? 0 : bound<false>(prefix_f4, static_cast<int>(nargs), f4idx) + 1;
@@ -86,6 +118,9 @@ __device__ __forceinline__ T sg_unified_ld(
         cache_ptr = cached_args[t * 8];
         cache_row_stride = cached_args[t * 8 + 2];
         cache_row_bytes = cached_args[t * 8 + 7];
+        if constexpr (kGeneralStridedH) {
+            cache_h_stride = cached_args[t * 8 + 6];
+        }
     } else {
         while (f4idx >= cache_bound) {
             t += 1;
@@ -99,12 +134,22 @@ __device__ __forceinline__ T sg_unified_ld(
             cache_ptr = cached_args[t * 8];
             cache_row_stride = cached_args[t * 8 + 2];
             cache_row_bytes = cached_args[t * 8 + 7];
+            if constexpr (kGeneralStridedH) {
+                cache_h_stride = cached_args[t * 8 + 6];
+            }
         }
     }
     const int sdim = (kScatterDim >= 0) ? kScatterDim : scatter_dim;
     const int local_f4 = f4idx - cache_lowerbound;
     const float4* f4_base;
-    if constexpr (kFlat) {
+    if constexpr (kGeneralStridedH) {
+        const uint64_t local_byte = static_cast<uint64_t>(local_f4) * sizeof(float4);
+        f4_base = reinterpret_cast<const float4*>(cache_ptr) +
+                  sg_general_3d_offset<kScatterDim>(
+                      dst_rank, cache_Z, cache_row_bytes, local_byte,
+                      cache_row_stride, cache_h_stride, d_bytes, scatter_dim) /
+                      sizeof(float4);
+    } else if constexpr (kFlat) {
         if (sdim == 0 && cache_row_stride != cache_row_bytes) {
             const uint64_t local_byte = static_cast<uint64_t>(local_f4) * sizeof(float4);
             f4_base = reinterpret_cast<const float4*>(cache_ptr) +
@@ -211,7 +256,7 @@ __device__ __forceinline__ void sg_unified_st(
     }
 }
 
-template <bool kFlat = false, bool kLogZ = false, int kScatterDim = -1, typename T = float4>
+template <bool kFlat = false, bool kLogZ = false, int kScatterDim = -1, typename T = float4, bool kGeneralStridedH = false>
 __device__ __forceinline__ T sg_direct_ld(
     const uint64_t cache_ptr,
     const uint64_t cache_Z,
@@ -223,12 +268,21 @@ __device__ __forceinline__ T sg_direct_ld(
     const int& f4idx,
     const uint64_t row_stride,
     const uint64_t row_bytes,
-    const int scatter_dim) {
+    const int scatter_dim,
+    const uint64_t h_stride = 0,
+    const uint64_t d_bytes = 0) {
     (void)num_ranks;
     const int sdim = (kScatterDim >= 0) ? kScatterDim : scatter_dim;
     const int local_f4 = f4idx - tensor_lb;
     const float4* f4_base;
-    if constexpr (kFlat) {
+    if constexpr (kGeneralStridedH) {
+        const uint64_t local_byte = static_cast<uint64_t>(local_f4) * sizeof(float4);
+        f4_base = reinterpret_cast<const float4*>(cache_ptr) +
+                  sg_general_3d_offset<kScatterDim>(
+                      dst_rank, cache_Z, row_bytes, local_byte,
+                      row_stride, h_stride, d_bytes, scatter_dim) /
+                      sizeof(float4);
+    } else if constexpr (kFlat) {
         if (sdim == 0 && row_stride != row_bytes) {
             const uint64_t local_byte = static_cast<uint64_t>(local_f4) * sizeof(float4);
             f4_base = reinterpret_cast<const float4*>(cache_ptr) +

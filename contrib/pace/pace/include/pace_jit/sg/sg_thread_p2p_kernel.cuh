@@ -30,6 +30,9 @@
 #ifndef PACE_SG_SCATTER_DIM
 #define PACE_SG_SCATTER_DIM 0
 #endif
+#ifndef PACE_SG_GENERAL_STRIDED_H
+#define PACE_SG_GENERAL_STRIDED_H 0
+#endif
 
 namespace pace_sg_p2p {
 
@@ -42,6 +45,7 @@ constexpr int kFlat = PACE_SG_FLAT;
 constexpr bool kUnifiedView = (PACE_SG_UNIFIED_VIEW != 0);
 constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);
 constexpr int kScatterDim = PACE_SG_SCATTER_DIM;
+constexpr bool kGeneralStridedH = (PACE_SG_GENERAL_STRIDED_H != 0);
 
 static_assert(kNlr >= 2 && kNlr <= 8, "PACE_SG_NLR must be in [2, 8]");
 static_assert(kWP >= 1 && kWP <= 16, "PACE_SG_WP must be in [1, 16]");
@@ -66,7 +70,8 @@ pace_sg_thread_p2p_kernel(
     int rank,
     int num_ranks,
     ncclDevComm dev_comm,
-    const int scatter_dim) {
+    const int scatter_dim,
+    const uint64_t d_bytes) {
     using namespace pace_sg;
     using namespace pace_sg_p2p;
     (void)gin_win;
@@ -214,11 +219,11 @@ pace_sg_thread_p2p_kernel(
                     const auto nfloat4 = (slot_idx < unrolled_times) ? slot_f4 : tailf4;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
-                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0;
+                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0, ciHStride = 0;
                     auto ld_func = [&](const int& f4idx) {
-                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4>(
+                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                             nargs, cached_args, prefix_f4, tensor_f4, rank, num_ranks, f4idx,
-                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                     };
                     int out_tidx = -1, out_cbound = -1, out_lb = 0;
                     uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
@@ -229,9 +234,9 @@ pace_sg_thread_p2p_kernel(
                     };
                     if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
                         auto f8_ld_func = [&](const int& f8idx) {
-                            return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8>(
+                            return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8, kGeneralStridedH>(
                                 nargs, cached_args, prefix_f4, tensor_f4, rank, num_ranks, f8idx * 2,
-                                tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                                tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                         };
                         auto f8_st_func = [&](const int& f8idx, const float8& value) {
                             sg_unified_st<kDstFlat, kLogZ, float8>(
@@ -255,6 +260,7 @@ pace_sg_thread_p2p_kernel(
                     const uint64_t t_src_Z_log2 = static_cast<uint64_t>(__ffsll(t_src_Z) - 1);
                     const uint64_t t_src_Z_mask = t_src_Z - 1;
                     const uint64_t t_src_stride = cached_args[t * 8 + 2];
+                    const uint64_t t_src_h_stride = cached_args[t * 8 + 6];
                     const uint64_t t_src_row_bytes = cached_args[t * 8 + 7];
                     const uint64_t t_dst_ptr = cached_args[t * 8 + 4];
                     const uint64_t t_dst_Z = cached_args[t * 8 + 7];
@@ -264,9 +270,9 @@ pace_sg_thread_p2p_kernel(
                         const auto f4start = t_sm_start + j * slot_f4;
                         const auto nfloat4 = (slot_f4 < t_sm_end - f4start) ? slot_f4 : (t_sm_end - f4start);
                         auto ld_func = [&](const int& f4idx) {
-                            return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4>(
+                            return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                                 t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, rank, num_ranks, f4idx,
-                                t_src_stride, t_src_row_bytes, scatter_dim);
+                                t_src_stride, t_src_row_bytes, scatter_dim, t_src_h_stride, d_bytes);
                         };
                         auto st_func = [&](const int& f4idx, const float4& value) {
                             sg_direct_st<kDstFlat, kLogZ, float4>(
@@ -274,9 +280,9 @@ pace_sg_thread_p2p_kernel(
                         };
                         if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
                             auto f8_ld_func = [&](const int& f8idx) {
-                                return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float8>(
+                                return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float8, kGeneralStridedH>(
                                     t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, rank, num_ranks, f8idx * 2,
-                                    t_src_stride, t_src_row_bytes, scatter_dim);
+                                    t_src_stride, t_src_row_bytes, scatter_dim, t_src_h_stride, d_bytes);
                             };
                             auto f8_st_func = [&](const int& f8idx, const float8& value) {
                                 sg_direct_st<kDstFlat, kLogZ, float8>(
@@ -312,18 +318,18 @@ pace_sg_thread_p2p_kernel(
                     const auto nfloat4 = (slot_idx < unrolled_times) ? slot_f4 : tailf4;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
-                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0;
+                    uint64_t ciptr = 0, ciStride = 0, ciBytes = 0, ciHStride = 0;
                     auto ld_func = [&](const int& f4idx) {
-                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4>(
+                        return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                             nargs, cached_args, prefix_f4, tensor_f4, dst_rank, num_ranks, f4idx,
-                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                            tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                     };
                     auto st_ptr = peer_send_st_ptr(gslot, dst_rank);
                     if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
                         auto f8_ld_func = [&](const int& f8idx) {
-                            return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8>(
+                            return sg_unified_ld<kSrcFlat, kLogZ, kScatterDim, float8, kGeneralStridedH>(
                                 nargs, cached_args, prefix_f4, tensor_f4, dst_rank, num_ranks, f8idx * 2,
-                                tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim);
+                                tidx, cbound, clowerbound, ciZ, ciZ_log2, ciZ_mask, ciptr, ciStride, ciBytes, scatter_dim, ciHStride, d_bytes);
                         };
                         UNROLLED_GROUP_COPY(kUnroll, subgroup_tid, subgroup_size, nfloat4 / 2, reinterpret_cast<float8*>(st_ptr), f4start / 2, f8_ld_func, st_na_global);
                     } else {
@@ -347,6 +353,7 @@ pace_sg_thread_p2p_kernel(
                     const uint64_t t_src_Z_log2 = static_cast<uint64_t>(__ffsll(t_src_Z) - 1);
                     const uint64_t t_src_Z_mask = t_src_Z - 1;
                     const uint64_t t_src_stride = cached_args[t * 8 + 2];
+                    const uint64_t t_src_h_stride = cached_args[t * 8 + 6];
                     const uint64_t t_src_row_bytes = cached_args[t * 8 + 7];
                     for (int j = 0; j < t_nslots; ++j, ++slot_idx_global) {
                         const size_t gslot = gstart_id + slot_idx_global;
@@ -367,16 +374,16 @@ pace_sg_thread_p2p_kernel(
                         const auto f4start = t_sm_start + j * slot_f4;
                         const auto nfloat4 = (slot_f4 < t_sm_end - f4start) ? slot_f4 : (t_sm_end - f4start);
                         auto ld_func = [&](const int& f4idx) {
-                            return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4>(
+                            return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                                 t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, dst_rank, num_ranks, f4idx,
-                                t_src_stride, t_src_row_bytes, scatter_dim);
+                                t_src_stride, t_src_row_bytes, scatter_dim, t_src_h_stride, d_bytes);
                         };
                         auto st_ptr = peer_send_st_ptr(gslot, dst_rank);
                         if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
                             auto f8_ld_func = [&](const int& f8idx) {
-                                return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float8>(
+                                return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float8, kGeneralStridedH>(
                                     t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, dst_rank, num_ranks, f8idx * 2,
-                                    t_src_stride, t_src_row_bytes, scatter_dim);
+                                    t_src_stride, t_src_row_bytes, scatter_dim, t_src_h_stride, d_bytes);
                             };
                             UNROLLED_GROUP_COPY(kUnroll, subgroup_tid, subgroup_size, nfloat4 / 2, reinterpret_cast<float8*>(st_ptr), f4start / 2, f8_ld_func, st_na_global);
                         } else {

@@ -164,12 +164,29 @@ class AGZeroSMConfig:
 
 
 @dataclass
+class SGZeroSMConfig:
+    """Knobs for the 0-SM (``num_sms == 0``) Scatter-Gather path."""
+
+    use_graph: bool = False
+    force_graph_capture: bool = False
+    min_graph_nodes: int = 32
+    d2d_over_p2p: bool = False
+
+
+_KERNEL_BACKEND_CODES = {
+    "auto": 0,
+    "tma": 1,
+    "thread": 2,
+}
+
+
+@dataclass
 class CommConfig:
     """Tuning knobs shared by all four collectives (one dataclass, no subclasses).
 
     Fields not relevant to a given collective are ignored by it (e.g.
-    ``ag_zero_sm`` is AG-only, ``use_wg`` is RS-only). SG always uses the
-    data-ring."""
+    ``ag_zero_sm`` is AG-only, ``sg_zero_sm`` is SG-only, ``use_wg`` is
+    RS-only). SG always uses the data-ring."""
 
     slot_unroll: int = 16
     nvl_ring_size: int = 4
@@ -180,6 +197,25 @@ class CommConfig:
     # Hint for reduce-scatter to use warp-group primitives, which can be more
     # efficient for small messages.
     use_wg: bool = False
+    # SG-only: 0-SM (num_sms == 0) knobs (CUDA-graph mode, d2d_over_p2p).
+    sg_zero_sm: SGZeroSMConfig = field(default_factory=SGZeroSMConfig)
+    # Kernel data-movement backend: "auto", "tma", or "thread".
+    kernel_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.kernel_backend not in _KERNEL_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid kernel_backend={self.kernel_backend!r}; "
+                f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
+            )
+
+    def kernel_backend_code(self) -> int:
+        if self.kernel_backend not in _KERNEL_BACKEND_CODES:
+            raise ValueError(
+                f"Invalid kernel_backend={self.kernel_backend!r}; "
+                f"expected one of {tuple(_KERNEL_BACKEND_CODES)}"
+            )
+        return _KERNEL_BACKEND_CODES[self.kernel_backend]
 
 
 class BaseComm:

@@ -4,7 +4,7 @@ import setuptools
 import importlib
 
 from pathlib import Path
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension, is_ninja_available
 import ctypes
 
 
@@ -74,9 +74,9 @@ def get_extension_gin_cpp():
         raise Exception(f'requested nccl library (at {nccl_so_path}) version is '
                         f'{major}.{minor}.{patch}, while pace requires >= 2.30')
 
-    cxx_flags = ['-O3', '-Wno-deprecated-declarations', '-Wno-unused-variable',
+    cxx_flags = ['-std=c++20', '-O3', '-Wno-deprecated-declarations', '-Wno-unused-variable',
                  '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes']
-    nvcc_flags = ['-O3', '-Xcompiler', '-O3']
+    nvcc_flags = ['-std=c++20', '-O3', '-Xcompiler', '-O3']
     if os.environ.get('PACE_KERNEL_DEBUG', None) in ['1', 'true', 'True']:  # default off
         nvcc_flags.extend(['-lineinfo', '-Xptxas=-warn-spills'])
     if os.environ.get('PACE_TIMEOUT_DEBUG', '1') not in ['0', 'false', 'False']:  # default on
@@ -84,22 +84,41 @@ def get_extension_gin_cpp():
         cxx_flags.extend(['-DPACE_TIMEOUT_DEBUG'])
     if os.environ.get('PACE_FAST_DEBUG', None) in ['1', 'true', 'True']:  # default off
         nvcc_flags.extend(['-DPACE_FAST_DEBUG'])
+        cxx_flags.extend(['-DPACE_FAST_DEBUG'])
+
+    build_nccl_include_dir = nccl_header_dir
+    if build_nccl_include_dir is None:
+        for cand in ['/usr/include', '/usr/local/include']:
+            if os.path.exists(os.path.join(cand, 'nccl.h')):
+                build_nccl_include_dir = cand
+                break
+        if build_nccl_include_dir is None:
+            build_nccl_include_dir = '/usr/include'
+    build_nccl_include_dir = os.path.abspath(build_nccl_include_dir)
+    if is_ninja_available():
+        cxx_flags.append(f'-DPACE_BUILD_NCCL_INCLUDE_DIR=\\"{build_nccl_include_dir}\\"')
+    else:
+        cxx_flags.append(f'-DPACE_BUILD_NCCL_INCLUDE_DIR="{build_nccl_include_dir}"')
 
     sources = [
         'csrc/bindings.cpp',
+        'csrc/jit/pace_jit.cpp',
         'csrc/services/event.cpp',
         'csrc/runtime/commoncomm.cpp',
         'csrc/services/nccl_comm_cache.cpp',
         'csrc/collective/sg/sgcomm.cpp',
         'csrc/collective/rs/rscomm.cpp',
         'csrc/collective/ag/agcomm.cpp',
-        'csrc/device/sync.cu',
+        'csrc/device/sync.cpp',
         'csrc/collective/rs/rs.cu',
         'csrc/collective/ag/ag_zero_sm.cu',
         'csrc/collective/ag/ag_ring.cu',
         'csrc/collective/sg/sg.cu',
     ]
-    include_dirs = [os.path.abspath('csrc')]  # absolute so root-relative includes resolve regardless of ninja cwd
+    include_dirs = [
+        os.path.abspath('csrc'),  # absolute so root-relative includes resolve regardless of ninja cwd
+        os.path.abspath('csrc/third_party/deep_jit/include'),
+    ]
 
     # ---- Per-instantiation split for sg's scattergather_kernel_p2p ----
     # sg.cu's __global__ kernel template scattergather_kernel_p2p is
@@ -218,6 +237,9 @@ if __name__ == '__main__':
         packages=setuptools.find_packages(
             include=['pace', 'pace.sg', 'pace.rs', 'pace.ag']
         ),
+        package_data={
+            'pace': ['include/pace_jit/*.cuh', 'include/pace_jit/*/*.cuh'],
+        },
         ext_modules=[
             get_extension_gin_cpp(),
         ],

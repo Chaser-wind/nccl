@@ -34,7 +34,7 @@ class AGComm(BaseComm):
         return pace_cpp.AGComm(
             self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, ring, ring,
             c.num_sms, z.use_ring, z.use_graph, z.force_graph_capture, z.min_graph_nodes,
-            topo_key, z.d2d_over_p2p,
+            topo_key, z.d2d_over_p2p, c.kernel_backend_code(),
         )
 
     @staticmethod

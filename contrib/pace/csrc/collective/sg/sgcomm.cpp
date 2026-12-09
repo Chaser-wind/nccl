@@ -42,9 +42,9 @@
 
 namespace pace {
 
-SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key)) {
+SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
-    comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms]() {
+    comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         // R = max(nvl_ring, rdma_ring) is the actual ring depth used by the
         // push-based SG p2p protocol (slot % R). The send_area must be sized
@@ -56,6 +56,9 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         const size_t send_area = batch_slot_bytes * R * num_nodes;
         const size_t recv_area = (num_nodes == 1) ? 0 : batch_slot_bytes * R * num_nodes;
         comm.buffer.buffer_bytes = send_area + recv_area;
+        if (num_sms == 0 && d2d_over_p2p && comm.topo.nvl_local_ranks > 1) {
+            comm.buffer.scratch_bytes = slot_bytes;
+        }
         comm.transport.gin_sigs = num_nodes * 2 * std::max(1, num_sms);
         comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
     };

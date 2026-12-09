@@ -23,7 +23,11 @@ class RSComm(BaseComm):
 
     def _build_runtime(self, topo_key):
         c = self.config
-        return pace_cpp.RSComm(self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, c.nvl_ring_size, c.rdma_ring_size, c.num_sms, c.use_wg, topo_key)
+        return pace_cpp.RSComm(
+            self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll,
+            c.nvl_ring_size, c.rdma_ring_size, c.num_sms, c.use_wg, topo_key,
+            c.kernel_backend_code(),
+        )
 
     @staticmethod
     def get_recommended_config(num_local_ranks: int, num_ranks: int) -> CommConfig:

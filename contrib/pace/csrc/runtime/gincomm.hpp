@@ -86,6 +86,7 @@ struct LaunchContext {
     // arrival region occupies sig slots [arrival_sig_base, arrival_sig_base +
     // num_ranks). Zero (and unused) when the build flag is not set.
     int arrival_sig_base = 0;
+    int kernel_backend = 0;
     LaunchContext();  // grabs the four launch streams from the pool
 };
 
@@ -96,7 +97,7 @@ public:
     CommBuffer buffer;
     LaunchContext launch;
 
-    Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args = true);
+    Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args = true, int kernel_backend = 0);
 
     // Set by each *Comm (AG/RS/SG/EP) ctor; called by Connect() AFTER the
     // NCCL query has set the authoritative topo.nvl_local_ranks (and
@@ -136,7 +137,7 @@ class RSComm {
     std::mutex lock;
 public:
     Comm comm;
-    RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key);
+    RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend = 0);
 
     int out_numel_alignment() const;
 
@@ -152,7 +153,13 @@ class SGComm {
     std::mutex lock;
 public:
     Comm comm;
-    SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key);
+    bool use_graph = false;
+    bool force_graph_capture = false;
+    int min_graph_nodes = 32;
+    bool d2d_over_p2p = false;
+
+    SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key,
+           bool use_graph = false, bool force_graph_capture = false, int min_graph_nodes = 32, bool d2d_over_p2p = false, int kernel_backend = 0);
     ~SGComm();
 
     bool is_ring_mode() const { return ring_mode; };
@@ -188,7 +195,7 @@ public:
     // launch streams.
     std::mutex lock;
 
-    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false);
+    AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_ring, bool use_graph, bool force_graph_capture, int min_graph_nodes, std::vector<int> topo_key, bool d2d_over_p2p = false, int kernel_backend = 0);
     ~AGComm();
 
     std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping);

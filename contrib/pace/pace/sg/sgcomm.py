@@ -21,7 +21,13 @@ class SGComm(BaseComm):
 
     def _build_runtime(self, topo_key):
         c = self.config
-        return pace_cpp.SGComm(self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll, c.nvl_ring_size, c.rdma_ring_size, c.num_sms, topo_key)
+        z = c.sg_zero_sm
+        return pace_cpp.SGComm(
+            self.rank, self.num_ranks, self.num_local_ranks, c.slot_unroll,
+            c.nvl_ring_size, c.rdma_ring_size, c.num_sms, topo_key,
+            z.use_graph, z.force_graph_capture, z.min_graph_nodes, z.d2d_over_p2p,
+            c.kernel_backend_code(),
+        )
 
     @staticmethod
     def get_recommended_config(num_local_ranks: int, num_ranks: int) -> CommConfig:

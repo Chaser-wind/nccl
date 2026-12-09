@@ -79,7 +79,7 @@ LaunchContext::LaunchContext()
       c2_stream(at::cuda::getStreamFromPool(true)),
       c3_stream(at::cuda::getStreamFromPool(true)) {}
 
-Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args) {
+Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool marshals_args, int kernel_backend) {
     // Topology / launch scalars (the remaining fields keep their in-struct
     // defaults: round_n=0, active=false, use_ipc_path=false,
     // buffer_bytes/gin_sigs/gin_qps/send_slots=0 — the latter
@@ -97,6 +97,7 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
     launch.rdma_ring = rdma_ring;
     launch.num_sms = num_sms;
     launch.marshals_args = marshals_args;
+    launch.kernel_backend = kernel_backend;
     CUDACHECK(cudaGetDevice(&topo.cuda_device_id));
     if (!marshals_args) {
         // EP drives kernels directly; no batched-memop arg marshaling.

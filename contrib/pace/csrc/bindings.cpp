@@ -133,6 +133,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_property_readonly("nccl_lsa_team_size", &pace::PPComm::nccl_lsa_team_size)
         .def_property_readonly("slot_bytes", &pace::PPComm::slot_bytes)
         .def_property_readonly("ring_size", &pace::PPComm::ring_size)
+        .def_property_readonly("inter_ring_size", &pace::PPComm::inter_ring_size)
+        .def_property_readonly("intra_buffer_bytes", &pace::PPComm::intra_buffer_bytes)
+        .def_property_readonly("inter_buffer_bytes", &pace::PPComm::inter_buffer_bytes)
         .def("send", &pace::PPComm::Send,
              pybind11::arg("tensor"), pybind11::arg("dst"),
              pybind11::arg("stream_ptr") = 0, pybind11::arg("async_op") = false,

@@ -50,6 +50,7 @@ TensorCollection = Optional[
 
 
 _PACK_ALIGN_BYTES = 16
+_SLOT_UNIT_BYTES = 16 * 1024  # Matches C++ kSlotUnitBytes = sizeof(int4) * 1024
 
 
 def _align_up(n: int, align: int = _PACK_ALIGN_BYTES) -> int:
@@ -122,9 +123,23 @@ def _normalize_tensor_map(
 class PPComm(BaseComm):
     """Pipeline Parallelism & RL Weight Resharding P2P communicator.
 
-    Uses a 0-SM pipelined Copy-Engine ring buffer with `cuStreamBatchMemOp`
-    signal/ack synchronization for intra-P2P-domain transfers and NCCL P2P
-    (with an extensible hook for Host IB Verbs) for inter-domain transfers.
+    Uses self-managed send/recv ring buffers with 0-SM pipelined Copy-Engine
+    transfers (`cuStreamBatchMemOp` signal/ack) for intra-P2P-domain peers and
+    one-sided IB Verbs (`RDMA_WRITE` + `RDMA_ATOMIC_FETCH_ADD`) for inter-domain
+    peers. Never calls `ncclSend`/`ncclRecv`.
+
+    When a tensor (or cumulative un-received sends) fits within the per-peer
+    ring buffer capacity (`intra_buffer_bytes` / `inter_buffer_bytes`),
+    `pp.send()` is genuinely one-sided and completes immediately without waiting
+    for the destination rank to post `pp.recv()`.
+
+    Args:
+        group: PyTorch distributed ProcessGroup.
+        num_local_ranks: Local ranks per physical node.
+        config: Optional `CommConfig`.
+        has_nccl_comm: Retained for backwards compatibility. Note that `PPComm`
+            never uses `ncclSend`/`ncclRecv`; NCCL is only used at init time
+            for LSA discovery and QP/MR metadata exchange.
     """
 
     def __init__(
@@ -161,14 +176,35 @@ class PPComm(BaseComm):
         )
 
     @staticmethod
-    def get_recommended_config(num_local_ranks: int, num_ranks: int) -> CommConfig:
-        """Return recommended 0-SM ring-buffer configuration for `PPComm`."""
+    def get_recommended_config(
+        num_local_ranks: int,
+        num_ranks: int,
+        min_buffer_bytes: int = 0,
+    ) -> CommConfig:
+        """Return recommended 0-SM ring-buffer configuration for `PPComm`.
+
+        If `min_buffer_bytes > 0`, chooses `slot_unroll`, `nvl_ring_size`, and
+        `rdma_ring_size` so that per-peer one-sided buffer capacity
+        (`ring_size * slot_unroll * 16 KiB`) is at least `min_buffer_bytes`.
+        """
         del num_ranks
+        if isinstance(min_buffer_bytes, bool) or not isinstance(min_buffer_bytes, int) or min_buffer_bytes < 0:
+            raise ValueError(
+                f"Invalid min_buffer_bytes={min_buffer_bytes!r}; expected integer >= 0"
+            )
         slot_unroll = 64 if num_local_ranks > 8 else 128
+        ring_size = 4
+        if min_buffer_bytes > ring_size * slot_unroll * _SLOT_UNIT_BYTES:
+            target_slot_bytes = (min_buffer_bytes + 3) // 4
+            needed_unroll = (target_slot_bytes + _SLOT_UNIT_BYTES - 1) // _SLOT_UNIT_BYTES
+            needed_unroll = ((needed_unroll + 15) // 16) * 16
+            slot_unroll = min(max(slot_unroll, needed_unroll), 512)
+            slot_bytes = slot_unroll * _SLOT_UNIT_BYTES
+            ring_size = max(4, (min_buffer_bytes + slot_bytes - 1) // slot_bytes)
         return CommConfig(
             slot_unroll=slot_unroll,
-            nvl_ring_size=4,
-            rdma_ring_size=4,
+            nvl_ring_size=ring_size,
+            rdma_ring_size=ring_size,
             num_sms=0,
         )
 
@@ -195,6 +231,20 @@ class PPComm(BaseComm):
     @property
     def ring_size(self) -> int:
         return int(self.runtime.ring_size)
+
+    @property
+    def inter_ring_size(self) -> int:
+        return int(self.runtime.inter_ring_size)
+
+    @property
+    def intra_buffer_bytes(self) -> int:
+        """Per-peer one-sided intra-domain recv ring capacity in bytes."""
+        return int(self.runtime.intra_buffer_bytes)
+
+    @property
+    def inter_buffer_bytes(self) -> int:
+        """Per-peer one-sided inter-domain recv ring capacity in bytes."""
+        return int(self.runtime.inter_buffer_bytes)
 
     def is_p2p_peer(self, peer_rank: int) -> bool:
         """Return True if `peer_rank` is in this rank's intra-domain NVLink/P2P scope."""
@@ -253,6 +303,22 @@ class PPComm(BaseComm):
         assert evt is not None
         return evt
 
+    def send_recv(
+        self,
+        send_tensor: torch.Tensor,
+        dst: int,
+        recv_tensor: torch.Tensor,
+        src: int,
+        stream: Optional[torch.cuda.Stream] = None,
+        async_op: bool = False,
+    ) -> Optional[EventOverlap]:
+        """Simultaneous bidirectional send to `dst` and recv from `src`."""
+        return self.batch_isend_irecv(
+            [P2POp("send", send_tensor, dst), P2POp("recv", recv_tensor, src)],
+            stream=stream,
+            async_op=async_op,
+        )
+
     def batch_isend_irecv(
         self,
         ops: Sequence[P2POp],
@@ -309,6 +375,8 @@ class PPComm(BaseComm):
             p2p_domain_size=self.p2p_domain_size,
             load_balance=load_balance,
         )
+
+    compile_reshard = plan_reshard
 
     def reshard(
         self,

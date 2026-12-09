@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <stdexcept>
 #include <utility>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <nccl.h>
 
+#include "runtime/ib_verbs_transport.hpp"
 #include "util/error.hpp"
 #include "util/math.hpp"
 
@@ -27,26 +30,34 @@ struct PeerOpState {
     size_t remaining = 0;
 };
 
-void emit_wait_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {
+void emit_wait_value_64(cudaStream_t stream, CUdeviceptr addr, uint64_t value) {
     CUstreamBatchMemOpParams param;
     std::memset(&param, 0, sizeof(param));
     param.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
     param.waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
-    param.waitValue.address = reinterpret_cast<CUdeviceptr>(addr);
+    param.waitValue.address = addr;
     param.waitValue.value64 = value;
     param.waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
     CUCHECK(cuStreamBatchMemOp(static_cast<CUstream>(stream), 1, &param, 0));
 }
 
-void emit_write_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {
+void emit_wait_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {
+    emit_wait_value_64(stream, reinterpret_cast<CUdeviceptr>(addr), value);
+}
+
+void emit_write_value_64(cudaStream_t stream, CUdeviceptr addr, uint64_t value) {
     CUstreamBatchMemOpParams param;
     std::memset(&param, 0, sizeof(param));
     param.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
     param.writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-    param.writeValue.address = reinterpret_cast<CUdeviceptr>(addr);
+    param.writeValue.address = addr;
     param.writeValue.value64 = value;
     param.writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
     CUCHECK(cuStreamBatchMemOp(static_cast<CUstream>(stream), 1, &param, 0));
+}
+
+void emit_write_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {
+    emit_write_value_64(stream, reinterpret_cast<CUdeviceptr>(addr), value);
 }
 
 void validate_p2p_tensor(const torch::Tensor& tensor) {
@@ -78,13 +89,14 @@ PPComm::PPComm(int rank,
            num_local_ranks,
            std::max(1, unroll),
            std::max(1, nvl_ring),
-           std::max(0, rdma_ring),
+           std::max(1, rdma_ring),
            /*num_sms=*/0,
            std::move(topo_key),
            /*marshals_args=*/false,
            /*kernel_backend=*/0,
            p2p_domain_size),
-      ring_size_(std::max(1, nvl_ring)),
+      intra_ring_(std::max(1, nvl_ring)),
+      inter_ring_(std::max(1, rdma_ring)),
       allow_nccl_comm_(has_nccl_comm) {
     if (device_id >= 0) {
         comm.topo.cuda_device_id = device_id;
@@ -94,12 +106,27 @@ PPComm::PPComm(int rank,
 
     comm.post_connect_fn = [this]() {
         const int nvl = comm.topo.nvl_local_ranks;
+        const int world = comm.topo.num_ranks;
         HOST_ASSERT(nvl > 0);
-        comm.buffer.buffer_bytes =
-            static_cast<size_t>(nvl) * static_cast<size_t>(ring_size_) * slot_bytes_;
+        HOST_ASSERT(world >= nvl && (world % nvl == 0));
+
+        num_inter_peers_ = world - nvl;
+        send_ring_depth_ = (num_inter_peers_ > 0) ? std::max(inter_ring_ * 2, 16) : 0;
+
+        const size_t intra_bytes =
+            static_cast<size_t>(nvl) * static_cast<size_t>(intra_ring_) * slot_bytes_;
+        const size_t inter_recv_bytes =
+            static_cast<size_t>(num_inter_peers_) * static_cast<size_t>(inter_ring_) * slot_bytes_;
+        const size_t inter_send_bytes =
+            static_cast<size_t>(send_ring_depth_) * slot_bytes_;
+
+        inter_recv_base_ = intra_bytes;
+        inter_send_base_ = inter_recv_base_ + inter_recv_bytes;
+        comm.buffer.buffer_bytes = intra_bytes + inter_recv_bytes + inter_send_bytes;
         comm.buffer.scratch_bytes = 0;
-        // PPComm does not use GIN device comms; inter-domain transfers use
-        // InterDomainBackend (NCCL P2P or registered IB Verbs backend).
+
+        // PPComm never creates GIN device comms; inter-domain P2P uses PACE's
+        // self-managed ring buffers + one-sided IbVerbsTransport.
         comm.transport.gin_sigs = 0;
         comm.transport.gin_qps = 0;
 
@@ -109,6 +136,9 @@ PPComm::PPComm(int rank,
 
         send_seq_.assign(static_cast<size_t>(nvl), 0);
         recv_seq_.assign(static_cast<size_t>(nvl), 0);
+        inter_send_seq_.assign(static_cast<size_t>(num_inter_peers_), 0);
+        inter_recv_seq_.assign(static_cast<size_t>(num_inter_peers_), 0);
+        local_send_cursor_ = 0;
     };
 }
 
@@ -118,7 +148,35 @@ PPComm::~PPComm() {
 
 int PPComm::Connect(pybind11::bytearray head_info) {
     const int rc = comm.Connect(std::move(head_info));
-    inter_backend_ = create_inter_domain_backend(comm, allow_nccl_comm_);
+    if (num_inter_peers_ > 0) {
+        PPInterConfig cfg;
+        cfg.my_rank = comm.topo.rank;
+        cfg.num_ranks = comm.topo.num_ranks;
+        cfg.nvl_local_ranks = comm.topo.nvl_local_ranks;
+        cfg.inter_ring = inter_ring_;
+        cfg.send_ring_depth = send_ring_depth_;
+        cfg.slot_bytes = slot_bytes_;
+        cfg.inter_recv_base = inter_recv_base_;
+        cfg.inter_send_base = inter_send_base_;
+        try {
+            auto setup = create_pp_ib_engine(comm, cfg);
+            CUDACHECK(cudaStreamCreateWithFlags(&inter_recv_stream_, cudaStreamNonBlocking));
+            inter_ib_transport_ = std::move(setup.transport);
+            inter_ib_engine_ = std::move(setup.engine);
+        } catch (...) {
+            if (inter_recv_stream_ != nullptr) {
+                cudaStreamDestroy(inter_recv_stream_);
+                inter_recv_stream_ = nullptr;
+            }
+            inter_ib_engine_.reset();
+            if (inter_ib_transport_) {
+                inter_ib_transport_->shutdown();
+                inter_ib_transport_.reset();
+            }
+            comm.Destroy();
+            throw;
+        }
+    }
     return rc;
 }
 
@@ -131,7 +189,40 @@ int PPComm::ConnectNccl(pybind11::bytearray head_info) {
 }
 
 void PPComm::Destroy() {
-    inter_backend_.reset();
+    if (inter_ib_engine_ || inter_ib_transport_ || inter_recv_stream_ != nullptr) {
+        if (comm.transport.active) {
+            CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
+            CUDACHECK(cudaStreamSynchronize(comm.launch.c1_stream.stream()));
+            CUDACHECK(cudaStreamSynchronize(comm.launch.c2_stream.stream()));
+            CUDACHECK(cudaStreamSynchronize(comm.launch.c3_stream.stream()));
+            if (inter_recv_stream_ != nullptr) {
+                CUDACHECK(cudaStreamSynchronize(inter_recv_stream_));
+            }
+        }
+        if (inter_ib_engine_) {
+            inter_ib_engine_->drain();
+        }
+        // Collective barrier before tearing down IB QPs/MRs so no peer has an
+        // in-flight one-sided RDMA Write or Atomic FA targeting our memory.
+        if (comm.transport.active && comm.transport.global_comm != nullptr) {
+            NCCLCHECK(ncclAllReduce(
+                nullptr, nullptr, 0, ncclFloat, ncclSum,
+                comm.transport.global_comm, comm.launch.kstream.stream()));
+            CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
+        }
+        if (inter_ib_engine_) {
+            inter_ib_engine_->stop();
+            inter_ib_engine_.reset();
+        }
+        if (inter_ib_transport_) {
+            inter_ib_transport_->shutdown();
+            inter_ib_transport_.reset();
+        }
+        if (inter_recv_stream_ != nullptr) {
+            CUDACHECK(cudaStreamDestroy(inter_recv_stream_));
+            inter_recv_stream_ = nullptr;
+        }
+    }
     comm.Destroy();
 }
 
@@ -141,17 +232,32 @@ bool PPComm::is_p2p_peer(int peer_rank) const {
 }
 
 std::string PPComm::inter_backend_name() const {
-    return inter_backend_ ? std::string(inter_backend_->name()) : std::string("none");
+    return inter_ib_engine_ ? std::string("ib_verbs_onesided") : std::string("none");
 }
 
 void* PPComm::peer_recv_slot_ptr(int dst_local, int src_local, uint64_t seq) const {
     HOST_ASSERT(dst_local >= 0 && dst_local < comm.topo.nvl_local_ranks);
     HOST_ASSERT(src_local >= 0 && src_local < comm.topo.nvl_local_ranks);
     HOST_ASSERT(seq > 0);
-    const size_t slot = static_cast<size_t>((seq - 1) % static_cast<uint64_t>(ring_size_));
+    const size_t slot = static_cast<size_t>((seq - 1) % static_cast<uint64_t>(intra_ring_));
     const size_t offset =
-        (static_cast<size_t>(src_local) * static_cast<size_t>(ring_size_) + slot) * slot_bytes_;
+        (static_cast<size_t>(src_local) * static_cast<size_t>(intra_ring_) + slot) * slot_bytes_;
     return reinterpret_cast<uint8_t*>(comm.buffer.p2p_ptrs[dst_local]) + offset;
+}
+
+void* PPComm::inter_recv_slot_ptr(int dense_src, size_t slot) const {
+    HOST_ASSERT(dense_src >= 0 && dense_src < num_inter_peers_);
+    HOST_ASSERT(slot < static_cast<size_t>(inter_ring_));
+    const size_t offset =
+        inter_recv_base_ +
+        (static_cast<size_t>(dense_src) * static_cast<size_t>(inter_ring_) + slot) * slot_bytes_;
+    return reinterpret_cast<uint8_t*>(comm.buffer.data_buffer) + offset;
+}
+
+void* PPComm::inter_send_slot_ptr(size_t local_slot) const {
+    HOST_ASSERT(local_slot < static_cast<size_t>(send_ring_depth_));
+    const size_t offset = inter_send_base_ + local_slot * slot_bytes_;
+    return reinterpret_cast<uint8_t*>(comm.buffer.data_buffer) + offset;
 }
 
 uint64_t* PPComm::data_ready_ptr(int dst_local, int src_local) const {
@@ -203,9 +309,9 @@ void PPComm::enqueue_intra_sends(const std::vector<P2POpDesc>& sends, cudaStream
             const size_t chunk = std::min(cur.remaining, slot_bytes_);
             const uint64_t seq = ++send_seq_[dst_local];
 
-            if (seq > static_cast<uint64_t>(ring_size_)) {
+            if (seq > static_cast<uint64_t>(intra_ring_)) {
                 emit_wait_value_64(stream, slot_ack_ptr(my_local, dst_local),
-                                   seq - static_cast<uint64_t>(ring_size_));
+                                   seq - static_cast<uint64_t>(intra_ring_));
             }
             void* dst_slot = peer_recv_slot_ptr(dst_local, my_local, seq);
             CUDACHECK(cudaMemcpyAsync(dst_slot, cur.ptr, chunk, cudaMemcpyDeviceToDevice, stream));
@@ -261,6 +367,150 @@ void PPComm::enqueue_intra_recvs(const std::vector<P2POpDesc>& recvs, cudaStream
     }
 }
 
+void PPComm::enqueue_inter_sends(const std::vector<P2POpDesc>& sends, cudaStream_t stream) {
+    HOST_ASSERT(inter_ib_engine_ != nullptr);
+    if (inter_ib_engine_->has_error()) {
+        throw std::runtime_error(
+            "[PACE PPComm] Inter-domain IB engine error: " + inter_ib_engine_->error_message());
+    }
+
+    const int nvl = comm.topo.nvl_local_ranks;
+    const int my_rank = comm.topo.rank;
+    std::vector<std::deque<PeerOpState>> queues(static_cast<size_t>(num_inter_peers_));
+    std::vector<int> active_peers;
+
+    for (const auto& op : sends) {
+        if (op.nbytes == 0) continue;
+        const int dense_dst = dense_inter_peer_idx(op.peer, my_rank, nvl);
+        if (queues[static_cast<size_t>(dense_dst)].empty()) {
+            active_peers.push_back(dense_dst);
+        }
+        queues[static_cast<size_t>(dense_dst)].push_back(
+            {reinterpret_cast<uint8_t*>(op.ptr), op.nbytes});
+    }
+    std::sort(active_peers.begin(), active_peers.end());
+
+    std::vector<PPInterTxDesc> tx_batch;
+    tx_batch.reserve(static_cast<size_t>(send_ring_depth_));
+
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (int dense_dst : active_peers) {
+            auto& q = queues[static_cast<size_t>(dense_dst)];
+            if (q.empty()) continue;
+            progress = true;
+            auto& cur = q.front();
+            const size_t chunk = std::min(cur.remaining, slot_bytes_);
+            const uint64_t send_seq = ++inter_send_seq_[static_cast<size_t>(dense_dst)];
+            const size_t remote_slot =
+                static_cast<size_t>((send_seq - 1) % static_cast<uint64_t>(inter_ring_));
+            const uint64_t local_ticket = ++local_send_cursor_;
+            const size_t local_slot =
+                static_cast<size_t>((local_ticket - 1) % static_cast<uint64_t>(send_ring_depth_));
+            const uint64_t stage_round =
+                (local_ticket - 1) / static_cast<uint64_t>(send_ring_depth_) + 1;
+
+            if (stage_round > 1) {
+                emit_wait_value_64(
+                    stream,
+                    static_cast<CUdeviceptr>(inter_ib_engine_->dev_host_send_freed(local_slot)),
+                    stage_round - 1);
+            }
+            CUDACHECK(cudaMemcpyAsync(
+                inter_send_slot_ptr(local_slot), cur.ptr, chunk, cudaMemcpyDeviceToDevice, stream));
+            emit_write_value_64(
+                stream,
+                static_cast<CUdeviceptr>(inter_ib_engine_->dev_gpu_send_staged(local_slot)),
+                stage_round);
+
+            const int dst_world = inter_peer_world_rank(dense_dst, my_rank, nvl);
+            tx_batch.push_back(PPInterTxDesc{
+                dst_world,
+                dense_dst,
+                remote_slot,
+                send_seq,
+                local_slot,
+                stage_round,
+                chunk,
+            });
+            if (tx_batch.size() >= static_cast<size_t>(send_ring_depth_)) {
+                inter_ib_engine_->enqueue_tx_batch(tx_batch);
+                tx_batch.clear();
+            }
+
+            cur.ptr += chunk;
+            cur.remaining -= chunk;
+            if (cur.remaining == 0) {
+                q.pop_front();
+            }
+        }
+    }
+
+    if (!tx_batch.empty()) {
+        inter_ib_engine_->enqueue_tx_batch(tx_batch);
+    }
+}
+
+void PPComm::enqueue_inter_recvs(const std::vector<P2POpDesc>& recvs, cudaStream_t stream) {
+    HOST_ASSERT(inter_ib_engine_ != nullptr);
+    if (inter_ib_engine_->has_error()) {
+        throw std::runtime_error(
+            "[PACE PPComm] Inter-domain IB engine error: " + inter_ib_engine_->error_message());
+    }
+
+    const int nvl = comm.topo.nvl_local_ranks;
+    const int my_rank = comm.topo.rank;
+    std::vector<std::deque<PeerOpState>> queues(static_cast<size_t>(num_inter_peers_));
+    std::vector<int> active_peers;
+
+    for (const auto& op : recvs) {
+        if (op.nbytes == 0) continue;
+        const int dense_src = dense_inter_peer_idx(op.peer, my_rank, nvl);
+        if (queues[static_cast<size_t>(dense_src)].empty()) {
+            active_peers.push_back(dense_src);
+        }
+        queues[static_cast<size_t>(dense_src)].push_back(
+            {reinterpret_cast<uint8_t*>(op.ptr), op.nbytes});
+    }
+    std::sort(active_peers.begin(), active_peers.end());
+
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (int dense_src : active_peers) {
+            auto& q = queues[static_cast<size_t>(dense_src)];
+            if (q.empty()) continue;
+            progress = true;
+            auto& cur = q.front();
+            const size_t chunk = std::min(cur.remaining, slot_bytes_);
+            const uint64_t recv_seq = ++inter_recv_seq_[static_cast<size_t>(dense_src)];
+            const size_t slot =
+                static_cast<size_t>((recv_seq - 1) % static_cast<uint64_t>(inter_ring_));
+
+            emit_wait_value_64(
+                stream,
+                static_cast<CUdeviceptr>(inter_ib_engine_->dev_host_recv_ready(dense_src)),
+                recv_seq);
+            CUDACHECK(cudaMemcpyAsync(
+                cur.ptr, inter_recv_slot_ptr(dense_src, slot), chunk,
+                cudaMemcpyDeviceToDevice, stream));
+            emit_write_value_64(
+                stream,
+                static_cast<CUdeviceptr>(inter_ib_engine_->dev_gpu_recv_acked(dense_src)),
+                recv_seq);
+
+            cur.ptr += chunk;
+            cur.remaining -= chunk;
+            if (cur.remaining == 0) {
+                q.pop_front();
+            }
+        }
+    }
+
+    inter_ib_engine_->notify_work();
+}
+
 EventHandle PPComm::Send(const torch::Tensor& tensor,
                          int dst,
                          uint64_t stream_ptr,
@@ -295,7 +545,8 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
 
     std::vector<P2POpDesc> intra_sends;
     std::vector<P2POpDesc> intra_recvs;
-    std::vector<P2POpDesc> inter_ops;
+    std::vector<P2POpDesc> inter_sends;
+    std::vector<P2POpDesc> inter_recvs;
     std::vector<P2POpDesc> self_sends;
     std::vector<P2POpDesc> self_recvs;
 
@@ -313,7 +564,7 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
         } else if (is_p2p_peer(dst)) {
             intra_sends.push_back(desc);
         } else {
-            inter_ops.push_back(desc);
+            inter_sends.push_back(desc);
         }
     }
 
@@ -331,7 +582,7 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
         } else if (is_p2p_peer(src)) {
             intra_recvs.push_back(desc);
         } else {
-            inter_ops.push_back(desc);
+            inter_recvs.push_back(desc);
         }
     }
 
@@ -342,14 +593,15 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
 
     auto user_stream = resolve_user_stream(stream_ptr);
     auto join_stream = comm.launch.kstream;
-    auto send_stream = comm.launch.c1_stream;
-    auto recv_stream = comm.launch.c2_stream;
-    auto inter_stream = comm.launch.c3_stream;
+    auto intra_send_stream = comm.launch.c1_stream;
+    auto intra_recv_stream = comm.launch.c2_stream;
+    auto inter_send_stream = comm.launch.c3_stream;
 
     EventHandle entry_evt(user_stream);
     const bool has_intra_sends = !intra_sends.empty();
     const bool has_intra_recvs = !intra_recvs.empty();
-    const bool has_inter = !inter_ops.empty();
+    const bool has_inter_sends = !inter_sends.empty();
+    const bool has_inter_recvs = !inter_recvs.empty();
     const bool has_self = !self_sends.empty();
 
     if (has_self) {
@@ -367,33 +619,46 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
     }
 
     if (has_intra_sends) {
-        stream_wait(send_stream, entry_evt);
-        enqueue_intra_sends(intra_sends, send_stream.stream());
+        stream_wait(intra_send_stream, entry_evt);
+        enqueue_intra_sends(intra_sends, intra_send_stream.stream());
     }
 
     if (has_intra_recvs) {
-        stream_wait(recv_stream, entry_evt);
-        enqueue_intra_recvs(intra_recvs, recv_stream.stream());
+        stream_wait(intra_recv_stream, entry_evt);
+        enqueue_intra_recvs(intra_recvs, intra_recv_stream.stream());
     }
 
-    if (has_inter) {
-        HOST_ASSERT(inter_backend_ && inter_backend_->available());
-        stream_wait(inter_stream, entry_evt);
-        inter_backend_->execute_batch(inter_ops, inter_stream.stream());
+    if (has_inter_sends) {
+        HOST_ASSERT(inter_ib_engine_ != nullptr);
+        stream_wait(inter_send_stream, entry_evt);
+        enqueue_inter_sends(inter_sends, inter_send_stream.stream());
     }
 
-    if (!has_self && !has_intra_sends && !has_intra_recvs && !has_inter) {
+    std::optional<at::cuda::CUDAStream> inter_recv_ext;
+    if (has_inter_recvs) {
+        HOST_ASSERT(inter_ib_engine_ != nullptr && inter_recv_stream_ != nullptr);
+        inter_recv_ext = at::cuda::getStreamFromExternal(
+            inter_recv_stream_, static_cast<c10::DeviceIndex>(comm.topo.cuda_device_id));
+        stream_wait(*inter_recv_ext, entry_evt);
+        enqueue_inter_recvs(inter_recvs, inter_recv_stream_);
+    }
+
+    if (!has_self && !has_intra_sends && !has_intra_recvs &&
+        !has_inter_sends && !has_inter_recvs) {
         return entry_evt;
     }
 
     if (has_intra_sends) {
-        safe_stream_wait(join_stream, send_stream);
+        safe_stream_wait(join_stream, intra_send_stream);
     }
     if (has_intra_recvs) {
-        safe_stream_wait(join_stream, recv_stream);
+        safe_stream_wait(join_stream, intra_recv_stream);
     }
-    if (has_inter) {
-        safe_stream_wait(join_stream, inter_stream);
+    if (has_inter_sends) {
+        safe_stream_wait(join_stream, inter_send_stream);
+    }
+    if (has_inter_recvs) {
+        safe_stream_wait(join_stream, *inter_recv_ext);
     }
 
     EventHandle done_evt(join_stream);

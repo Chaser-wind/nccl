@@ -6,10 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +17,7 @@
 #include <pybind11/pytypes.h>
 #include <torch/types.h>
 
+#include "collective/pp/pp_ib_backend.hpp"
 #include "runtime/gincomm.hpp"
 #include "services/event.hpp"
 
@@ -30,21 +29,6 @@ struct P2POpDesc {
     int peer = -1;
     bool is_send = false;
 };
-
-class InterDomainBackend {
-public:
-    virtual ~InterDomainBackend() = default;
-    virtual const char* name() const = 0;
-    virtual bool available() const = 0;
-    virtual void execute_batch(const std::vector<P2POpDesc>& ops, cudaStream_t stream) = 0;
-};
-
-using InterDomainBackendFactory = std::function<std::unique_ptr<InterDomainBackend>(const Comm&)>;
-
-void register_ibverbs_p2p_backend_factory(InterDomainBackendFactory factory);
-
-std::unique_ptr<InterDomainBackend> create_inter_domain_backend(
-    const Comm& comm, bool allow_nccl_comm = true);
 
 class PPComm {
 public:
@@ -74,7 +58,12 @@ public:
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
     size_t slot_bytes() const { return slot_bytes_; }
-    int ring_size() const { return ring_size_; }
+    int ring_size() const { return intra_ring_; }
+    int inter_ring_size() const { return inter_ring_; }
+    size_t intra_buffer_bytes() const { return static_cast<size_t>(intra_ring_) * slot_bytes_; }
+    size_t inter_buffer_bytes() const {
+        return (num_inter_peers_ > 0) ? (static_cast<size_t>(inter_ring_) * slot_bytes_) : 0;
+    }
     std::string inter_backend_name() const;
 
     EventHandle Send(const torch::Tensor& tensor,
@@ -96,23 +85,38 @@ public:
 
 private:
     void* peer_recv_slot_ptr(int dst_local, int src_local, uint64_t seq) const;
+    void* inter_recv_slot_ptr(int dense_src, size_t slot) const;
+    void* inter_send_slot_ptr(size_t local_slot) const;
     uint64_t* data_ready_ptr(int dst_local, int src_local) const;
     uint64_t* slot_ack_ptr(int src_local, int dst_local) const;
 
     void enqueue_intra_sends(const std::vector<P2POpDesc>& sends, cudaStream_t stream);
     void enqueue_intra_recvs(const std::vector<P2POpDesc>& recvs, cudaStream_t stream);
+    void enqueue_inter_sends(const std::vector<P2POpDesc>& sends, cudaStream_t stream);
+    void enqueue_inter_recvs(const std::vector<P2POpDesc>& recvs, cudaStream_t stream);
 
     at::cuda::CUDAStream resolve_user_stream(uint64_t stream_ptr) const;
 
     std::mutex lock_;
-    int ring_size_ = 4;
+    int intra_ring_ = 4;
+    int inter_ring_ = 4;
+    int num_inter_peers_ = 0;
+    int send_ring_depth_ = 0;
     size_t slot_bytes_ = 0;
+    size_t inter_recv_base_ = 0;
+    size_t inter_send_base_ = 0;
     size_t sig_base_offset_ = 0;
     bool allow_nccl_comm_ = true;
 
     std::vector<uint64_t> send_seq_;
     std::vector<uint64_t> recv_seq_;
-    std::unique_ptr<InterDomainBackend> inter_backend_;
+    std::vector<uint64_t> inter_send_seq_;
+    std::vector<uint64_t> inter_recv_seq_;
+    uint64_t local_send_cursor_ = 0;
+
+    cudaStream_t inter_recv_stream_ = nullptr;
+    std::shared_ptr<IbVerbsTransport> inter_ib_transport_;
+    std::unique_ptr<PPInterDomainIbEngine> inter_ib_engine_;
 };
 
 }  // namespace pace

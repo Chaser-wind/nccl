@@ -15,7 +15,7 @@ Runs in two modes:
        - 0-SM P2P ring-buffer signal/ack schedule simulation (1F1B bidirectional &
          all-to-all deadlock-freedom when transfer_bytes > R * slot_bytes).
        - Python AST & C++20 syntax verification (clang++/g++) of ppcomm.cpp,
-         pp_transport.cpp, commoncomm.cpp, and bindings.cpp.
+         pp_ib_backend.cpp, commoncomm.cpp, and bindings.cpp.
 
   2. Multi-GPU torchrun end-to-end mode:
        torchrun --nproc_per_node=8 contrib/pace/test/test_pp.py --gpu
@@ -1002,10 +1002,7 @@ def test_python_ast_and_cpp20_syntax():
             "ncclResult_t ncclCommWindowDeregister(ncclComm_t, ncclWindow_t);\n"
             "ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t, size_t, int, void**);\n"
             "ncclResult_t ncclAllReduce(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, cudaStream_t);\n"
-            "ncclResult_t ncclGroupStart();\n"
-            "ncclResult_t ncclGroupEnd();\n"
-            "ncclResult_t ncclSend(const void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t);\n"
-            "ncclResult_t ncclRecv(void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t);\n"
+            "ncclResult_t ncclAllGather(const void*, void*, size_t, ncclDataType_t, ncclComm_t, cudaStream_t);\n"
         )
         (stub / "nccl_device.h").write_text(
             "#pragma once\n"
@@ -1161,7 +1158,10 @@ def test_python_ast_and_cpp20_syntax():
         )
         (stub / "cuda_runtime_api.h").write_text(
             (stub / "cuda_runtime_api.h").read_text()
-            + "enum { cudaDevAttrClockRate = 13, cudaStreamNonBlocking = 1 };\n"
+            + "enum { cudaDevAttrClockRate = 13, cudaStreamNonBlocking = 1, cudaHostAllocMapped = 2 };\n"
+            + "cudaError_t cudaHostAlloc(void**, size_t, unsigned int);\n"
+            + "cudaError_t cudaHostGetDevicePointer(void**, void*, unsigned int);\n"
+            + "cudaError_t cudaFreeHost(void*);\n"
             + "cudaError_t cudaStreamCreateWithFlags(cudaStream_t*, unsigned int);\n"
             + "cudaError_t cudaStreamDestroy(cudaStream_t);\n"
             "struct cudaDeviceProp { int multiProcessorCount; int l2CacheSize; unsigned long sharedMemPerBlockOptin; int major; int minor; };\n"
@@ -1177,7 +1177,7 @@ def test_python_ast_and_cpp20_syntax():
 
         for src_rel in [
             "csrc/collective/pp/ppcomm.cpp",
-            "csrc/collective/pp/pp_transport.cpp",
+            "csrc/collective/pp/pp_ib_backend.cpp",
             "csrc/runtime/commoncomm.cpp",
             "csrc/bindings.cpp",
         ]:
@@ -1203,7 +1203,7 @@ def test_python_ast_and_cpp20_syntax():
                 )
         print(
             f"[PASS] Python AST & C++20 syntax check ({Path(cxx).name}) passed for "
-            "ppcomm.cpp, pp_transport.cpp, commoncomm.cpp, bindings.cpp"
+            "ppcomm.cpp, pp_ib_backend.cpp, commoncomm.cpp, bindings.cpp"
         )
 
 
@@ -1253,6 +1253,41 @@ def run_gpu_tests():
     pp = PPComm(group, num_local_ranks, config=cfg)
 
     try:
+        expected_backend = "ib_verbs_onesided" if pp.num_p2p_domains > 1 else "none"
+        assert pp.inter_backend_name() == expected_backend, (
+            f"Expected inter_backend={expected_backend!r}, got {pp.inter_backend_name()!r}"
+        )
+
+        # 0. True one-sided non-blocking pp.send() test (intra-domain AND inter-domain):
+        #    Sender calls pp.send(), syncs GPU, ZEROES source tensor, and hits dist.barrier()
+        #    BEFORE receiver ever posts pp.recv(). Receiver then calls pp.recv() and verifies
+        #    bit-exact original payload!
+        def _verify_onesided_pair(src_rank: int, dst_rank: int, nbytes: int, tag: str):
+            expected_bytes = (torch.arange(nbytes, dtype=torch.int64, device="cuda") * 37 + 13).remainder(251).to(torch.uint8)
+            if rank == src_rank:
+                src_t = expected_bytes.clone()
+                pp.send(src_t, dst=dst_rank)
+                torch.cuda.synchronize()
+                # Immediately overwrite source tensor before dst ever calls recv!
+                src_t.zero_()
+                torch.cuda.synchronize()
+            dist.barrier()
+            if rank == dst_rank:
+                dst_t = torch.zeros((nbytes,), dtype=torch.uint8, device="cuda")
+                pp.recv(dst_t, src=src_rank)
+                torch.cuda.synchronize()
+                assert torch.equal(dst_t, expected_bytes), (
+                    f"One-sided {tag} pp.send({src_rank}->{dst_rank}, {nbytes}B) mismatch!"
+                )
+            dist.barrier()
+
+        if world_size >= 2 and pp.p2p_domain_size >= 2:
+            _verify_onesided_pair(0, 1, min(pp.intra_buffer_bytes, 4 << 20), "intra-domain")
+        if pp.num_p2p_domains > 1:
+            inter_dst = pp.p2p_domain_size
+            assert not pp.is_p2p_peer(inter_dst) if rank == 0 else True
+            _verify_onesided_pair(0, inter_dst, min(pp.inter_buffer_bytes, 4 << 20), "inter-domain")
+
         # 1. Basic send/recv & isend/irecv across sizes including odd/unaligned sizes
         if world_size >= 2:
             sizes_bytes = [1024, 131073, 1 << 20, 16 << 20, 64 << 20, 256 << 20]

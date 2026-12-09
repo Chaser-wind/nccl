@@ -36,16 +36,14 @@ class RSComm(BaseComm):
         """
         if num_local_ranks == 1:
             if num_local_ranks != num_ranks:
-                return CommConfig(64, 2, 2, 8)
+                return CommConfig(slot_unroll=32, nvl_ring_size=0, rdma_ring_size=4, num_sms=32, use_wg=False)
             else:
-                return CommConfig(64, 4, 0, 32)
+                return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=0, num_sms=32, use_wg=True)
         else:
             if num_local_ranks != num_ranks:
-                # Multi-node: keep prior tuning for the legacy path; ring path
-                # has not been multi-node-tuned yet.
-                return CommConfig(24, 2, 2, 32)
+                return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=4, num_sms=32, use_wg=True)
             else:
-                return CommConfig(slot_unroll=128, nvl_ring_size=4, rdma_ring_size=0, num_sms=32)
+                return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=0, num_sms=32, use_wg=True)
 
     def out_numel_alignment(self) -> int:
         return self.runtime.out_numel_alignment()

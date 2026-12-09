@@ -11,6 +11,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <cuda.h>
@@ -88,6 +89,8 @@ struct IbvSymbols {
     struct ibv_mr* (*fn_reg_mr)(struct ibv_pd* pd, void* addr, size_t length, int access) = nullptr;
     struct ibv_mr* (*fn_reg_mr_iova2)(struct ibv_pd* pd, void* addr, size_t length, uint64_t iova, unsigned int access) = nullptr;
     struct ibv_mr* (*fn_reg_dmabuf_mr)(struct ibv_pd* pd, uint64_t offset, size_t length, uint64_t iova, int fd, int access) = nullptr;
+    struct ibv_mr* (*fn_mlx5dv_reg_dmabuf_mr)(struct ibv_pd* pd, uint64_t offset, size_t length, uint64_t iova, int fd, int access, uint32_t mlx5_access) = nullptr;
+    int (*fn_mlx5dv_get_data_direct_sysfs_path)(struct ibv_context* context, char* buf, size_t buf_len) = nullptr;
     int (*fn_dereg_mr)(struct ibv_mr* mr) = nullptr;
     struct ibv_cq* (*fn_create_cq)(struct ibv_context* context, int cqe, void* cq_context, struct ibv_comp_channel* channel, int comp_vector) = nullptr;
     int (*fn_destroy_cq)(struct ibv_cq* cq) = nullptr;
@@ -135,6 +138,13 @@ const IbvSymbols& get_ibv_symbols() {
         load_sym(syms.handle, "ibv_reg_mr_iova2", syms.fn_reg_mr_iova2);
         load_sym(syms.handle, "ibv_reg_mr", syms.fn_reg_mr);
         load_sym(syms.handle, "ibv_reg_dmabuf_mr", syms.fn_reg_dmabuf_mr);
+
+        void* mlx5_handle = dlopen("libmlx5.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!mlx5_handle) mlx5_handle = dlopen("libmlx5.so", RTLD_LAZY | RTLD_LOCAL);
+        if (mlx5_handle) {
+            load_sym(mlx5_handle, "mlx5dv_reg_dmabuf_mr", syms.fn_mlx5dv_reg_dmabuf_mr);
+            load_sym(mlx5_handle, "mlx5dv_get_data_direct_sysfs_path", syms.fn_mlx5dv_get_data_direct_sysfs_path);
+        }
 
         if (ok && (syms.fn_reg_mr_iova2 != nullptr || syms.fn_reg_mr != nullptr)) {
             syms.loaded = true;
@@ -213,7 +223,39 @@ std::vector<std::string> split_path(const std::string& p) {
     return parts;
 }
 
-int sysfs_pcie_distance(int cuda_device_id, const std::string& hca_name) {
+int read_sysfs_numa_node(const std::string& path) {
+    std::string s = read_trimmed_file(path);
+    if (s.empty()) return -1;
+    char* end = nullptr;
+    long val = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || val < 0) return -1;
+    return static_cast<int>(val);
+}
+
+int gpu_numa_node(int cuda_device_id) {
+    char bus_id[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), cuda_device_id) != cudaSuccess) {
+        return -1;
+    }
+    std::string bdf(bus_id);
+    for (char& c : bdf) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return read_sysfs_numa_node("/sys/bus/pci/devices/" + bdf + "/numa_node");
+}
+
+int hca_numa_node(const std::string& hca_name) {
+    return read_sysfs_numa_node("/sys/class/infiniband/" + hca_name + "/device/numa_node");
+}
+
+int gpu_index_within_numa(int cuda_device_id, int my_numa) {
+    if (my_numa < 0) return std::max(0, cuda_device_id);
+    int idx = 0;
+    for (int d = 0; d < cuda_device_id; ++d) {
+        if (gpu_numa_node(d) == my_numa) ++idx;
+    }
+    return idx;
+}
+
+int sysfs_pcie_distance(int cuda_device_id, const std::string& hca_name, const std::string& data_direct_sysfs = "") {
     char bus_id[64] = {};
     if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), cuda_device_id) != cudaSuccess) {
         return 1000;
@@ -221,7 +263,18 @@ int sysfs_pcie_distance(int cuda_device_id, const std::string& hca_name) {
     std::string bdf(bus_id);
     for (char& c : bdf) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::string gpu_link = "/sys/bus/pci/devices/" + bdf;
-    std::string nic_link = "/sys/class/infiniband/" + hca_name + "/device";
+    std::string nic_link;
+    if (!data_direct_sysfs.empty()) {
+        if (data_direct_sysfs.rfind("/sys/", 0) == 0) {
+            nic_link = data_direct_sysfs;
+        } else if (data_direct_sysfs[0] == '/') {
+            nic_link = "/sys" + data_direct_sysfs;
+        } else {
+            nic_link = "/sys/" + data_direct_sysfs;
+        }
+    } else {
+        nic_link = "/sys/class/infiniband/" + hca_name + "/device";
+    }
 
     char gpu_real[PATH_MAX] = {};
     char nic_real[PATH_MAX] = {};
@@ -408,6 +461,7 @@ struct IbVerbsTransport::Impl {
     int port_num = 0;
     bool gdr_flush_enabled = false;
     bool used_dmabuf = false;
+    bool used_data_direct = false;
     int num_qps_per_peer = 1;
 
 #if defined(PACE_HAS_IBV_HEADERS)
@@ -855,6 +909,7 @@ bool IbVerbsTransport::init_device(int cuda_device_id) {
         std::string name;
         int port = 0;
         int distance = 10000;
+        int numa_penalty = 1;
         uint8_t link_layer = 0;
         uint8_t mtu = 0;
         uint16_t lid = 0;
@@ -863,8 +918,8 @@ bool IbVerbsTransport::init_device(int cuda_device_id) {
         int max_qp_wr = kDefaultMaxSendWr;
     };
 
-    Candidate best;
-    bool found = false;
+    const int my_gpu_numa = gpu_numa_node(cuda_device_id);
+    std::vector<Candidate> candidates;
 
     for (int i = 0; i < num_devices; ++i) {
         const char* raw_name = syms.fn_get_device_name(dev_list[i]);
@@ -880,7 +935,24 @@ bool IbVerbsTransport::init_device(int cuda_device_id) {
             continue;
         }
 
-        const int dist = sysfs_pcie_distance(cuda_device_id, name);
+        // On ConnectX-8 / Grace-Blackwell Data-Direct systems, each HCA's Data-Direct
+        // PCIe DMA path sits under the paired GPU's PCIe domain (e.g. mlx5_1 -> pci0008
+        // for GPU0, mlx5_0 -> pci0009 for GPU1). Query mlx5dv_get_data_direct_sysfs_path
+        // just like NCCL src/transport/net_ib/init.cc:527 so PCIe distance selects the
+        // exact Data-Direct HCA attached to this GPU.
+        std::string dd_sysfs;
+        if (syms.fn_mlx5dv_get_data_direct_sysfs_path != nullptr &&
+            getenv_int_pair("PACE_IB_DATA_DIRECT", "NCCL_IB_DATA_DIRECT", 1) != 0) {
+            char dd_buf[PATH_MAX] = {};
+            if (syms.fn_mlx5dv_get_data_direct_sysfs_path(probe_ctx, dd_buf, sizeof(dd_buf)) == 0 &&
+                dd_buf[0] != '\0') {
+                dd_sysfs = dd_buf;
+            }
+        }
+        const int dist = sysfs_pcie_distance(cuda_device_id, name, dd_sysfs);
+        const int nic_numa = hca_numa_node(name);
+        const int numa_pen = (my_gpu_numa >= 0 && nic_numa >= 0 && my_gpu_numa == nic_numa) ? 0 : 1;
+
         for (uint8_t p = 1; p <= dev_attr.phys_port_cnt; ++p) {
             if (!filter.matches(name, static_cast<int>(p))) continue;
             struct ibv_port_attr port_attr{};
@@ -893,33 +965,53 @@ bool IbVerbsTransport::init_device(int cuda_device_id) {
                 continue;
             }
 
-            const bool better = !found ||
-                                (dist < best.distance) ||
-                                (dist == best.distance &&
-                                 port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND &&
-                                 best.link_layer != IBV_LINK_LAYER_INFINIBAND);
-            if (better) {
-                best.dev = dev_list[i];
-                best.name = name;
-                best.port = static_cast<int>(p);
-                best.distance = dist;
-                best.link_layer = port_attr.link_layer;
-                best.mtu = static_cast<uint8_t>(port_attr.active_mtu);
-                best.lid = port_attr.lid;
-                best.gid_index = chosen_gid_idx;
-                best.gid = chosen_gid;
-                best.max_qp_wr = std::min(kDefaultMaxSendWr, dev_attr.max_qp_wr);
-                found = true;
-            }
+            Candidate c;
+            c.dev = dev_list[i];
+            c.name = name;
+            c.port = static_cast<int>(p);
+            c.distance = dist;
+            c.numa_penalty = numa_pen;
+            c.link_layer = port_attr.link_layer;
+            c.mtu = static_cast<uint8_t>(port_attr.active_mtu);
+            c.lid = port_attr.lid;
+            c.gid_index = chosen_gid_idx;
+            c.gid = chosen_gid;
+            c.max_qp_wr = std::min(kDefaultMaxSendWr, dev_attr.max_qp_wr);
+            candidates.push_back(std::move(c));
         }
         syms.fn_close_device(probe_ctx);
     }
 
-    if (!found) {
+    if (candidates.empty()) {
         syms.fn_free_device_list(dev_list);
         impl_->last_error = "No active IB/RoCE HCA port matched filter (PACE_IB_HCA / NCCL_IB_HCA)";
         return false;
     }
+
+    // Score each candidate by (pcie_distance, numa_mismatch_penalty, non_ib_penalty).
+    // On PCIe-switch topologies (e.g. DGX H100), a single co-located HCA has the unique
+    // smallest pcie_distance. On Grace-Blackwell NVLink-C2C topologies (e.g. GB300),
+    // GPUs and HCAs live on separate PCI domains, so NUMA affinity narrows to the local
+    // socket's HCAs and deterministic round-robin maps each GPU to its dedicated HCA.
+    auto score_of = [](const Candidate& c) {
+        int link_pen = (c.link_layer == IBV_LINK_LAYER_INFINIBAND) ? 0 : 1;
+        return std::make_tuple(c.distance, c.numa_penalty, link_pen);
+    };
+    auto best_score = score_of(candidates[0]);
+    for (const auto& c : candidates) {
+        auto s = score_of(c);
+        if (s < best_score) best_score = s;
+    }
+    std::vector<Candidate> tied;
+    for (const auto& c : candidates) {
+        if (score_of(c) == best_score) tied.push_back(c);
+    }
+    std::sort(tied.begin(), tied.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.name != b.name) return a.name < b.name;
+        return a.port < b.port;
+    });
+    const int rr_idx = gpu_index_within_numa(cuda_device_id, my_gpu_numa);
+    const Candidate best = tied[static_cast<size_t>(rr_idx) % tied.size()];
 
     impl_->ctx = syms.fn_open_device(best.dev);
     syms.fn_free_device_list(dev_list);
@@ -982,34 +1074,92 @@ bool IbVerbsTransport::register_gpu_mr(void* ptr, size_t size) {
     impl_->used_dmabuf = false;
 
     // 1. Primary path: Linux DMA-BUF GPUDirect RDMA (kernel >= 5.12 + CUDA >= 11.7).
-#if defined(CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD)
+    std::string dmabuf_err;
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 11070
     if (syms.fn_reg_dmabuf_mr != nullptr) {
         using CuGetHandleFn = CUresult (*)(void*, CUdeviceptr, size_t, CUmemRangeHandleType, unsigned long long);
-        auto fn_get_handle = reinterpret_cast<CuGetHandleFn>(dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange"));
+        static CuGetHandleFn fn_get_handle = []() -> CuGetHandleFn {
+            void* p = dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange");
+            if (!p) {
+                void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+                if (!h) h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+                if (h) p = dlsym(h, "cuMemGetHandleForAddressRange");
+            }
+            return reinterpret_cast<CuGetHandleFn>(p);
+        }();
         if (fn_get_handle != nullptr) {
-            CUdeviceptr base_ptr = reinterpret_cast<CUdeviceptr>(ptr);
-            size_t range_size = size;
-            uint64_t offset_in_fd = 0;
-            CUdeviceptr alloc_base = 0;
-            size_t alloc_size = 0;
-            if (cuMemGetAddressRange(&alloc_base, &alloc_size, base_ptr) == CUDA_SUCCESS &&
-                alloc_base <= base_ptr &&
-                (base_ptr - alloc_base) + size <= alloc_size) {
-                offset_in_fd = static_cast<uint64_t>(base_ptr - alloc_base);
-                base_ptr = alloc_base;
-                range_size = alloc_size;
+            const size_t page_size = static_cast<size_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE)));
+            const CUdeviceptr req_ptr = reinterpret_cast<CUdeviceptr>(ptr);
+            const CUdeviceptr aligned_ptr = req_ptr & ~(static_cast<CUdeviceptr>(page_size) - 1);
+            const uint64_t offset_in_fd = static_cast<uint64_t>(req_ptr - aligned_ptr);
+            const size_t aligned_size = ((offset_in_fd + size + page_size - 1) / page_size) * page_size;
+
+            int access_candidates[2] = { access, access };
+            int num_access = 1;
+            // IBV_ACCESS_RELAXED_ORDERING (1 << 20 in libibverbs >= 1.8) improves GDR throughput.
+            if (getenv_int_pair("PACE_IB_RELAXED_ORDERING", "NCCL_IB_PCI_RELAXED_ORDERING", 1) != 0) {
+                access_candidates[0] = access | (1 << 20);
+                access_candidates[1] = access;
+                num_access = 2;
             }
-            int dmabuf_fd = -1;
-            if (fn_get_handle(&dmabuf_fd, base_ptr, range_size, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) == CUDA_SUCCESS &&
-                dmabuf_fd >= 0) {
-                impl_->data_mr = syms.fn_reg_dmabuf_mr(
-                    impl_->pd, offset_in_fd, size, reinterpret_cast<uint64_t>(ptr), dmabuf_fd, access);
-                close(dmabuf_fd);
-                if (impl_->data_mr != nullptr) {
-                    impl_->used_dmabuf = true;
-                    return true;
+            auto try_register_dmabuf = [&](unsigned long long cu_flags, bool use_data_direct) -> bool {
+                int dmabuf_fd = -1;
+                CUresult cu_rc = fn_get_handle(
+                    &dmabuf_fd, aligned_ptr, aligned_size, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, cu_flags);
+                if (cu_rc != CUDA_SUCCESS || dmabuf_fd < 0) {
+                    dmabuf_err = "cuMemGetHandleForAddressRange(flags=" + std::to_string(cu_flags) +
+                                 ") rc=" + std::to_string(static_cast<int>(cu_rc));
+                    return false;
                 }
+                for (int ai = 0; ai < num_access; ++ai) {
+                    errno = 0;
+                    if (use_data_direct && syms.fn_mlx5dv_reg_dmabuf_mr != nullptr) {
+                        // MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT == (1 << 0)
+                        // Register the page-aligned range matching NCCL src/transport/net_ib/reg.cc:37
+                        impl_->data_mr = syms.fn_mlx5dv_reg_dmabuf_mr(
+                            impl_->pd, 0ULL, aligned_size, static_cast<uint64_t>(aligned_ptr),
+                            dmabuf_fd, access_candidates[ai], 1u);
+                    } else if (!use_data_direct) {
+                        impl_->data_mr = syms.fn_reg_dmabuf_mr(
+                            impl_->pd, 0ULL, aligned_size, static_cast<uint64_t>(aligned_ptr),
+                            dmabuf_fd, access_candidates[ai]);
+                    }
+                    if (impl_->data_mr != nullptr) {
+                        close(dmabuf_fd);
+                        impl_->used_dmabuf = true;
+                        impl_->used_data_direct = use_data_direct;
+                        return true;
+                    }
+                    dmabuf_err = std::string(use_data_direct ? "mlx5dv_reg_dmabuf_mr" : "ibv_reg_dmabuf_mr") +
+                                 " errno=" + std::to_string(errno) + " (" + std::strerror(errno) + ")";
+                    if (pace_debug_enabled()) {
+                        fprintf(stderr, "[PACE IB] %s failed (access=0x%x): %s\n",
+                                use_data_direct ? "mlx5dv_reg_dmabuf_mr" : "ibv_reg_dmabuf_mr",
+                                access_candidates[ai], dmabuf_err.c_str());
+                    }
+                }
+                close(dmabuf_fd);
+                return false;
+            };
+
+            // 1a. Try ConnectX-8 / Grace-Blackwell Data-Direct DMA-BUF FIRST
+            //     (matching NCCL src/transport/net_ib/gdaki/gin_host_gdaki.cc:123-145).
+            //     Standard DMA-BUF without DATA_DIRECT routes through the host root
+            //     complex (~25-35 GB/s/HCA on GB300), whereas DATA_DIRECT achieves
+            //     full PCIe/XDR line rate (~95 GB/s/HCA).
+#if CUDA_VERSION >= 12080
+            if (syms.fn_mlx5dv_reg_dmabuf_mr != nullptr &&
+                getenv_int_pair("PACE_IB_DATA_DIRECT", "NCCL_IB_DATA_DIRECT", 1) != 0 &&
+                try_register_dmabuf(static_cast<unsigned long long>(CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE), true)) {
+                return true;
             }
+#endif
+            // 1b. Fallback to standard Linux DMA-BUF (Hopper/RoCE/older drivers).
+            if (try_register_dmabuf(0ULL, false)) {
+                return true;
+            }
+        } else {
+            dmabuf_err = "cuMemGetHandleForAddressRange symbol not found";
         }
     }
 #endif
@@ -1023,8 +1173,9 @@ bool IbVerbsTransport::register_gpu_mr(void* ptr, size_t size) {
     }
 
     if (!impl_->data_mr) {
-        impl_->last_error = std::string("GPU MR registration failed (both DMA-BUF and ibv_reg_mr failed): ") +
-                            std::strerror(errno);
+        impl_->last_error = std::string("GPU MR registration failed (DMA-BUF: ") +
+                            (dmabuf_err.empty() ? "unavailable" : dmabuf_err) +
+                            "; ibv_reg_mr: " + std::strerror(errno) + ")";
         return false;
     }
     return true;
@@ -1387,6 +1538,10 @@ bool IbVerbsTransport::gdr_flush_enabled() const {
 
 bool IbVerbsTransport::used_dmabuf() const {
     return impl_->used_dmabuf;
+}
+
+bool IbVerbsTransport::used_data_direct() const {
+    return impl_->used_data_direct;
 }
 
 }  // namespace pace

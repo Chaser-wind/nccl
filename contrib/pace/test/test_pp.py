@@ -1215,7 +1215,29 @@ def test_python_ast_and_cpp20_syntax():
 def run_gpu_tests():
     import torch
     import torch.distributed as dist
-    from pace import CommConfig, PPComm, P2POp
+    from pace import (
+        CommConfig,
+        PPComm,
+        P2POp,
+        ParallelStrategy,
+        ParamReshardSpec,
+        Replicate,
+        Shard,
+    )
+    import pace.pp.reshard as _live_reshard
+
+    def _gpu_box_for_rank(rank, spec, strategy, side):
+        mesh = _live_reshard.to_mesh_spec(strategy)
+        placements = spec.src_placements if side == "src" else spec.dst_placements
+        pp_stage = spec.src_pp_stage if side == "src" else spec.dst_pp_stage
+        active_mesh, norm_p = _live_reshard._normalize_side_mesh_and_placements(
+            mesh, placements, pp_stage, len(spec.global_shape), spec.name, side
+        )
+        if not active_mesh.contains(rank):
+            return None
+        dec = _live_reshard._DecomposedMesh.from_mesh(active_mesh, norm_p)
+        shard_idx, _ = dec.split_rank(rank)
+        return dec.box_of(spec.global_shape, shard_idx)
 
     if not dist.is_initialized():
         dist.init_process_group(backend="nccl")
@@ -1295,8 +1317,8 @@ def run_gpu_tests():
             plan = pp.plan_reshard(spec, src_strat, dst_strat, load_balance="node_aware")
             torch.manual_seed(42)
             full_w = torch.randn(spec.global_shape, dtype=torch.bfloat16, device="cuda")
-            s_box = _global_box_for_rank(rank, spec, src_strat, "src")
-            d_box = _global_box_for_rank(rank, spec, dst_strat, "dst")
+            s_box = _gpu_box_for_rank(rank, spec, src_strat, "src")
+            d_box = _gpu_box_for_rank(rank, spec, dst_strat, "dst")
             assert s_box is not None and d_box is not None
             src_local = full_w[s_box[0][0] : s_box[1][0], s_box[0][1] : s_box[1][1]].contiguous()
             dst_local = torch.zeros(plan.expected_dst_shape("w_coloc"), dtype=torch.bfloat16, device="cuda")
@@ -1318,8 +1340,8 @@ def run_gpu_tests():
             dis_plan = pp.plan_reshard(dis_spec, dis_src, dis_dst, load_balance="node_aware")
             send_map = {}
             recv_map = {}
-            s_box2 = _global_box_for_rank(rank, dis_spec, dis_src, "src")
-            d_box2 = _global_box_for_rank(rank, dis_spec, dis_dst, "dst")
+            s_box2 = _gpu_box_for_rank(rank, dis_spec, dis_src, "src")
+            d_box2 = _gpu_box_for_rank(rank, dis_spec, dis_dst, "dst")
             full_w2 = torch.randn(dis_spec.global_shape, dtype=torch.bfloat16, device="cuda")
             if s_box2 is not None:
                 send_map["w_disagg"] = full_w2[s_box2[0][0] : s_box2[1][0], :].contiguous()

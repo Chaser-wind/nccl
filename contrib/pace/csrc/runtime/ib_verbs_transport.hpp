@@ -159,6 +159,7 @@ public:
     int port_num() const;
     bool gdr_flush_enabled() const;
     bool used_dmabuf() const;
+    bool used_data_direct() const;
 
 private:
     struct Impl;

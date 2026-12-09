@@ -522,11 +522,12 @@ int Comm::Connect(pybind11::bytearray head_info) {
                             transport.host_cord = std::move(cord);
                             transport.zero_sm_uses_ib_verbs = true;
                             if (topo.rank == 0 && comm_debug_enabled()) {
-                                printf("[rank %d]: PACE 0SM using true-0SM ib_verbs backend (HCA=%s:%d, dmabuf=%d, gdr_flush=%d)\n",
+                                printf("[rank %d]: PACE 0SM using true-0SM ib_verbs backend (HCA=%s:%d, dmabuf=%d, data_direct=%d, gdr_flush=%d)\n",
                                        topo.rank,
                                        transport.ib_transport->hca_name().c_str(),
                                        transport.ib_transport->port_num(),
                                        transport.ib_transport->used_dmabuf() ? 1 : 0,
+                                       transport.ib_transport->used_data_direct() ? 1 : 0,
                                        transport.ib_transport->gdr_flush_enabled() ? 1 : 0);
                             }
                         } else {

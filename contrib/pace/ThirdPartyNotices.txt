@@ -76,3 +76,11 @@ pybind11
   Project: https://github.com/pybind/pybind11
   License: BSD 3-Clause (not redistributed)
   Use:     Python bindings via `torch/python.h` and `pybind11/pybind11.h`.
+
+rdma-core (`libibverbs`, `libmlx5`, `<infiniband/verbs.h>`) — optional
+  Project: https://github.com/linux-rdma/rdma-core
+  License: Dual GPL-2.0 / OpenIB.org BSD (not redistributed)
+  Use:     Optional compile-time header check and runtime `dlopen("libibverbs.so.1")`
+           / `dlopen("libmlx5.so.1")` for the true-0SM host IB Verbs GPUDirect RDMA
+           transport (`csrc/runtime/ib_verbs_transport.cpp`), with automatic fallback
+           to the NCCL GIN coordinator when unavailable.

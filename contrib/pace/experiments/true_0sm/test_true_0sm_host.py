@@ -211,6 +211,7 @@ def _write_full_stubs(stub: Path, with_ibverbs: bool):
         "enum { CUDA_SUCCESS = 0, CUDA_ERROR_INVALID_VALUE = 1 };\n"
         "typedef uint64_t CUdeviceptr;\n"
         "typedef enum CUmemRangeHandleType_enum { CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD = 1 } CUmemRangeHandleType;\n"
+        "typedef enum CUmemRangeFlags_enum { CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE = 1 } CUmemRangeFlags;\n"
         "#define CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD\n"
         "typedef struct CUctx_st* CUcontext;\n"
         "typedef struct CUstream_st* CUstream;\n"

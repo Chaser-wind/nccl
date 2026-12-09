@@ -13,6 +13,8 @@ Do **not** include any of the following in the upstream PR:
 1. **All experimental / intermediate files under `contrib/pace/experiments/`**:
    - `contrib/pace/experiments/d2d_over_p2p/` (benchmarks, trace scripts, `sm_load.py`, markdown notes, native AG prototype)
    - `contrib/pace/experiments/jit_perf/` (`test_wave1_host.py`, `test_wave2_{ag,rs,sg}_host.py`)
+   - `contrib/pace/experiments/p2p_override/` (`test_p2p_override.py`, `test_p2p_override_gpu.py`)
+   - `contrib/pace/experiments/true_0sm/` (`test_true_0sm_host.py`, `test_host_cord_logic.cpp`, `bench_t123_multinode.py`)
    - Any other future directories added under `contrib/pace/experiments/`
 2. **This reminder file itself**:
    - `contrib/pace/README_BEFORE_PR.md`
@@ -34,21 +36,21 @@ Only the core PACE implementation, its vendored DeepJIT headers + notices, packa
   - `contrib/pace/csrc/bindings.cpp`
   - `contrib/pace/csrc/jit/{pace_jit.hpp,pace_jit.cpp}`
   - `contrib/pace/csrc/third_party/deep_jit/` (CUDA-only header subset + `LICENSE`)
-  - `contrib/pace/csrc/collective/{ag,rs,sg}/*`
+  - `contrib/pace/csrc/collective/{ag,rs,sg,pp}/*`
   - `contrib/pace/csrc/device/{common.cuh,configs.cuh,sync.cuh,sync.cpp}`
-  - `contrib/pace/csrc/runtime/{commoncomm.cpp,gincomm.hpp}`
+  - `contrib/pace/csrc/runtime/{commoncomm.cpp,gincomm.hpp,ib_verbs_transport.*,zero_sm_host_cord.*}`
   - `contrib/pace/csrc/services/{event.*,nccl_comm_cache.*}`
   - `contrib/pace/csrc/util/{error.hpp,math.hpp}`
 - **Python package & JIT device headers**:
   - `contrib/pace/pace/{__init__.py,utils.py}`
-  - `contrib/pace/pace/{ag,rs,sg}/*`
+  - `contrib/pace/pace/{ag,rs,sg,pp}/*`
   - `contrib/pace/pace/include/pace_jit/**` (all `.cuh` headers — strictly `#include <...>` only)
 - **Packaging, docs, and license notices**:
   - `contrib/pace/setup.py`, `contrib/pace/pyproject.toml`, `contrib/pace/.gitignore`
-  - `contrib/pace/README.md` (update before PR to document pure C++20 DeepJIT build, `PACE_JIT_*` env vars, `kernel_backend` auto TMA/ThreadCopy split, AG/RS ring topology, and `d2d_over_p2p` on AG & SG 0SM)
+  - `contrib/pace/README.md` (update before PR to document pure C++20 DeepJIT build, `PACE_JIT_*` env vars, `kernel_backend` auto TMA/ThreadCopy split, AG/RS ring topology, `d2d_over_p2p` on AG & SG 0SM, true-0SM host IB Verbs backend `PACE_ZERO_SM_RDMA_BACKEND`, `p2p_domain_size` / `PACE_P2P_DOMAIN_SIZE` override, and `PPComm` + RL weight resharding)
   - `contrib/pace/ThirdPartyNotices.txt`
 - **Minimal test set under `contrib/pace/test/`**:
-  - `contrib/pace/test/{test_ag.py,test_rs.py,test_sg.py,utils.py}`
+  - `contrib/pace/test/{test_ag.py,test_rs.py,test_sg.py,test_pp.py,test_pp_reshard.py,utils.py}`
 
 ---
 

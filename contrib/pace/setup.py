@@ -128,7 +128,7 @@ def get_extension_gin_cpp():
     # default --as-needed drops -lcuda from DT_NEEDED, and the built .so then
     # fails to load on real GPUs with "undefined symbol: cuGraphLaunch". Force
     # it back on (harmless on hosts with a real driver).
-    extra_link_args.extend(([] if nccl_a_path is None else [f'{nccl_a_path}']) + ['-Wl,--no-as-needed', '-lcuda', '-Wl,--as-needed', '-lnuma'])
+    extra_link_args.extend(([] if nccl_a_path is None else [f'{nccl_a_path}']) + ['-Wl,--no-as-needed', '-lcuda', '-Wl,--as-needed'])
 
     # Keep the statically-embedded NCCL copies local to this module so calls
     # inside pace_cpp resolve to the GIN-capable NCCL it was built against,

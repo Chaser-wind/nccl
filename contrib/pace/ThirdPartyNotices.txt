@@ -76,8 +76,3 @@ pybind11
   Project: https://github.com/pybind/pybind11
   License: BSD 3-Clause (not redistributed)
   Use:     Python bindings via `torch/python.h` and `pybind11/pybind11.h`.
-
-numactl / libnuma (`-lnuma`)
-  Project: https://github.com/numactl/numactl
-  License: LGPL-2.1 (dynamically linked system library, not redistributed)
-  Use:     Host NUMA affinity queries.

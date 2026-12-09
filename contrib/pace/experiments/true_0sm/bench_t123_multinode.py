@@ -486,6 +486,34 @@ def run_task3_multinode_pp_rl(group, rank: int, world_size: int, local_world_siz
         assert torch.all(r_prv == float(prv + 1)) and torch.all(r_nxt == float(-(nxt + 1)))
         _rank0_print(rank, "  [PASS] Multi-node 8-rank 1F1B bidirectional ring (32 MiB/dir, intra+inter)")
 
+        # 1b. Explicit ONE-SIDED inter-node PP send test:
+        #     Sender (node 0: ranks 0..3) sends a tensor that fits inside peer's
+        #     rdma_ring * slot_bytes buffer to rank+4 on node 1, synchronizes GPU,
+        #     overwrites its source buffer with zeros, and hits dist.barrier() BEFORE
+        #     node 1 (ranks 4..7) has even called pp.recv()!
+        onesided_bytes = 2 * 1024 * 1024  # 2 MiB <= 4 * 1 MiB (slot_unroll=64, rdma_ring=4)
+        onesided_elems = onesided_bytes // 2
+        if rank < 4:
+            dst_peer = rank + 4
+            torch.manual_seed(4242 + rank)
+            src_os = torch.randn((onesided_elems,), dtype=torch.bfloat16, device="cuda")
+            pp.send(src_os, dst_peer)
+            torch.cuda.synchronize()
+            # Mutate/destroy source buffer BEFORE receiver has even called pp.recv()!
+            src_os.zero_()
+            torch.cuda.synchronize()
+        dist.barrier()
+        if rank >= 4:
+            src_peer = rank - 4
+            torch.manual_seed(4242 + src_peer)
+            exp_os = torch.randn((onesided_elems,), dtype=torch.bfloat16, device="cuda")
+            recv_os = torch.zeros((onesided_elems,), dtype=torch.bfloat16, device="cuda")
+            pp.recv(recv_os, src_peer)
+            torch.cuda.synchronize()
+            assert torch.equal(recv_os, exp_os), f"[rank {rank}] One-sided inter-node PP send/recv mismatch!"
+        dist.barrier()
+        _rank0_print(rank, "  [PASS] Multi-node ONE-SIDED inter-node PP send (sender synced & zeroed src before receiver called recv)")
+
         # 2. Disjoint Train(node 0: PP=2, FSDP=2) -> Infer(node 1: PP=1, TP=4)
         src_s1 = ParallelStrategy(pp=2, fsdp=2, tp=1, start_rank=0)
         dst_s1 = ParallelStrategy(pp=1, tp=4, start_rank=4)

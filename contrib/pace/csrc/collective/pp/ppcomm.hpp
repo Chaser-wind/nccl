@@ -18,6 +18,7 @@
 #include <torch/types.h>
 
 #include "collective/pp/pp_ib_backend.hpp"
+#include "collective/pp/pp_sm.hpp"
 #include "runtime/gincomm.hpp"
 #include "services/event.hpp"
 
@@ -43,7 +44,9 @@ public:
            int device_id,
            std::vector<int> topo_key,
            bool has_nccl_comm = true,
-           int p2p_domain_size = 0);
+           int p2p_domain_size = 0,
+           int num_sms = 0,
+           int kernel_backend = 0);
     ~PPComm();
 
     int Connect(pybind11::bytearray head_info);
@@ -57,10 +60,12 @@ public:
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    int num_sms() const { return num_sms_; }
+    std::string kernel_backend_name() const;
     size_t slot_bytes() const { return slot_bytes_; }
     int ring_size() const { return intra_ring_; }
     int inter_ring_size() const { return inter_ring_; }
-    size_t intra_buffer_bytes() const { return static_cast<size_t>(intra_ring_) * slot_bytes_; }
+    size_t intra_buffer_bytes() const;
     size_t inter_buffer_bytes() const {
         return (num_inter_peers_ > 0) ? (static_cast<size_t>(inter_ring_) * slot_bytes_) : 0;
     }
@@ -98,11 +103,14 @@ private:
     at::cuda::CUDAStream resolve_user_stream(uint64_t stream_ptr) const;
 
     std::mutex lock_;
+    int num_sms_ = 0;
+    int intra_active_sms_ = 0;
     int intra_ring_ = 4;
     int inter_ring_ = 4;
     int num_inter_peers_ = 0;
     int send_ring_depth_ = 0;
     size_t slot_bytes_ = 0;
+    size_t sub_slot_bytes_ = 0;
     size_t inter_recv_base_ = 0;
     size_t inter_send_base_ = 0;
     size_t sig_base_offset_ = 0;
@@ -117,6 +125,7 @@ private:
     cudaStream_t inter_recv_stream_ = nullptr;
     std::shared_ptr<IbVerbsTransport> inter_ib_transport_;
     std::unique_ptr<PPInterDomainIbEngine> inter_ib_engine_;
+    std::unique_ptr<PPSmExecutor> sm_executor_;
 };
 
 }  // namespace pace

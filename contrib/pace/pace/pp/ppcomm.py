@@ -173,6 +173,8 @@ class PPComm(BaseComm):
             topo_key,
             self._has_nccl_comm_requested,
             c.resolved_p2p_domain_size(),
+            c.num_sms,
+            c.kernel_backend_code(),
         )
 
     @staticmethod
@@ -180,8 +182,14 @@ class PPComm(BaseComm):
         num_local_ranks: int,
         num_ranks: int,
         min_buffer_bytes: int = 0,
+        num_sms: int = 0,
+        kernel_backend: str = "auto",
     ) -> CommConfig:
-        """Return recommended 0-SM ring-buffer configuration for `PPComm`.
+        """Return recommended ring-buffer configuration for `PPComm`.
+
+        When `num_sms == 0`, returns the 0-SM Copy-Engine + one-sided IB Verbs
+        defaults. When `num_sms > 0`, returns SM-based DeepJIT (TMA / ThreadCopy)
+        ring defaults.
 
         If `min_buffer_bytes > 0`, chooses `slot_unroll`, `nvl_ring_size`, and
         `rdma_ring_size` so that per-peer one-sided buffer capacity
@@ -192,7 +200,16 @@ class PPComm(BaseComm):
             raise ValueError(
                 f"Invalid min_buffer_bytes={min_buffer_bytes!r}; expected integer >= 0"
             )
-        slot_unroll = 64 if num_local_ranks > 8 else 128
+        if isinstance(num_sms, bool) or not isinstance(num_sms, int) or num_sms < 0:
+            raise ValueError(
+                f"Invalid num_sms={num_sms!r}; expected integer >= 0"
+            )
+        if num_sms == 0:
+            slot_unroll = 64 if num_local_ranks > 8 else 128
+        else:
+            slot_unroll = 32 if num_local_ranks > 8 else 64
+            if num_local_ranks <= 8 and num_sms > slot_unroll:
+                slot_unroll = min(128, ((num_sms + 15) // 16) * 16)
         ring_size = 4
         if min_buffer_bytes > ring_size * slot_unroll * _SLOT_UNIT_BYTES:
             target_slot_bytes = (min_buffer_bytes + 3) // 4
@@ -205,8 +222,17 @@ class PPComm(BaseComm):
             slot_unroll=slot_unroll,
             nvl_ring_size=ring_size,
             rdma_ring_size=ring_size,
-            num_sms=0,
+            num_sms=num_sms,
+            kernel_backend=kernel_backend,
         )
+
+    @property
+    def num_sms(self) -> int:
+        return int(self.runtime.num_sms)
+
+    @property
+    def kernel_backend_name(self) -> str:
+        return str(self.runtime.kernel_backend_name)
 
     @property
     def p2p_domain_size(self) -> int:

@@ -112,11 +112,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_property_readonly("nccl_lsa_team_size", &pace::RSComm::nccl_lsa_team_size);
 
     pybind11::class_<pace::PPComm>(m, "PPComm")
-        .def(pybind11::init<int, int, int, int, int, int, int, std::vector<int>, bool, int>(),
+        .def(pybind11::init<int, int, int, int, int, int, int, std::vector<int>, bool, int, int, int>(),
              pybind11::arg("rank"), pybind11::arg("num_ranks"), pybind11::arg("num_local_ranks"),
              pybind11::arg("unroll") = 16, pybind11::arg("nvl_ring") = 4, pybind11::arg("rdma_ring") = 4,
              pybind11::arg("device_id") = -1, pybind11::arg("topo_key") = std::vector<int>{},
-             pybind11::arg("has_nccl_comm") = true, pybind11::arg("p2p_domain_size") = 0)
+             pybind11::arg("has_nccl_comm") = true, pybind11::arg("p2p_domain_size") = 0,
+             pybind11::arg("num_sms") = 0, pybind11::arg("kernel_backend") = 0)
         .def("get_head_info", [](pace::PPComm& s) { return s.comm.GenHeadInfo(); })
         .def("get_stream", [](pace::PPComm& s) { return s.comm.GetStream(); })
         .def("get_shared_memory_bytes", [](pace::PPComm& s) { return s.comm.GetSharedMemoryBytes(); })
@@ -131,6 +132,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_property_readonly("p2p_domain_size", &pace::PPComm::p2p_domain_size)
         .def_property_readonly("num_p2p_domains", &pace::PPComm::num_p2p_domains)
         .def_property_readonly("nccl_lsa_team_size", &pace::PPComm::nccl_lsa_team_size)
+        .def_property_readonly("num_sms", &pace::PPComm::num_sms)
+        .def_property_readonly("kernel_backend_name", &pace::PPComm::kernel_backend_name)
         .def_property_readonly("slot_bytes", &pace::PPComm::slot_bytes)
         .def_property_readonly("ring_size", &pace::PPComm::ring_size)
         .def_property_readonly("inter_ring_size", &pace::PPComm::inter_ring_size)

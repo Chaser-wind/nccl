@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include <nccl.h>
 
+#include "jit/pace_jit.hpp"
 #include "runtime/ib_verbs_transport.hpp"
 #include "util/error.hpp"
 #include "util/math.hpp"
@@ -83,26 +84,36 @@ PPComm::PPComm(int rank,
                int device_id,
                std::vector<int> topo_key,
                bool has_nccl_comm,
-               int p2p_domain_size)
+               int p2p_domain_size,
+               int num_sms,
+               int kernel_backend)
     : comm(rank,
            num_ranks,
            num_local_ranks,
            std::max(1, unroll),
            std::max(1, nvl_ring),
            std::max(1, rdma_ring),
-           /*num_sms=*/0,
+           num_sms < 0 ? 0 : num_sms,
            std::move(topo_key),
            /*marshals_args=*/false,
-           /*kernel_backend=*/0,
+           kernel_backend,
            p2p_domain_size),
+      num_sms_(num_sms),
       intra_ring_(std::max(1, nvl_ring)),
       inter_ring_(std::max(1, rdma_ring)),
       allow_nccl_comm_(has_nccl_comm) {
+    if (num_sms < 0) {
+        throw std::invalid_argument(
+            "Invalid num_sms=" + std::to_string(num_sms) + "; expected integer >= 0");
+    }
     if (device_id >= 0) {
         comm.topo.cuda_device_id = device_id;
     }
     const size_t eff_unroll = static_cast<size_t>(std::max(1, unroll));
     slot_bytes_ = kSlotUnitBytes * eff_unroll;
+    if (num_sms_ > 0) {
+        sm_executor_ = std::make_unique<PPSmExecutor>();
+    }
 
     comm.post_connect_fn = [this]() {
         const int nvl = comm.topo.nvl_local_ranks;
@@ -132,7 +143,20 @@ PPComm::PPComm(int rank,
 
         sig_base_offset_ = align_up<size_t>(
             static_cast<size_t>(nvl) * sizeof(void*), kSignalAlignBytes);
-        HOST_ASSERT(sig_base_offset_ + 2 * static_cast<size_t>(nvl) * sizeof(uint64_t) <= SIGNAL_BYTES);
+        if (num_sms_ > 0) {
+            compute_pp_sm_layout(
+                num_sms_,
+                nvl,
+                slot_bytes_,
+                sig_base_offset_,
+                SIGNAL_BYTES,
+                intra_active_sms_,
+                sub_slot_bytes_);
+        } else {
+            HOST_ASSERT(sig_base_offset_ + 2 * static_cast<size_t>(nvl) * sizeof(uint64_t) <= SIGNAL_BYTES);
+            intra_active_sms_ = 0;
+            sub_slot_bytes_ = 0;
+        }
 
         send_seq_.assign(static_cast<size_t>(nvl), 0);
         recv_seq_.assign(static_cast<size_t>(nvl), 0);
@@ -189,6 +213,12 @@ int PPComm::ConnectNccl(pybind11::bytearray head_info) {
 }
 
 void PPComm::Destroy() {
+    if (sm_executor_) {
+        if (comm.transport.active) {
+            CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
+        }
+        sm_executor_->destroy();
+    }
     if (inter_ib_engine_ || inter_ib_transport_ || inter_recv_stream_ != nullptr) {
         if (comm.transport.active) {
             CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
@@ -233,6 +263,22 @@ bool PPComm::is_p2p_peer(int peer_rank) const {
 
 std::string PPComm::inter_backend_name() const {
     return inter_ib_engine_ ? std::string("ib_verbs_onesided") : std::string("none");
+}
+
+std::string PPComm::kernel_backend_name() const {
+    if (num_sms_ == 0) {
+        return "0sm";
+    }
+    return std::string(pace::jit::kernel_backend_name(
+        pace::jit::resolve_kernel_backend(comm.launch.kernel_backend)));
+}
+
+size_t PPComm::intra_buffer_bytes() const {
+    if (num_sms_ > 0) {
+        return static_cast<size_t>(intra_ring_) *
+               static_cast<size_t>(intra_active_sms_) * sub_slot_bytes_;
+    }
+    return static_cast<size_t>(intra_ring_) * slot_bytes_;
 }
 
 void* PPComm::peer_recv_slot_ptr(int dst_local, int src_local, uint64_t seq) const {
@@ -616,6 +662,51 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
                     join_stream.stream()));
             }
         }
+    }
+
+    if (num_sms_ > 0) {
+        if (!has_self && !has_intra_sends && !has_intra_recvs &&
+            !has_inter_sends && !has_inter_recvs) {
+            return entry_evt;
+        }
+        if (has_intra_sends || has_intra_recvs || has_inter_sends || has_inter_recvs) {
+            HOST_ASSERT(sm_executor_ != nullptr);
+            if (!has_self) {
+                stream_wait(join_stream, entry_evt);
+            }
+            PPSmBatchInput sm_in{};
+            sm_in.intra_sends = &intra_sends;
+            sm_in.intra_recvs = &intra_recvs;
+            sm_in.inter_sends = &inter_sends;
+            sm_in.inter_recvs = &inter_recvs;
+            sm_in.rank = comm.topo.rank;
+            sm_in.nvl_local_ranks = comm.topo.nvl_local_ranks;
+            sm_in.intra_ring = intra_ring_;
+            sm_in.inter_ring = inter_ring_;
+            sm_in.send_ring_depth = send_ring_depth_;
+            sm_in.num_inter_peers = num_inter_peers_;
+            sm_in.num_sms = num_sms_;
+            sm_in.intra_active_sms = intra_active_sms_;
+            sm_in.kernel_backend = comm.launch.kernel_backend;
+            sm_in.slot_bytes = slot_bytes_;
+            sm_in.sub_slot_bytes = sub_slot_bytes_;
+            sm_in.buffer_bytes = comm.buffer.buffer_bytes;
+            sm_in.sig_base_offset = sig_base_offset_;
+            sm_in.inter_recv_base = inter_recv_base_;
+            sm_in.inter_send_base = inter_send_base_;
+            sm_in.data_buffer = comm.buffer.data_buffer;
+            sm_in.signal_buffer = comm.buffer.signal_buffer;
+            sm_in.inter_send_seq = &inter_send_seq_;
+            sm_in.inter_recv_seq = &inter_recv_seq_;
+            sm_in.local_send_cursor = &local_send_cursor_;
+            sm_in.inter_ib_engine = inter_ib_engine_.get();
+            sm_executor_->launch_batch(sm_in, join_stream);
+        }
+        EventHandle done_evt(join_stream);
+        if (!async_op) {
+            stream_wait(user_stream, done_evt);
+        }
+        return done_evt;
     }
 
     if (has_intra_sends) {

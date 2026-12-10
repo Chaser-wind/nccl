@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef PACE_COLLECTIVE_PP_PP_SM_HPP_
+#define PACE_COLLECTIVE_PP_PP_SM_HPP_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
+#include "collective/pp/pp_ib_backend.hpp"
+#include "services/event.hpp"
+
+namespace pace {
+
+struct P2POpDesc;
+
+// Host mirrors of pace_jit::pp POD structs (must match pp_common.cuh byte-for-byte).
+struct alignas(16) PPIntraOp {
+    uint64_t ptr = 0;
+    uint64_t nbytes = 0;
+    int32_t peer_local = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPIntraOp) == 32, "PPIntraOp size mismatch");
+
+struct alignas(8) PPIntraPeerBucket {
+    int32_t peer_local = 0;
+    int32_t op_offset = 0;
+    int32_t op_count = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPIntraPeerBucket) == 16, "PPIntraPeerBucket size mismatch");
+
+struct alignas(16) PPInterSendChunk {
+    uint64_t user_src = 0;
+    uint64_t stage_dst = 0;
+    uint64_t freed_flag_addr = 0;
+    uint64_t staged_flag_addr = 0;
+    uint64_t stage_round = 0;
+    uint32_t chunk_bytes = 0;
+    uint32_t local_slot = 0;
+};
+static_assert(sizeof(PPInterSendChunk) == 48, "PPInterSendChunk size mismatch");
+
+struct alignas(8) PPInterSendSlotBucket {
+    int32_t local_slot = 0;
+    int32_t chunk_offset = 0;
+    int32_t chunk_count = 0;
+    int32_t owner_sm = 0;
+    int32_t cursor = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPInterSendSlotBucket) == 24, "PPInterSendSlotBucket size mismatch");
+
+struct alignas(16) PPInterRecvChunk {
+    uint64_t stage_src = 0;
+    uint64_t user_dst = 0;
+    uint64_t ready_flag_addr = 0;
+    uint64_t acked_flag_addr = 0;
+    uint64_t recv_seq = 0;
+    uint32_t chunk_bytes = 0;
+    uint32_t _pad = 0;
+};
+static_assert(sizeof(PPInterRecvChunk) == 48, "PPInterRecvChunk size mismatch");
+
+struct alignas(8) PPInterRecvPeerBucket {
+    int32_t dense_src = 0;
+    int32_t chunk_offset = 0;
+    int32_t chunk_count = 0;
+    int32_t owner_sm = 0;
+    int32_t cursor = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPInterRecvPeerBucket) == 24, "PPInterRecvPeerBucket size mismatch");
+
+struct PPBatchParams {
+    void* data_buffer = nullptr;
+    void* signal_buffer = nullptr;
+    uint64_t buffer_bytes = 0;
+    uint64_t sig_base_offset = 0;
+    uint64_t slot_bytes = 0;
+    uint64_t sub_slot_bytes = 0;
+    int32_t rank = 0;
+    int32_t intra_active_sms = 1;
+
+    PPIntraOp inline_send_op{};
+    PPIntraOp inline_recv_op{};
+
+    const PPIntraPeerBucket* intra_send_buckets = nullptr;
+    const PPIntraOp* intra_send_ops = nullptr;
+    const PPIntraPeerBucket* intra_recv_buckets = nullptr;
+    const PPIntraOp* intra_recv_ops = nullptr;
+
+    PPInterSendSlotBucket* inter_send_buckets = nullptr;
+    const PPInterSendChunk* inter_send_chunks = nullptr;
+    PPInterRecvPeerBucket* inter_recv_buckets = nullptr;
+    const PPInterRecvChunk* inter_recv_chunks = nullptr;
+
+    int32_t num_intra_send_buckets = 0;
+    int32_t num_intra_recv_buckets = 0;
+    int32_t num_inter_send_buckets = 0;
+    int32_t num_inter_recv_buckets = 0;
+    int32_t use_inline_send = 0;
+    int32_t use_inline_recv = 0;
+};
+
+// Compute SM intra-domain sub-slot layout ensuring sub_slot_bytes is 32B-aligned,
+// >= 16 KiB, and per-(peer, sm_id) 64B signal blocks fit inside SIGNAL_BYTES.
+void compute_pp_sm_layout(
+    int num_sms,
+    int nvl_local_ranks,
+    size_t slot_bytes,
+    size_t sig_base_offset,
+    size_t signal_bytes,
+    int& out_intra_active_sms,
+    size_t& out_sub_slot_bytes);
+
+struct PPSmBatchInput {
+    const std::vector<P2POpDesc>* intra_sends = nullptr;
+    const std::vector<P2POpDesc>* intra_recvs = nullptr;
+    const std::vector<P2POpDesc>* inter_sends = nullptr;
+    const std::vector<P2POpDesc>* inter_recvs = nullptr;
+
+    int rank = 0;
+    int nvl_local_ranks = 1;
+    int intra_ring = 4;
+    int inter_ring = 4;
+    int send_ring_depth = 0;
+    int num_inter_peers = 0;
+    int num_sms = 0;
+    int intra_active_sms = 1;
+    int kernel_backend = 0;
+
+    size_t slot_bytes = 0;
+    size_t sub_slot_bytes = 0;
+    size_t buffer_bytes = 0;
+    size_t sig_base_offset = 0;
+    size_t inter_recv_base = 0;
+    size_t inter_send_base = 0;
+
+    void* data_buffer = nullptr;
+    void* signal_buffer = nullptr;
+
+    std::vector<uint64_t>* inter_send_seq = nullptr;
+    std::vector<uint64_t>* inter_recv_seq = nullptr;
+    uint64_t* local_send_cursor = nullptr;
+    PPInterDomainIbEngine* inter_ib_engine = nullptr;
+};
+
+class PPSmExecutor {
+public:
+    PPSmExecutor() = default;
+    ~PPSmExecutor();
+
+    PPSmExecutor(const PPSmExecutor&) = delete;
+    PPSmExecutor& operator=(const PPSmExecutor&) = delete;
+
+    void launch_batch(const PPSmBatchInput& in, const at::cuda::CUDAStream& stream);
+    void destroy();
+
+private:
+    static constexpr size_t kDescRingSize = 64;
+
+    struct DescSlot {
+        uint8_t* host_buf = nullptr;
+        uint8_t* dev_buf = nullptr;
+        size_t cap_bytes = 0;
+        std::optional<EventHandle> done_evt;
+    };
+
+    DescSlot& acquire_desc_slot(size_t needed_bytes);
+
+    std::array<DescSlot, kDescRingSize> desc_ring_{};
+    size_t desc_cursor_ = 0;
+};
+
+}  // namespace pace
+
+#endif  // PACE_COLLECTIVE_PP_PP_SM_HPP_

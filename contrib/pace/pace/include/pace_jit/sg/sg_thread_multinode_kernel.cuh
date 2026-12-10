@@ -38,16 +38,6 @@ constexpr int kUnrollFactor = PACE_SG_UNROLL_FACTOR;
 constexpr bool kLogZ = (PACE_SG_LOG_Z != 0);
 constexpr bool kGeneralStridedH = (PACE_SG_GENERAL_STRIDED_H != 0);
 
-__device__ __forceinline__ void sg_gin_lock(int* lock_ptr) {
-    while (atomicCAS_block(lock_ptr, 0, 1) != 0) {}
-    __threadfence_block();
-}
-
-__device__ __forceinline__ void sg_gin_unlock(int* lock_ptr) {
-    __threadfence_block();
-    atomicExch_block(lock_ptr, 0);
-}
-
 }  // namespace pace_sg_mn
 
 extern "C" __global__ void __launch_bounds__(GIN_CTA_THREADS, 1)
@@ -138,12 +128,13 @@ pace_sg_thread_multinode_kernel(
         }
     }
 
+    const size_t sig_base_off = sg_sig_base_offset(num_local_ranks);
     auto sig_ptr = [&](const int& peer) -> uint8_t* {
         if (peer == local_rank) {
-            return reinterpret_cast<uint8_t*>(gmem_barrier) + 1024;
+            return reinterpret_cast<uint8_t*>(gmem_barrier) + sig_base_off;
         }
         return reinterpret_cast<uint8_t*>(__ldg(reinterpret_cast<const uint64_t*>(gmem_barrier) + peer)) +
-               (reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr)) + 1024;
+               (reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr)) + sig_base_off;
     };
 
     auto c1_gstart_ptr = [&]() {
@@ -237,7 +228,7 @@ pace_sg_thread_multinode_kernel(
             const uint32_t slot_idx = c1_progress;
             const size_t gslot = gstart_id + slot_idx;
 
-            if (slot_idx >= static_cast<uint32_t>(R)) {
+            if (gslot >= static_cast<size_t>(R)) {
                 const uint64_t wait_val = gslot + 1 - R;
                 const int total = num_nodes * num_local_ranks;
                 for (int i = c1_tid; i < total; i += C1_THREADS) {
@@ -256,13 +247,17 @@ pace_sg_thread_multinode_kernel(
                 WG_BAR_SYNC(1, C1_THREADS);
             }
 
+            const bool hypernode_batched_sig = kSingleNode && (num_local_ranks > 8);
+            constexpr int kSigBatch = 4;
+
             for (int __p = 0; __p < num_nodes; ++__p) {
-                const int _p = (__p + static_cast<int>(sm_id)) % num_nodes;
+                const int _p = (node_id + ((__p + static_cast<int>(sm_id)) % num_nodes)) % num_nodes;
                 const auto f4start = smf4start + static_cast<int>(slot_idx) * slot_f4;
                 const auto nfloat4 = (static_cast<int>(slot_idx) < unrolled_times) ? slot_f4 : tailf4;
 
+                int batch_start = 0;
                 for (int __lr = 0; __lr < num_local_ranks; ++__lr) {
-                    const int local_rank_ = (__lr + local_rank + 1) % num_local_ranks;
+                    const int local_rank_ = (local_rank + ((__lr + static_cast<int>(sm_id)) % num_local_ranks)) % num_local_ranks;
                     const auto dst_rank = _p * num_local_ranks + local_rank_;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
@@ -303,261 +298,310 @@ pace_sg_thread_multinode_kernel(
                             UNROLLED_GROUP_COPY(kUnrollFactor, c1_tid, C1_THREADS, nfloat4, st_ptr, f4start, ld_func, st_na_global);
                         }
                     }
+                    if (hypernode_batched_sig &&
+                        (((__lr - batch_start + 1) == kSigBatch) || (__lr + 1 == num_local_ranks))) {
+                        __threadfence_system();
+                        WG_BAR_SYNC(1, C1_THREADS);
+                        if (warp_id == 0 && lane_id == 0) {
+                            for (int b = batch_start; b <= __lr; ++b) {
+                                const int b_peer = (local_rank + ((b + static_cast<int>(sm_id)) % num_local_ranks)) % num_local_ranks;
+                                st_release_sys_global(c1_done_st_ptr(_p, b_peer), gslot + 1);
+                            }
+                        }
+                        batch_start = __lr + 1;
+                    }
                 }
-                __threadfence_system();
-                WG_BAR_SYNC(1, C1_THREADS);
-                if (warp_id == 0 && lane_id < num_local_ranks) {
-                    st_release_sys_global(c1_done_st_ptr(_p, lane_id), gslot + 1);
+                if (!hypernode_batched_sig) {
+                    __threadfence_system();
+                    WG_BAR_SYNC(1, C1_THREADS);
+                    if (warp_id == 0) {
+                        for (int p = static_cast<int>(lane_id); p < num_local_ranks; p += 32) {
+                            st_release_sys_global(c1_done_st_ptr(_p, p), gslot + 1);
+                        }
+                    }
                 }
             }
             c1_progress++;
         }
     } else if (warp_id < C1_WARPS + CORD_WARPS) {
         if constexpr (!kSingleNode) {
-            const int cord_subrole = warp_id - C1_WARPS;
-            if (cord_subrole == 0) {
-                for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
-                    const size_t pending_slot = gstart_id + slot + 1;
-                    const size_t valid_sub_bytes = (static_cast<int>(slot) < unrolled_times)
-                        ? slot_bytes
-                        : static_cast<size_t>(tailf4) * sizeof(float4);
-                    for (int N = 0; N < num_nodes; ++N) {
-                        if (N == node_id) continue;
-                        auto bt = clock64();
-                        uint64_t mn;
-                        do {
-                            mn = UINT64_MAX;
-                            if (lane_id < num_local_ranks) {
-                                mn = ld_acquire_sys_global(c2_got_ld_ptr(N, lane_id));
-                            }
-                            mn = warp_reduce_min(mn);
-                            if (mn < pending_slot && clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                                if (lane_id == 0) {
-                                    printf("[rank %d sm %u] cord gin.put stuck N=%d slot=%u pending=%lu min=%lu\n",
-                                           rank, sm_id, N, slot, static_cast<unsigned long>(pending_slot),
-                                           static_cast<unsigned long>(mn));
+            if (num_nodes > 1) {
+                const int cord_subrole = warp_id - C1_WARPS;
+                if (cord_subrole == 0) {
+                    for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
+                        const size_t pending_slot = gstart_id + slot + 1;
+                        const size_t valid_sub_bytes = (static_cast<int>(slot) < unrolled_times)
+                            ? slot_bytes
+                            : static_cast<size_t>(tailf4) * sizeof(float4);
+                        for (int n = 0; n < num_nodes - 1; ++n) {
+                            const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                            auto bt = clock64();
+                            uint64_t mn;
+                            do {
+                                mn = UINT64_MAX;
+                                for (int p = static_cast<int>(lane_id); p < num_local_ranks; p += 32) {
+                                    const uint64_t v = ld_acquire_sys_global(c2_got_ld_ptr(N, p));
+                                    if (v < mn) mn = v;
                                 }
-                                __trap();
-                            }
-                        } while (mn < pending_slot);
-                        if (elect_one_sync()) {
-                            const int target = N * num_local_ranks + local_rank;
-                            const uint64_t dst_base = rdma_recv_offset(node_id, pending_slot - 1);
-                            const uint64_t src_base = rdma_send_offset(N, pending_slot - 1);
-                            sg_gin_lock(&s_gin_lock);
-                            if (valid_sub_bytes >= slot_bytes) {
-                                const size_t batch_bytes = slot_bytes * num_local_ranks;
-                                gin.put(world, target, gin_win, dst_base, gin_win, src_base,
-                                        batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
-                            } else {
-                                for (int s = 0; s < num_local_ranks; ++s) {
-                                    const uint64_t sub_off = static_cast<uint64_t>(s) * slot_bytes;
-                                    if (s < num_local_ranks - 1) {
-                                        gin.put(world, target, gin_win, dst_base + sub_off,
-                                                gin_win, src_base + sub_off, valid_sub_bytes, ncclGin_None{});
-                                    } else {
-                                        gin.put(world, target, gin_win, dst_base + sub_off,
-                                                gin_win, src_base + sub_off, valid_sub_bytes,
-                                                ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                mn = warp_reduce_min(mn);
+                                if (mn < pending_slot && clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                    if (lane_id == 0) {
+                                        printf("[rank %d sm %u] cord gin.put stuck N=%d slot=%u pending=%lu min=%lu\n",
+                                               rank, sm_id, N, slot, static_cast<unsigned long>(pending_slot),
+                                               static_cast<unsigned long>(mn));
+                                    }
+                                    __trap();
+                                }
+                            } while (mn < pending_slot);
+                            if (elect_one_sync()) {
+                                const int target = N * num_local_ranks + local_rank;
+                                const uint64_t dst_base = rdma_recv_offset(node_id, pending_slot - 1);
+                                const uint64_t src_base = rdma_send_offset(N, pending_slot - 1);
+                                sg_gin_lock(&s_gin_lock);
+                                if (valid_sub_bytes >= slot_bytes) {
+                                    const size_t batch_bytes = slot_bytes * num_local_ranks;
+                                    gin.put(world, target, gin_win, dst_base, gin_win, src_base,
+                                            batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                } else {
+                                    for (int s = 0; s < num_local_ranks; ++s) {
+                                        const uint64_t sub_off = static_cast<uint64_t>(s) * slot_bytes;
+                                        if (s < num_local_ranks - 1) {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes, ncclGin_None{});
+                                        } else {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes,
+                                                    ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                        }
                                     }
                                 }
+                                sg_gin_unlock(&s_gin_lock);
+                            }
+                            __syncwarp();
+                        }
+                    }
+                } else if (cord_subrole == 1) {
+                    for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
+                        const size_t wait_slot = gstart_id + slot + 1;
+                        if (elect_one_sync()) {
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(rdma_picked_sig_r_index(N)),
+                                                          N * num_local_ranks + local_rank, static_cast<int>(sm_id));
+                            }
+                        }
+                        __syncwarp();
+                        for (int p = static_cast<int>(lane_id); p < num_local_ranks; p += 32) {
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                st_release_sys_global(c2_ack_st_ptr(N, p), wait_slot);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                } else if (cord_subrole == 2) {
+                    for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
+                        const size_t wait_slot = gstart_id + slot + 1;
+                        if (elect_one_sync()) {
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(rdma_ready_sig_r_index(N)),
+                                                          N * num_local_ranks + local_rank, static_cast<int>(sm_id));
+                            }
+                        }
+                        __syncwarp();
+                        if (elect_one_sync()) {
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                st_release_sys_global(c3_signal_ptr(N), wait_slot);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                } else {
+                    for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
+                        const size_t wait_slot = gstart_id + slot + 1;
+                        if (elect_one_sync()) {
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                LL_READ_64GE(wait_slot, c3_ack_ptr(N), N * num_local_ranks + local_rank);
+                            }
+                        }
+                        __syncwarp();
+                        if (elect_one_sync()) {
+                            sg_gin_lock(&s_gin_lock);
+                            for (int n = 0; n < num_nodes - 1; ++n) {
+                                const int N = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (num_nodes - 1))) % num_nodes;
+                                gin.signal(world, N * num_local_ranks + local_rank,
+                                           ncclGin_SignalInc{rdma_picked_sig_w_index()});
                             }
                             sg_gin_unlock(&s_gin_lock);
                         }
                         __syncwarp();
                     }
                 }
-            } else if (cord_subrole == 1) {
-                for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
-                    const size_t wait_slot = gstart_id + slot + 1;
-                    if (elect_one_sync()) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(rdma_picked_sig_r_index(N)),
-                                                      N * num_local_ranks + local_rank, static_cast<int>(sm_id));
-                        }
-                    }
-                    __syncwarp();
-                    if (lane_id < num_local_ranks) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            st_release_sys_global(c2_ack_st_ptr(N, lane_id), wait_slot);
-                        }
-                    }
-                    __syncwarp();
-                }
-            } else if (cord_subrole == 2) {
-                for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
-                    const size_t wait_slot = gstart_id + slot + 1;
-                    if (elect_one_sync()) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(rdma_ready_sig_r_index(N)),
-                                                      N * num_local_ranks + local_rank, static_cast<int>(sm_id));
-                        }
-                    }
-                    __syncwarp();
-                    if (elect_one_sync()) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            st_release_sys_global(c3_signal_ptr(N), wait_slot);
-                        }
-                    }
-                    __syncwarp();
-                }
-            } else {
-                for (uint32_t slot = 0; slot < static_cast<uint32_t>(seg_batch); ++slot) {
-                    const size_t wait_slot = gstart_id + slot + 1;
-                    if (elect_one_sync()) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            LL_READ_64GE(wait_slot, c3_ack_ptr(N), N * num_local_ranks + local_rank);
-                        }
-                    }
-                    __syncwarp();
-                    if (elect_one_sync()) {
-                        sg_gin_lock(&s_gin_lock);
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            gin.signal(world, N * num_local_ranks + local_rank,
-                                       ncclGin_SignalInc{rdma_picked_sig_w_index()});
-                        }
-                        sg_gin_unlock(&s_gin_lock);
-                    }
-                    __syncwarp();
-                }
             }
         }
     } else {
-        DEVICE_ASSERT(num_local_ranks <= 32 && num_nodes <= 64);
         const int c_tid = threadIdx.x - (C1_WARPS + CORD_WARPS) * 32;
         const int c_first_warp = C1_WARPS + CORD_WARPS;
-        uint64_t c2_target = 0;
-        for (int s = 0; s < num_local_ranks; ++s) c2_target |= (1ull << s);
-        uint64_t c3_target = 0;
-        if constexpr (!kSingleNode) {
-            for (int N = 0; N < num_nodes; ++N) {
-                if (N != node_id) c3_target |= (1ull << N);
-            }
-        }
-        __shared__ uint64_t c2_new_mask;
-        __shared__ uint64_t c3_new_mask;
+        constexpr int kWaveWords = 8;
+        constexpr int kWaveBits = kWaveWords * 64;
+        __shared__ SgBitset<kWaveWords> s_c2_new;
+        __shared__ SgBitset<kWaveWords> s_c3_new;
+        __shared__ int s_wave_done_cnt;
+
+        const int n_c2_waves = ceil_div(num_local_ranks, kWaveBits);
+        const int n_c3_waves = kSingleNode ? 0 : ceil_div(num_nodes, kWaveBits);
+        const int n_waves = (n_c2_waves > n_c3_waves) ? n_c2_waves : n_c3_waves;
+
         uint32_t c_progress = 0;
         while (c_progress < static_cast<uint32_t>(seg_batch)) {
             const uint32_t slot_idx = c_progress;
             const size_t gslot = gstart_id + slot_idx;
-            uint64_t c2_processed = 0;
-            uint64_t c3_processed = 0;
-            while (c2_processed != c2_target || c3_processed != c3_target) {
-                if (warp_id == c_first_warp) {
-                    uint64_t c2_new = 0, c3_new = 0;
-                    auto bt = clock64();
-                    while (c2_new == 0 && c3_new == 0) {
-                        uint64_t c2_ready = 0, c3_ready = 0;
-                        for (int s = 0; s < num_local_ranks; ++s) {
-                            if (s == local_rank) { c2_ready |= (1ull << s); continue; }
-                            if (c2_processed & (1ull << s)) continue;
-                            if (ld_acquire_sys_global(c2_got_ld_ptr(node_id, s)) >= gslot + 1) {
-                                c2_ready |= (1ull << s);
-                            }
-                        }
-                        if constexpr (!kSingleNode) {
-                            for (int N = 0; N < num_nodes; ++N) {
-                                if (N == node_id) continue;
-                                if (c3_processed & (1ull << N)) continue;
-                                if (ld_acquire_sys_global(c3_signal_ptr(N)) >= gslot + 1) {
-                                    c3_ready |= (1ull << N);
+            const auto f4start = smf4start + static_cast<int>(slot_idx) * slot_f4;
+            const auto nfloat4 = (static_cast<int>(slot_idx) < unrolled_times) ? slot_f4 : tailf4;
+
+            for (int wave = 0; wave < n_waves; ++wave) {
+                const int c2_lo = wave * kWaveBits;
+                const int c2_hi = (c2_lo + kWaveBits < num_local_ranks) ? (c2_lo + kWaveBits) : num_local_ranks;
+                const int c2_len = (c2_lo < c2_hi) ? (c2_hi - c2_lo) : 0;
+
+                const int c3_lo = wave * kWaveBits;
+                const int c3_hi = (!kSingleNode && c3_lo < num_nodes)
+                    ? ((c3_lo + kWaveBits < num_nodes) ? (c3_lo + kWaveBits) : num_nodes)
+                    : c3_lo;
+                const int c3_len = (!kSingleNode && c3_lo < c3_hi) ? (c3_hi - c3_lo) : 0;
+                const int c3_skip = (!kSingleNode && node_id >= c3_lo && node_id < c3_hi) ? 1 : 0;
+                const int target_cnt = c2_len + (c3_len - c3_skip);
+                if (target_cnt == 0) continue;
+
+                SgBitset<kWaveWords> c2_processed;
+                SgBitset<kWaveWords> c3_processed;
+                int done_cnt = 0;
+                if (warp_id == c_first_warp && lane_id == 0) {
+                    c2_processed.clear();
+                    c3_processed.clear();
+                }
+
+                while (true) {
+                    if (warp_id == c_first_warp && lane_id == 0) {
+                        SgBitset<kWaveWords> c2_new;
+                        SgBitset<kWaveWords> c3_new;
+                        c2_new.clear();
+                        c3_new.clear();
+                        auto bt = clock64();
+                        while (!c2_new.any() && !c3_new.any()) {
+                            for (int idx = 0; idx < c2_len; ++idx) {
+                                if (c2_processed.test(idx)) continue;
+                                const int s = c2_lo + idx;
+                                if (s == local_rank ||
+                                    ld_acquire_sys_global(c2_got_ld_ptr(node_id, s)) >= gslot + 1) {
+                                    c2_new.set(idx);
+                                    c2_processed.set(idx);
+                                    ++done_cnt;
                                 }
                             }
-                        }
-                        c2_new = c2_ready & ~c2_processed;
-                        c3_new = c3_ready & ~c3_processed;
-                        if (c2_new == 0 && c3_new == 0 && clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                            if (lane_id == 0) {
-                                printf("[rank %d sm %u] consumer wait stuck slot=%u want=%lu\n",
-                                       rank, sm_id, slot_idx, static_cast<unsigned long>(gslot + 1));
+                            if constexpr (!kSingleNode) {
+                                for (int idx = 0; idx < c3_len; ++idx) {
+                                    const int N = c3_lo + idx;
+                                    if (N == node_id) continue;
+                                    if (c3_processed.test(idx)) continue;
+                                    if (ld_acquire_sys_global(c3_signal_ptr(N)) >= gslot + 1) {
+                                        c3_new.set(idx);
+                                        c3_processed.set(idx);
+                                        ++done_cnt;
+                                    }
+                                }
+                            }
+                            if (!c2_new.any() && !c3_new.any() && clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                printf("[rank %d sm %u] consumer wait stuck slot=%u want=%lu done=%d/%d\n",
+                                       rank, sm_id, slot_idx, static_cast<unsigned long>(gslot + 1),
+                                       done_cnt, target_cnt);
                                 __trap();
                             }
                         }
+                        s_c2_new = c2_new;
+                        s_c3_new = c3_new;
+                        s_wave_done_cnt = done_cnt;
                     }
-                    c2_new_mask = c2_new;
-                    c3_new_mask = c3_new;
-                }
-                WG_BAR_SYNC(2, C_THREADS);
-                const uint64_t c2_new = c2_new_mask;
-                const uint64_t c3_new = c3_new_mask;
-                const auto f4start = smf4start + static_cast<int>(slot_idx) * slot_f4;
-                const auto nfloat4 = (static_cast<int>(slot_idx) < unrolled_times) ? slot_f4 : tailf4;
-                for (int __p = 0; __p < num_local_ranks; ++__p) {
-                    const int _p = (__p + static_cast<int>(sm_id)) % num_local_ranks;
-                    if (_p == local_rank) continue;
-                    if (!(c2_new & (1ull << _p))) continue;
-                    const int src_rank = node_id * num_local_ranks + _p;
-                    auto ld_ptr = my_send_ld_ptr(gslot, _p);
-                    int out_tidx = -1, out_cbound = -1, out_lb = 0;
-                    uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
-                    auto st_func = [&](const int& f4idx, const float4& value) {
-                        sg_unified_st<kDstFlat, kLogZ, float4>(
-                            nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f4idx,
-                            out_tidx, out_cbound, out_lb, out_Z, out_Z_log2, out_Z_mask, coptr, value);
-                    };
-                    if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
-                        auto f8_st_func = [&](const int& f8idx, const float8& value) {
-                            sg_unified_st<kDstFlat, kLogZ, float8>(
-                                nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f8idx * 2,
+                    WG_BAR_SYNC(2, C_THREADS);
+                    const int cur_done = s_wave_done_cnt;
+
+                    for (int __p = 0; __p < c2_len; ++__p) {
+                        const int idx = (__p + static_cast<int>(sm_id)) % c2_len;
+                        if (!s_c2_new.test(idx)) continue;
+                        const int _p = c2_lo + idx;
+                        if (_p == local_rank) continue;
+                        const int src_rank = node_id * num_local_ranks + _p;
+                        auto ld_ptr = my_send_ld_ptr(gslot, _p);
+                        int out_tidx = -1, out_cbound = -1, out_lb = 0;
+                        uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
+                        auto st_func = [&](const int& f4idx, const float4& value) {
+                            sg_unified_st<kDstFlat, kLogZ, float4>(
+                                nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f4idx,
                                 out_tidx, out_cbound, out_lb, out_Z, out_Z_log2, out_Z_mask, coptr, value);
                         };
-                        UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4 / 2, f4start / 2, reinterpret_cast<const float8*>(ld_ptr), ld_nc_global, f8_st_func);
-                    } else {
-                        UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4, f4start, ld_ptr, ld_nc_global, st_func);
-                    }
-                }
-                if constexpr (!kSingleNode) {
-                    for (int __node = 0; __node < num_nodes; ++__node) {
-                        const int _node = (__node + static_cast<int>(sm_id)) % num_nodes;
-                        if (_node == node_id) continue;
-                        if (!(c3_new & (1ull << _node))) continue;
-                        for (int __p = 0; __p < num_local_ranks; ++__p) {
-                            const int _p = (__p + static_cast<int>(sm_id)) % num_local_ranks;
-                            const int src_rank = _node * num_local_ranks + _p;
-                            auto ld_ptr = my_recv_ptr(_node, _p, gslot);
-                            int out_tidx = -1, out_cbound = -1, out_lb = 0;
-                            uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
-                            auto st_func = [&](const int& f4idx, const float4& value) {
-                                sg_unified_st<kDstFlat, kLogZ, float4>(
-                                    nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f4idx,
+                        if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
+                            auto f8_st_func = [&](const int& f8idx, const float8& value) {
+                                sg_unified_st<kDstFlat, kLogZ, float8>(
+                                    nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f8idx * 2,
                                     out_tidx, out_cbound, out_lb, out_Z, out_Z_log2, out_Z_mask, coptr, value);
                             };
-                            if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
-                                auto f8_st_func = [&](const int& f8idx, const float8& value) {
-                                    sg_unified_st<kDstFlat, kLogZ, float8>(
-                                        nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f8idx * 2,
+                            UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4 / 2, f4start / 2, reinterpret_cast<const float8*>(ld_ptr), ld_nc_global, f8_st_func);
+                        } else {
+                            UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4, f4start, ld_ptr, ld_nc_global, st_func);
+                        }
+                    }
+                    if constexpr (!kSingleNode) {
+                        for (int __node = 0; __node < c3_len; ++__node) {
+                            const int nidx = (__node + static_cast<int>(sm_id)) % c3_len;
+                            if (!s_c3_new.test(nidx)) continue;
+                            const int _node = c3_lo + nidx;
+                            if (_node == node_id) continue;
+                            for (int __p = 0; __p < num_local_ranks; ++__p) {
+                                const int _p = (local_rank + ((__p + static_cast<int>(sm_id)) % num_local_ranks)) % num_local_ranks;
+                                const int src_rank = _node * num_local_ranks + _p;
+                                auto ld_ptr = my_recv_ptr(_node, _p, gslot);
+                                int out_tidx = -1, out_cbound = -1, out_lb = 0;
+                                uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
+                                auto st_func = [&](const int& f4idx, const float4& value) {
+                                    sg_unified_st<kDstFlat, kLogZ, float4>(
+                                        nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f4idx,
                                         out_tidx, out_cbound, out_lb, out_Z, out_Z_log2, out_Z_mask, coptr, value);
                                 };
-                                UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4 / 2, f4start / 2, reinterpret_cast<const float8*>(ld_ptr), ld_nc_global, f8_st_func);
-                            } else {
-                                UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4, f4start, ld_ptr, ld_nc_global, st_func);
+                                if constexpr (kF8 && SG_F8_ARCH_SUPPORTED) {
+                                    auto f8_st_func = [&](const int& f8idx, const float8& value) {
+                                        sg_unified_st<kDstFlat, kLogZ, float8>(
+                                            nargs, cached_args, prefix_f4, tensor_f4, src_rank, num_ranks, f8idx * 2,
+                                            out_tidx, out_cbound, out_lb, out_Z, out_Z_log2, out_Z_mask, coptr, value);
+                                    };
+                                    UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4 / 2, f4start / 2, reinterpret_cast<const float8*>(ld_ptr), ld_nc_global, f8_st_func);
+                                } else {
+                                    UNROLLED_GROUP_COPY(kUnrollFactor, c_tid, C_THREADS, nfloat4, f4start, ld_ptr, ld_nc_global, st_func);
+                                }
                             }
                         }
                     }
-                }
-                __threadfence_system();
-                WG_BAR_SYNC(2, C_THREADS);
-                if (warp_id == c_first_warp) {
-                    for (int s = 0; s < num_local_ranks; ++s) {
-                        if (!(c2_new & (1ull << s))) continue;
-                        st_release_sys_global(c2_ack_st_ptr(node_id, s), gslot + 1);
-                    }
-                    if constexpr (!kSingleNode) {
-                        for (int N = 0; N < num_nodes; ++N) {
-                            if (N == node_id) continue;
-                            if (!(c3_new & (1ull << N))) continue;
-                            st_release_sys_global(c3_ack_ptr(N), gslot + 1);
+                    __threadfence_system();
+                    WG_BAR_SYNC(2, C_THREADS);
+                    if (warp_id == c_first_warp) {
+                        for (int idx = static_cast<int>(lane_id); idx < c2_len; idx += 32) {
+                            if (!s_c2_new.test(idx)) continue;
+                            st_release_sys_global(c2_ack_st_ptr(node_id, c2_lo + idx), gslot + 1);
                         }
+                        if constexpr (!kSingleNode) {
+                            for (int idx = static_cast<int>(lane_id); idx < c3_len; idx += 32) {
+                                if (!s_c3_new.test(idx)) continue;
+                                const int N = c3_lo + idx;
+                                if (N == node_id) continue;
+                                st_release_sys_global(c3_ack_ptr(N), gslot + 1);
+                            }
+                        }
+                        __syncwarp();
                     }
+                    if (cur_done >= target_cnt) break;
                 }
-                c2_processed |= c2_new;
-                c3_processed |= c3_new;
             }
             c_progress++;
         }

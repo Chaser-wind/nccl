@@ -118,25 +118,30 @@ __device__ __forceinline__ void dump_arrival_status(
     const uint64_t expected = static_cast<uint64_t>(round_n) + 1ULL;
     uint64_t nvl_mask = (local_rank < 64) ? (1ULL << local_rank) : 0ULL;
     uint64_t rail_mask = (node_id < 64) ? (1ULL << node_id) : 0ULL;
-    for (int p = 0; p < num_local_ranks && p < 64; ++p) {
+    int nvl_arrived = 1;
+    int rail_arrived = 1;
+    for (int p = 0; p < num_local_ranks; ++p) {
         if (p == local_rank) continue;
         const int peer = node_id * num_local_ranks + p;
         if (g.readSignal(arrival_sig_base + peer) >= expected) {
-            nvl_mask |= (1ULL << p);
+            ++nvl_arrived;
+            if (p < 64) nvl_mask |= (1ULL << p);
         }
     }
-    for (int n = 0; n < num_nodes && n < 64; ++n) {
+    for (int n = 0; n < num_nodes; ++n) {
         if (n == node_id) continue;
         const int peer = n * num_local_ranks + local_rank;
         if (g.readSignal(arrival_sig_base + peer) >= expected) {
-            rail_mask |= (1ULL << n);
+            ++rail_arrived;
+            if (n < 64) rail_mask |= (1ULL << n);
         }
     }
-    const int rail_hex = (num_nodes + 3) / 4;
-    printf("[rank %d dev %d sm %d] arrival round=%d nvl=0x%02x/P=%d rail=0x%0*lx/N=%d "
+    const int nvl_hex = (num_local_ranks < 64) ? ((num_local_ranks + 3) / 4) : 16;
+    const int rail_hex = (num_nodes < 64) ? ((num_nodes + 3) / 4) : 16;
+    printf("[rank %d dev %d sm %d] arrival round=%d nvl=%d/%d(low64=0x%0*lx) rail=%d/%d(low64=0x%0*lx) "
            "(bit i set = peer at i-th local_rank / i-th node has entered)\n",
            my_rank, cuda_device_id, sm_id, round_n,
-           (unsigned)(nvl_mask & 0xFFu), num_local_ranks,
-           rail_hex, (unsigned long)rail_mask, num_nodes);
+           nvl_arrived, num_local_ranks, nvl_hex, (unsigned long)nvl_mask,
+           rail_arrived, num_nodes, rail_hex, (unsigned long)rail_mask);
 }
 #endif

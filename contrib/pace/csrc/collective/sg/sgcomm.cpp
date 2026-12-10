@@ -75,6 +75,22 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         }
         comm.transport.gin_sigs = num_nodes * 2 * std::max(1, num_sms);
         comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
+
+        const size_t nlr = static_cast<size_t>(comm.topo.nvl_local_ranks);
+        const size_t nn = static_cast<size_t>(num_nodes);
+        if (num_sms > 0) {
+            const size_t sms = static_cast<size_t>(num_sms);
+            const size_t p2p_bytes = align_up(nlr * sizeof(void*), static_cast<size_t>(128));
+            const size_t sig_base_off = (p2p_bytes > 1024) ? p2p_bytes : 1024;
+            const size_t sig_u64s =
+                2 * nlr * sms + sms + 2 * sms * nn * nlr + 2 * sms * nn;
+            const size_t sig_used_bytes = sig_base_off + sig_u64s * sizeof(uint64_t);
+            HOST_ASSERT(sig_used_bytes <= SIGNAL_BYTES);
+        } else {
+            const size_t sig_used_bytes =
+                nlr * sizeof(void*) + (2 * nn * nlr + 2 * nn) * sizeof(uint64_t);
+            HOST_ASSERT(sig_used_bytes <= SIGNAL_BYTES);
+        }
     };
 }
 

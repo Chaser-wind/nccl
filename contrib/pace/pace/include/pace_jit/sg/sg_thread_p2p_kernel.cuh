@@ -144,12 +144,13 @@ pace_sg_thread_p2p_kernel(
         }
     }
 
+    const size_t sig_base_off = sg_sig_base_offset(num_local_ranks);
     auto sig_ptr = [&](const int& peer) -> uint8_t* {
         if (peer == local_rank) {
-            return reinterpret_cast<uint8_t*>(gmem_barrier) + 1024;
+            return reinterpret_cast<uint8_t*>(gmem_barrier) + sig_base_off;
         }
         return reinterpret_cast<uint8_t*>(__ldg(reinterpret_cast<const uint64_t*>(gmem_barrier) + peer)) +
-               (reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr)) + 1024;
+               (reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr)) + sig_base_off;
     };
 
     auto c1_gstart_ptr = [&]() {
@@ -300,7 +301,7 @@ pace_sg_thread_p2p_kernel(
             if constexpr (kUnifiedView) {
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + slot_idx;
-                    if (slot_idx >= R) {
+                    if (gslot >= static_cast<size_t>(R)) {
                         const uint64_t wait_val = gslot + 1 - R;
                         auto bt = clock64();
                         while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {
@@ -357,7 +358,7 @@ pace_sg_thread_p2p_kernel(
                     const uint64_t t_src_row_bytes = cached_args[t * 8 + 7];
                     for (int j = 0; j < t_nslots; ++j, ++slot_idx_global) {
                         const size_t gslot = gstart_id + slot_idx_global;
-                        if (slot_idx_global >= R) {
+                        if (gslot >= static_cast<size_t>(R)) {
                             const uint64_t wait_val = gslot + 1 - R;
                             auto bt = clock64();
                             while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {

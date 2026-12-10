@@ -41,6 +41,55 @@
 
 namespace pace_sg {
 
+__host__ __device__ __forceinline__ size_t sg_sig_base_offset(int num_local_ranks) {
+    const size_t p2p_bytes = align_up(static_cast<size_t>(num_local_ranks) * sizeof(void*), static_cast<size_t>(128));
+    return (p2p_bytes > 1024) ? p2p_bytes : 1024;
+}
+
+template <int kWords>
+struct SgBitset {
+    static_assert(kWords >= 1, "SgBitset requires at least 1 word");
+    uint64_t words[kWords];
+
+    __device__ __forceinline__ void clear() {
+        #pragma unroll
+        for (int i = 0; i < kWords; ++i) {
+            words[i] = 0ULL;
+        }
+    }
+
+    __device__ __forceinline__ bool test(int idx) const {
+        return (words[idx >> 6] & (1ULL << (idx & 63))) != 0ULL;
+    }
+
+    __device__ __forceinline__ void set(int idx) {
+        words[idx >> 6] |= (1ULL << (idx & 63));
+    }
+
+    __device__ __forceinline__ bool any() const {
+        uint64_t acc = 0ULL;
+        #pragma unroll
+        for (int i = 0; i < kWords; ++i) {
+            acc |= words[i];
+        }
+        return acc != 0ULL;
+    }
+
+    __device__ __forceinline__ uint64_t low64() const {
+        return words[0];
+    }
+};
+
+__device__ __forceinline__ void sg_gin_lock(int* lock_ptr) {
+    while (atomicCAS_block(lock_ptr, 0, 1) != 0) {}
+    __threadfence_block();
+}
+
+__device__ __forceinline__ void sg_gin_unlock(int* lock_ptr) {
+    __threadfence_block();
+    atomicExch_block(lock_ptr, 0);
+}
+
 __device__ __forceinline__ uint64_t sg_strided_s0g1_offset(
     const uint64_t dst_rank, const uint64_t chunk_bytes, const uint64_t row_bytes,
     const uint64_t off, const uint64_t row_stride) {

@@ -4,24 +4,31 @@
 #include <cstdint>
 #include <pace_jit/ag/ag_common.cuh>
 
+#ifndef PACE_AG_HAS_SINGLE_TENSOR
+constexpr bool kSingleTensor = true;
+#endif
+#ifndef PACE_AG_HAS_HYPERNODE_DIRECT
+constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
+#endif
+
 // ==========================================================================
-// DeepJIT Multi-WG TMA 1D Ring AllGather Kernel (Hopper sm_90+ / Blackwell sm_100+/sm_103+)
+// DeepJIT Multi-WG TMA 1D Ring & Hypernode Direct-Push AllGather Kernel
+// (Hopper sm_90+ / Blackwell sm_100+/sm_103+)
 //
 // Expects compile-time constexpr constants injected by ag_ring.cpp:
-//   kNumLocalRanks, kNumRanks, kNumNodes, kSingleNode,
-//   kNvlRing, kRdmaRing, kSlotBytes, kChunkBytes, kStages, kTmaWG, kUseBidirectional
+//   kNumLocalRanks, kNumRanks, kNumNodes, kSingleNode, kSingleTensor,
+//   kNvlRing, kRdmaRing, kSlotBytes, kChunkBytes, kStages, kTmaWG,
+//   kUseBidirectional, kUseHypernodeDirect
 //
-// Architecture (Wave 3 tuned):
-//   - kTmaWG independent TMA Warp-Groups per CTA (default kTmaWG = 2 -> 4 warps = 128 threads):
-//     each WG has 1 dedicated TMA Load warp + 1 dedicated TMA Store warp, its own
-//     kStages x 16 KB smem ring, its own sub-slot buffer slice, and its own NVL/GIN signals.
-//   - Pipelined smem release via wait_group.read 1 (tma_store_wait<1>).
-//   - Lightweight fence.proxy.async.global (tma_store_gmem_fence<1>) on NVLink hops,
-//     full .sys fence (tma_store_gmem_fence<2>) only before multi-node gin.put.
-//   - Streaming evict_first=true on all TMA loads and stores (no L2 cache pollution).
-//   - Bidirectional multi-channel NVL ring (even sm_id CW, odd sm_id CCW).
-//   - Pipelined multi-node RDMA schedule (lead-ahead for 2-node, windowed for N>=3)
-//     supporting ANY num_nodes >= 1 with zero RDMA bubbles.
+// Architecture:
+//   - Ring mode (default for num_local_ranks <= 8):
+//     kTmaWG independent TMA Warp-Groups per CTA (default kTmaWG = 2 -> 4 warps = 128 threads).
+//   - Hypernode Direct-Push mode (auto for num_local_ranks > 8, overridable via
+//     PACE_AG_HYPERNODE_DIRECT=0|1):
+//     O(1)-memory 1-hop CTA-Rotated Latin-Square Direct-Push with 2 Send warps (Load+Store)
+//     + 2 Recv warps (Load+Store) executing concurrently (full-duplex, deadlock-free).
+//   - Fused multi-tensor TMA (kSingleTensor == false): splits 16B-aligned chunks at tensor
+//     boundaries directly in TMA Load/Store with zero inter-tensor bubble.
 // ==========================================================================
 
 extern "C" __global__ void __launch_bounds__(kTmaWG * 64, 1)
@@ -29,6 +36,8 @@ pace_ag_tma_ring_kernel(
     uint64_t input_ptr,
     uint64_t output_ptr,
     uint64_t tensor_bytes,
+    uint64_t* args_gpu,
+    int num_tensors,
     ncclWindow_t gin_win,
     void* gin_buffer,
     void* signal_buffer,
@@ -49,6 +58,8 @@ pace_ag_tma_ring_kernel(
                   "kSlotBytes must be aligned to 32 * kTmaWG");
     static_assert((kChunkBytes % 16) == 0 && kChunkBytes >= 16, "kChunkBytes must be 16B aligned");
     static_assert(kStages >= 2, "kStages must be >= 2");
+    static_assert(!(kUseHypernodeDirect && kNumLocalRanks >= 2) || kTmaWG == 2,
+                  "Hypernode Direct-Push TMA requires kTmaWG == 2 (2 Send + 2 Recv warps)");
 
     constexpr uint64_t kSlotF4 = static_cast<uint64_t>(kSlotBytes / sizeof(int4));
     constexpr size_t kSubSlotBytes = kSlotBytes / static_cast<size_t>(kTmaWG);
@@ -71,8 +82,21 @@ pace_ag_tma_ring_kernel(
     __shared__ void* s_p2p[kNumLocalRanks];
     __shared__ int s_gin_lock;
 
+    __shared__ uint64_t s_input_ptrs[kSingleTensor ? 1 : kAgMaxTensors];
+    __shared__ uint64_t s_output_ptrs[kSingleTensor ? 1 : kAgMaxTensors];
+    __shared__ uint64_t s_tensor_bytes[kSingleTensor ? 1 : kAgMaxTensors];
+    __shared__ uint64_t s_prefix_bytes[kSingleTensor ? 1 : kAgMaxTensors];
+    __shared__ uint64_t s_total_bytes;
+
     for (int i = static_cast<int>(threadIdx.x); i < kNumLocalRanks; i += static_cast<int>(blockDim.x)) {
         s_p2p[i] = reinterpret_cast<void**>(signal_buffer)[i];
+    }
+    if constexpr (!kSingleTensor) {
+        for (int i = static_cast<int>(threadIdx.x); i < num_tensors; i += static_cast<int>(blockDim.x)) {
+            s_input_ptrs[i] = __ldg(args_gpu + i * 4 + 0);
+            s_tensor_bytes[i] = __ldg(args_gpu + i * 4 + 1);
+            s_output_ptrs[i] = __ldg(args_gpu + i * 4 + 2);
+        }
     }
     if (threadIdx.x == 0) {
         s_gin_lock = 0;
@@ -83,12 +107,25 @@ pace_ag_tma_ring_kernel(
     }
     __syncthreads();
 
+    if constexpr (!kSingleTensor) {
+        if (threadIdx.x == 0) {
+            uint64_t prefix = 0;
+            for (int i = 0; i < num_tensors; ++i) {
+                prefix += s_tensor_bytes[i];
+                s_prefix_bytes[i] = prefix;
+            }
+            s_total_bytes = prefix;
+        }
+        __syncthreads();
+    }
+
     uint8_t* wg_ring_buf = s_ring_buf
         + static_cast<size_t>(wg) * static_cast<size_t>(kStages) * static_cast<size_t>(kChunkBytes);
     pace_jit::TmaRingMeta<kStages>& wg_meta = s_meta[wg];
 
-    // Partition tensor in 32-byte (2 int4) units matching host & ThreadCopy work_range.
-    const uint64_t total_f4 = tensor_bytes / sizeof(int4);
+    // Partition tensor(s) in 32-byte (2 int4) units matching host & ThreadCopy work_range.
+    const uint64_t total_bytes = kSingleTensor ? tensor_bytes : s_total_bytes;
+    const uint64_t total_f4 = total_bytes / sizeof(int4);
     if (total_f4 == 0) {
         return;
     }
@@ -109,6 +146,87 @@ pace_ag_tma_ring_kernel(
     const uint8_t* input_u8 = reinterpret_cast<const uint8_t*>(input_ptr);
     uint8_t* output_u8 = reinterpret_cast<uint8_t*>(output_ptr);
 
+    auto find_tensor_byte = [&](uint64_t v_off) -> int {
+        int lo = 0;
+        int hi = num_tensors - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_prefix_bytes[mid] <= v_off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    };
+
+    auto tma_load_input_chunk = [&](pace_jit::TmaRingMeta<kStages>& meta,
+                                    uint8_t* ring_buf,
+                                    uint64_t v_byte_off,
+                                    int bytes,
+                                    uint32_t iter) {
+        if constexpr (kSingleTensor) {
+            pace_jit::tma_ring_load_chunk<kStages>(
+                meta, ring_buf, kChunkBytes, input_u8 + v_byte_off,
+                bytes, iter, /*evict_first=*/true);
+        } else {
+            const uint32_t stage = iter % static_cast<uint32_t>(kStages);
+            const uint32_t phase = (iter / static_cast<uint32_t>(kStages)) & 1u;
+            mbarrier_wait_parity(&meta.empty[stage], phase);
+            uint8_t* smem_slot = ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+            mbarrier_arrive_and_expect_tx(&meta.full[stage], bytes);
+            int t = find_tensor_byte(v_byte_off);
+            uint64_t cur = v_byte_off;
+            size_t smem_off = 0;
+            size_t rem = static_cast<size_t>(bytes);
+            while (rem > 0) {
+                while (t < num_tensors && cur >= s_prefix_bytes[t]) {
+                    ++t;
+                }
+                const uint64_t t_lb = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
+                const size_t sub = ag_min<size_t>(rem, static_cast<size_t>(s_prefix_bytes[t] - cur));
+                const uint8_t* in_p = reinterpret_cast<const uint8_t*>(s_input_ptrs[t]) + (cur - t_lb);
+                tma_load_1d(smem_slot + smem_off, in_p, &meta.full[stage],
+                            static_cast<int>(sub), /*evict_first=*/true);
+                cur += sub;
+                smem_off += sub;
+                rem -= sub;
+            }
+        }
+    };
+
+    auto tma_store_output_chunk = [&](const uint8_t* smem_slot,
+                                      int src_rank,
+                                      uint64_t v_byte_off,
+                                      int bytes) {
+        if constexpr (kSingleTensor) {
+            uint8_t* out_p = output_u8
+                + static_cast<uint64_t>(src_rank) * tensor_bytes
+                + v_byte_off;
+            tma_store_1d<false>(smem_slot, out_p, bytes, /*evict_first=*/true);
+        } else {
+            int t = find_tensor_byte(v_byte_off);
+            uint64_t cur = v_byte_off;
+            size_t smem_off = 0;
+            size_t rem = static_cast<size_t>(bytes);
+            while (rem > 0) {
+                while (t < num_tensors && cur >= s_prefix_bytes[t]) {
+                    ++t;
+                }
+                const uint64_t t_lb = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
+                const size_t sub = ag_min<size_t>(rem, static_cast<size_t>(s_prefix_bytes[t] - cur));
+                uint8_t* out_p = reinterpret_cast<uint8_t*>(s_output_ptrs[t])
+                    + static_cast<uint64_t>(src_rank) * s_tensor_bytes[t]
+                    + (cur - t_lb);
+                tma_store_1d<false>(smem_slot + smem_off, out_p,
+                                    static_cast<int>(sub), /*evict_first=*/true);
+                cur += sub;
+                smem_off += sub;
+                rem -= sub;
+            }
+        }
+    };
+
     auto get_wg_slice = [&](uint64_t s, uint64_t& wg_byte_off_base, size_t& wg_bytes_local) {
         const uint64_t slot_f4_local =
             (s < unrolled_times) ? kSlotF4 : ((s == unrolled_times) ? tail_f4 : 0ull);
@@ -126,7 +244,7 @@ pace_ag_tma_ring_kernel(
         wg_bytes_local = static_cast<size_t>(wg_f4_len) * sizeof(int4);
     };
 
-    // Special case: single rank (fast local TMA D2D copy).
+    // Special case: single rank (fast local TMA D2D copy, single or multi-tensor).
     if constexpr (kNumRanks == 1) {
         if (!is_store_warp) {
             if (elect_one_sync()) {
@@ -142,9 +260,7 @@ pace_ag_tma_ring_kernel(
                         const size_t off = static_cast<size_t>(c) * kChunkBytes;
                         const int bytes = static_cast<int>(
                             ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
-                        pace_jit::tma_ring_load_chunk<kStages>(
-                            wg_meta, wg_ring_buf, kChunkBytes, input_u8 + byte_off_base + off,
-                            bytes, load_iter++, /*evict_first=*/true);
+                        tma_load_input_chunk(wg_meta, wg_ring_buf, byte_off_base + off, bytes, load_iter++);
                     }
                 }
             }
@@ -159,17 +275,361 @@ pace_ag_tma_ring_kernel(
                     const uint32_t num_chunks = static_cast<uint32_t>(
                         ceil_div<size_t>(bytes_local, kChunkBytes));
                     for (uint32_t c = 0; c < num_chunks; ++c) {
+                        const uint32_t stage = store_iter % static_cast<uint32_t>(kStages);
+                        const uint32_t phase = (store_iter / static_cast<uint32_t>(kStages)) & 1u;
+                        mbarrier_wait_parity(&wg_meta.full[stage], phase);
+                        const uint8_t* smem_slot = wg_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
                         const size_t off = static_cast<size_t>(c) * kChunkBytes;
                         const int bytes = static_cast<int>(
                             ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
-                        pace_jit::tma_ring_store_chunk<kStages, 1>(
-                            wg_meta, wg_ring_buf, kChunkBytes, output_u8 + byte_off_base + off,
-                            bytes, store_iter, c, /*evict_first=*/true);
+                        tma_store_output_chunk(smem_slot, 0, byte_off_base + off, bytes);
+                        tma_commit_group();
+                        if (c >= 1u) {
+                            tma_store_wait<1>();
+                            const uint32_t done_stage = (store_iter - 1u) % static_cast<uint32_t>(kStages);
+                            mbarrier_arrive(&wg_meta.empty[done_stage]);
+                        }
                         ++store_iter;
                     }
                     tma_store_wait<0>();
                     mbarrier_arrive(&wg_meta.empty[(store_iter - 1u) % static_cast<uint32_t>(kStages)]);
                 }
+                tma_store_wait_complete<0>();
+                tma_store_gmem_fence<1>();
+            }
+        }
+        return;
+    }
+
+    const int rdma_next_node = (node_id + 1) % kNumNodes;
+    const int rdma_prev_node = (node_id + kNumNodes - 1) % kNumNodes;
+    const int rdma_next_rank = rdma_next_node * kNumLocalRanks + local_rank;
+    const int rdma_prev_rank = rdma_prev_node * kNumLocalRanks + local_rank;
+
+    SmBufferLayout<kSingleNode, kNumLocalRanks, kNvlRing, kRdmaRing, kSlotBytes> buf(gin_buffer, sm_id);
+
+    // ======================================================================
+    // NVL Hypernode Hotspot-Free Uniform Distribution:
+    // O(1)-Memory CTA-Rotated Latin-Square 1-Hop Direct-Push (2 Send + 2 Recv warps)
+    // ======================================================================
+    if constexpr (kUseHypernodeDirect && kNumLocalRanks >= 2) {
+        constexpr int kDirectBatch = (kNvlRing < 4) ? kNvlRing : 4;
+        constexpr uint64_t kPeersPerStep = static_cast<uint64_t>(kNumLocalRanks - 1);
+        uint64_t* my_direct_sigs = nvl_direct_sig_block_local<kNumLocalRanks, kNvlRing>(signal_buffer, sm_id);
+        const uint32_t r_data_sig_0 = rdma_data_sig_idx(sm_id, 0u);
+        const uint32_t r_ack_sig_0 = rdma_ack_sig_idx(sm_id, 0u);
+
+        auto get_full_slot = [&](uint64_t s, uint64_t& byte_off_base, size_t& bytes_local) {
+            const uint64_t slot_f4_local =
+                (s < unrolled_times) ? kSlotF4 : ((s == unrolled_times) ? tail_f4 : 0ull);
+            byte_off_base = (smf4start + s * kSlotF4) * sizeof(int4);
+            bytes_local = static_cast<size_t>(slot_f4_local) * sizeof(int4);
+        };
+
+        if (warp_id == 0) {
+            // Warp 0: Send TMA Load (input / rdma_recv -> send_smem)
+            if (elect_one_sync()) {
+                uint32_t load_iter = 0;
+                for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
+                    base_slot, total_slots_for_sm,
+                    [&](uint64_t s, int n, uint64_t /*rdma_push_seq*/, uint64_t rdma_recv_seq, uint64_t /*nvl_step*/) {
+                        uint64_t byte_off_base = 0;
+                        size_t bytes_local = 0;
+                        get_full_slot(s, byte_off_base, bytes_local);
+                        if (bytes_local == 0) return;
+
+                        const uint8_t* rdma_recv_base = nullptr;
+                        if constexpr (!kSingleNode) {
+                            if (n >= 1) {
+                                ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                    gin, r_data_sig_0, rdma_recv_seq + 1ull, rdma_prev_rank, "rdma_data",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                rdma_recv_base = buf.rdma_recv_slot(rdma_recv_seq % static_cast<uint64_t>(kRdmaRing));
+                            }
+                        }
+
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(bytes_local, kChunkBytes));
+                        for (int k0 = 0; k0 < kNumLocalRanks - 1; k0 += kDirectBatch) {
+                            for (uint32_t c = 0; c < num_chunks; ++c) {
+                                const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
+                                if (n == 0) {
+                                    tma_load_input_chunk(s_meta[0], s_ring_buf, byte_off_base + off, bytes, load_iter++);
+                                } else {
+                                    pace_jit::tma_ring_load_chunk<kStages>(
+                                        s_meta[0], s_ring_buf, kChunkBytes, rdma_recv_base + off,
+                                        bytes, load_iter++, /*evict_first=*/true);
+                                }
+                            }
+                        }
+                    });
+            }
+        } else if (warp_id == 1) {
+            // Warp 1: Send TMA Store (send_smem -> output[my_rank], rdma_send, dst_nvl_recv[m]) + Signal
+            if (elect_one_sync()) {
+                uint32_t store_iter = 0;
+                for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
+                    base_slot, total_slots_for_sm,
+                    [&](uint64_t s, int n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq, uint64_t nvl_step) {
+                        uint64_t byte_off_base = 0;
+                        size_t bytes_local = 0;
+                        get_full_slot(s, byte_off_base, bytes_local);
+                        const int src_node = (node_id - n + kNumNodes) % kNumNodes;
+                        const int my_src_rank = src_node * kNumLocalRanks + local_rank;
+                        const bool from_rdma = (!kSingleNode) && (n >= 1);
+                        const bool do_rdma_stage = (!kSingleNode) && (n < kNumNodes - 1);
+
+                        if (bytes_local == 0) {
+                            if constexpr (!kSingleNode) {
+                                ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                ncclTeam world = ncclTeamWorld(dev_comm);
+                                if (from_rdma) {
+                                    wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                        gin, r_data_sig_0, rdma_recv_seq + 1ull, rdma_prev_rank, "rdma_data",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                if (do_rdma_stage) {
+                                    if (rdma_push_seq + 1ull > static_cast<uint64_t>(kRdmaRing)) {
+                                        wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                            gin, r_ack_sig_0, rdma_push_seq + 1ull - static_cast<uint64_t>(kRdmaRing),
+                                            rdma_next_rank, "rdma_ack",
+                                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                    }
+                                    gin.signal(world, rdma_next_rank, ncclGin_SignalInc{r_data_sig_0});
+                                }
+                            }
+                            for (int k = 0; k < kNumLocalRanks - 1; ++k) {
+                                const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                                const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                                const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                                const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                                const int dst_local = (local_rank + d) % kNumLocalRanks;
+                                uint64_t* dst_sigs = nvl_p2p_u64(my_direct_sigs, buf.gin_base, s_p2p, dst_local);
+                                if (ep > 1ull) {
+                                    wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        ep - 1ull, dst_sigs + m * 2ull + 1ull,
+                                        node_id * kNumLocalRanks + dst_local,
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                st_release_sys_global(dst_sigs + m * 2ull + 0ull, ep);
+                            }
+                            if constexpr (!kSingleNode) {
+                                if (from_rdma) {
+                                    ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                    ncclTeam world = ncclTeamWorld(dev_comm);
+                                    gin.signal(world, rdma_prev_rank, ncclGin_SignalInc{r_ack_sig_0});
+                                }
+                            }
+                            return;
+                        }
+
+                        uint8_t* rdma_send_base = nullptr;
+                        if constexpr (!kSingleNode) {
+                            if (do_rdma_stage) {
+                                if (rdma_push_seq + 1ull > static_cast<uint64_t>(kRdmaRing)) {
+                                    ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                    wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                        gin, r_ack_sig_0, rdma_push_seq + 1ull - static_cast<uint64_t>(kRdmaRing),
+                                        rdma_next_rank, "rdma_ack",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                rdma_send_base = buf.rdma_send_slot(rdma_push_seq % static_cast<uint64_t>(kRdmaRing));
+                            }
+                        }
+
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(bytes_local, kChunkBytes));
+                        for (int k0 = 0; k0 < kNumLocalRanks - 1; k0 += kDirectBatch) {
+                            const int batch_len = ag_min<int>(kDirectBatch, (kNumLocalRanks - 1) - k0);
+                            const bool is_first_batch = (k0 == 0);
+                            uint8_t* dst_nvl_ptrs[kDirectBatch];
+                            uint64_t* dst_data_sigs[kDirectBatch];
+                            uint64_t dst_eps[kDirectBatch];
+
+                            for (int b = 0; b < batch_len; ++b) {
+                                const int k = k0 + b;
+                                const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                                const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                                const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                                const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                                const int dst_local = (local_rank + d) % kNumLocalRanks;
+                                uint64_t* dst_sigs = nvl_p2p_u64(my_direct_sigs, buf.gin_base, s_p2p, dst_local);
+                                if (ep > 1ull) {
+                                    wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        ep - 1ull, dst_sigs + m * 2ull + 1ull,
+                                        node_id * kNumLocalRanks + dst_local,
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                dst_nvl_ptrs[b] = nvl_p2p_ptr(buf.nvl_recv_slot(m), buf.gin_base, s_p2p, dst_local);
+                                dst_data_sigs[b] = dst_sigs + m * 2ull + 0ull;
+                                dst_eps[b] = ep;
+                            }
+
+                            for (uint32_t c = 0; c < num_chunks; ++c) {
+                                const uint32_t stage = store_iter % static_cast<uint32_t>(kStages);
+                                const uint32_t phase = (store_iter / static_cast<uint32_t>(kStages)) & 1u;
+                                mbarrier_wait_parity(&s_meta[0].full[stage], phase);
+
+                                const uint8_t* smem_slot = s_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+                                const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
+
+                                if (is_first_batch) {
+                                    tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
+                                    if constexpr (!kSingleNode) {
+                                        if (do_rdma_stage) {
+                                            tma_store_1d<false>(smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                        }
+                                    }
+                                }
+                                for (int b = 0; b < batch_len; ++b) {
+                                    tma_store_1d<false>(smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                }
+                                tma_commit_group();
+
+                                if (c >= 1u) {
+                                    tma_store_wait<1>();
+                                    const uint32_t done_stage = (store_iter - 1u) % static_cast<uint32_t>(kStages);
+                                    mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                }
+                                ++store_iter;
+                            }
+
+                            tma_store_wait<0>();
+                            mbarrier_arrive(&s_meta[0].empty[(store_iter - 1u) % static_cast<uint32_t>(kStages)]);
+                            tma_store_wait_complete<0>();
+                            if constexpr (!kSingleNode) {
+                                if (is_first_batch && do_rdma_stage) {
+                                    tma_store_gmem_fence<2>();
+                                    ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                    ncclTeam world = ncclTeamWorld(dev_comm);
+                                    const uint64_t rslot = rdma_push_seq % static_cast<uint64_t>(kRdmaRing);
+                                    gin.put(world, rdma_next_rank,
+                                            gin_win, buf.rdma_recv_offset(rslot, 0),
+                                            gin_win, buf.rdma_send_offset(rslot, 0),
+                                            bytes_local, ncclGin_SignalInc{r_data_sig_0});
+                                } else {
+                                    tma_store_gmem_fence<1>();
+                                }
+                            } else {
+                                tma_store_gmem_fence<1>();
+                            }
+                            for (int b = 0; b < batch_len; ++b) {
+                                st_release_sys_global(dst_data_sigs[b], dst_eps[b]);
+                            }
+                        }
+
+                        if constexpr (!kSingleNode) {
+                            if (from_rdma) {
+                                ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                ncclTeam world = ncclTeamWorld(dev_comm);
+                                gin.signal(world, rdma_prev_rank, ncclGin_SignalInc{r_ack_sig_0});
+                            }
+                        }
+                    });
+                tma_store_wait_complete<0>();
+                tma_store_gmem_fence<1>();
+            }
+        } else if (warp_id == 2) {
+            // Warp 2: Recv TMA Load (wait my_data_sig[m] >= ep, my_nvl_recv[m] -> recv_smem)
+            if (elect_one_sync()) {
+                uint8_t* recv_ring_buf = s_ring_buf
+                    + static_cast<size_t>(kStages) * static_cast<size_t>(kChunkBytes);
+                uint32_t recv_load_iter = 0;
+                for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
+                    base_slot, total_slots_for_sm,
+                    [&](uint64_t s, int /*n*/, uint64_t /*rdma_push_seq*/, uint64_t /*rdma_recv_seq*/, uint64_t nvl_step) {
+                        uint64_t byte_off_base = 0;
+                        size_t bytes_local = 0;
+                        get_full_slot(s, byte_off_base, bytes_local);
+                        if (bytes_local == 0) return;
+
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(bytes_local, kChunkBytes));
+                        for (int k = 0; k < kNumLocalRanks - 1; ++k) {
+                            const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                            const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                            const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                            const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                            const int src_local = (local_rank - d + kNumLocalRanks) % kNumLocalRanks;
+                            wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                ep, my_direct_sigs + m * 2ull + 0ull,
+                                node_id * kNumLocalRanks + src_local,
+                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            const uint8_t* recv_base = buf.nvl_recv_slot(m);
+                            for (uint32_t c = 0; c < num_chunks; ++c) {
+                                const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
+                                pace_jit::tma_ring_load_chunk<kStages>(
+                                    s_meta[1], recv_ring_buf, kChunkBytes, recv_base + off,
+                                    bytes, recv_load_iter++, /*evict_first=*/true);
+                            }
+                        }
+                    });
+            }
+        } else {
+            // Warp 3: Recv TMA Store (recv_smem -> output[src_rank]) + local my_slot_free[m] release
+            if (elect_one_sync()) {
+                uint8_t* recv_ring_buf = s_ring_buf
+                    + static_cast<size_t>(kStages) * static_cast<size_t>(kChunkBytes);
+                uint32_t recv_store_iter = 0;
+                for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
+                    base_slot, total_slots_for_sm,
+                    [&](uint64_t s, int n, uint64_t /*rdma_push_seq*/, uint64_t /*rdma_recv_seq*/, uint64_t nvl_step) {
+                        uint64_t byte_off_base = 0;
+                        size_t bytes_local = 0;
+                        get_full_slot(s, byte_off_base, bytes_local);
+                        const int src_node = (node_id - n + kNumNodes) % kNumNodes;
+                        const uint32_t num_chunks = (bytes_local == 0)
+                            ? 0u
+                            : static_cast<uint32_t>(ceil_div<size_t>(bytes_local, kChunkBytes));
+
+                        for (int k = 0; k < kNumLocalRanks - 1; ++k) {
+                            const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                            const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                            const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                            const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                            const int src_local = (local_rank - d + kNumLocalRanks) % kNumLocalRanks;
+                            const int src_rank = src_node * kNumLocalRanks + src_local;
+
+                            if (num_chunks == 0u) {
+                                wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                    ep, my_direct_sigs + m * 2ull + 0ull,
+                                    node_id * kNumLocalRanks + src_local,
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                st_release_sys_global(my_direct_sigs + m * 2ull + 1ull, ep);
+                                continue;
+                            }
+
+                            for (uint32_t c = 0; c < num_chunks; ++c) {
+                                const uint32_t stage = recv_store_iter % static_cast<uint32_t>(kStages);
+                                const uint32_t phase = (recv_store_iter / static_cast<uint32_t>(kStages)) & 1u;
+                                mbarrier_wait_parity(&s_meta[1].full[stage], phase);
+                                if (c == num_chunks - 1u) {
+                                    st_release_sys_global(my_direct_sigs + m * 2ull + 1ull, ep);
+                                }
+                                const uint8_t* smem_slot = recv_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+                                const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
+                                tma_store_output_chunk(smem_slot, src_rank, byte_off_base + off, bytes);
+                                tma_commit_group();
+                                if (c >= 1u) {
+                                    tma_store_wait<1>();
+                                    const uint32_t done_stage = (recv_store_iter - 1u) % static_cast<uint32_t>(kStages);
+                                    mbarrier_arrive(&s_meta[1].empty[done_stage]);
+                                }
+                                ++recv_store_iter;
+                            }
+                            tma_store_wait<0>();
+                            mbarrier_arrive(&s_meta[1].empty[(recv_store_iter - 1u) % static_cast<uint32_t>(kStages)]);
+                        }
+                    });
                 tma_store_wait_complete<0>();
                 tma_store_gmem_fence<1>();
             }
@@ -186,13 +646,7 @@ pace_ag_tma_ring_kernel(
     const int nvl_next_rank = node_id * kNumLocalRanks + nvl_next_local;
     const int nvl_prev_rank = node_id * kNumLocalRanks + nvl_prev_local;
 
-    const int rdma_next_node = (node_id + 1) % kNumNodes;
-    const int rdma_prev_node = (node_id + kNumNodes - 1) % kNumNodes;
-    const int rdma_next_rank = rdma_next_node * kNumLocalRanks + local_rank;
-    const int rdma_prev_rank = rdma_prev_node * kNumLocalRanks + local_rank;
-
     // Buffers & signals for this (SM, WG).
-    SmBufferLayout<kSingleNode, kNumLocalRanks, kNvlRing, kRdmaRing, kSlotBytes> buf(gin_buffer, sm_id);
     const size_t wg_buf_byte_off = static_cast<size_t>(wg) * kSubSlotBytes;
 
     uint64_t* local_sigs = nvl_sig_block_local<kNumLocalRanks>(signal_buffer, sm_id);
@@ -261,9 +715,13 @@ pace_ag_tma_ring_kernel(
                             const size_t off = static_cast<size_t>(c) * kChunkBytes;
                             const int bytes = static_cast<int>(
                                 ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
-                            pace_jit::tma_ring_load_chunk<kStages>(
-                                wg_meta, wg_ring_buf, kChunkBytes, src_base + off,
-                                bytes, load_iter++, /*evict_first=*/true);
+                            if (n == 0 && k == 0) {
+                                tma_load_input_chunk(wg_meta, wg_ring_buf, byte_off_base + off, bytes, load_iter++);
+                            } else {
+                                pace_jit::tma_ring_load_chunk<kStages>(
+                                    wg_meta, wg_ring_buf, kChunkBytes, src_base + off,
+                                    bytes, load_iter++, /*evict_first=*/true);
+                            }
                         }
                     }
                 });
@@ -432,9 +890,6 @@ pace_ag_tma_ring_kernel(
 
                         const int src_local = ring_src_local<kNumLocalRanks>(local_rank, k, dir);
                         const int src_rank = src_node * kNumLocalRanks + src_local;
-                        uint8_t* out_base = output_u8
-                            + static_cast<uint64_t>(src_rank) * tensor_bytes
-                            + byte_off_base;
 
                         // Fanout streaming TMA stores from smem ring (evict_first=true everywhere).
                         for (uint32_t c = 0; c < num_chunks; ++c) {
@@ -447,7 +902,7 @@ pace_ag_tma_ring_kernel(
                             const int bytes = static_cast<int>(
                                 ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
 
-                            tma_store_1d<false>(smem_slot, out_base + off, bytes, /*evict_first=*/true);
+                            tma_store_output_chunk(smem_slot, src_rank, byte_off_base + off, bytes);
                             if (will_nvl_fwd) {
                                 tma_store_1d<false>(smem_slot, nvl_fwd_base + off, bytes, /*evict_first=*/true);
                             }
@@ -526,6 +981,8 @@ pace_ag_tma_ring_kernel(
     (void)input_ptr;
     (void)output_ptr;
     (void)tensor_bytes;
+    (void)args_gpu;
+    (void)num_tensors;
     (void)gin_win;
     (void)gin_buffer;
     (void)signal_buffer;

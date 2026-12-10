@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <format>
@@ -17,6 +19,25 @@ namespace {
 
 constexpr int kRingMaxTensors = 256;
 constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
+
+bool resolve_ag_hypernode_direct(int num_local_ranks) {
+    if (num_local_ranks < 2) {
+        return false;
+    }
+    const char* env = std::getenv("PACE_AG_HYPERNODE_DIRECT");
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_local_ranks > 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
+        || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0
+        || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
+        return false;
+    }
+    return num_local_ranks > 8;
+}
 
 void select_tma_config(int device_smem_bytes, int num_ranks, int& out_tma_wg, int& out_stages) {
     if (num_ranks == 1) {
@@ -43,15 +64,19 @@ void select_tma_config(int device_smem_bytes, int num_ranks, int& out_tma_wg, in
 
 std::string build_tma_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
-    int nvl_ring, int rdma_ring, size_t slot_bytes,
-    int chunk_bytes, int stages, int tma_wg, bool use_bidirectional)
+    bool single_tensor, int nvl_ring, int rdma_ring, size_t slot_bytes,
+    int chunk_bytes, int stages, int tma_wg, bool use_bidirectional,
+    bool use_hypernode_direct)
 {
     return std::format(
         "#include <cstddef>\n"
+        "#define PACE_AG_HAS_SINGLE_TENSOR 1\n"
+        "#define PACE_AG_HAS_HYPERNODE_DIRECT 1\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = {};\n"
         "constexpr bool kSingleNode = {};\n"
+        "constexpr bool kSingleTensor = {};\n"
         "constexpr int kNvlRing = {};\n"
         "constexpr int kRdmaRing = {};\n"
         "constexpr size_t kSlotBytes = {}ull;\n"
@@ -59,27 +84,32 @@ std::string build_tma_source(
         "constexpr int kStages = {};\n"
         "constexpr int kTmaWG = {};\n"
         "constexpr bool kUseBidirectional = {};\n"
+        "constexpr bool kUseHypernodeDirect = {};\n"
         "#include <pace_jit/ag/ag_tma_ring_kernel.cuh>\n",
         num_local_ranks,
         num_ranks,
         num_nodes,
         single_node ? "true" : "false",
+        single_tensor ? "true" : "false",
         nvl_ring,
         rdma_ring,
         slot_bytes,
         chunk_bytes,
         stages,
         tma_wg,
-        use_bidirectional ? "true" : "false");
+        use_bidirectional ? "true" : "false",
+        use_hypernode_direct ? "true" : "false");
 }
 
 std::string build_thread_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
     bool single_tensor, int imap, int nvl_ring, int rdma_ring,
-    size_t slot_bytes, bool aligned16, bool use_f8, bool use_bidirectional, int wg)
+    size_t slot_bytes, bool aligned16, bool use_f8, bool use_bidirectional, int wg,
+    bool use_hypernode_direct)
 {
     return std::format(
         "#include <cstddef>\n"
+        "#define PACE_AG_HAS_HYPERNODE_DIRECT 1\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = {};\n"
@@ -93,6 +123,7 @@ std::string build_thread_source(
         "constexpr bool kUseF8 = {};\n"
         "constexpr bool kUseBidirectional = {};\n"
         "constexpr int kWG = {};\n"
+        "constexpr bool kUseHypernodeDirect = {};\n"
         "#include <pace_jit/ag/ag_thread_ring_kernel.cuh>\n",
         num_local_ranks,
         num_ranks,
@@ -106,7 +137,8 @@ std::string build_thread_source(
         aligned16 ? "true" : "false",
         use_f8 ? "true" : "false",
         use_bidirectional ? "true" : "false",
-        wg);
+        wg,
+        use_hypernode_direct ? "true" : "false");
 }
 
 }  // namespace
@@ -155,7 +187,15 @@ void allgather_ring_func(
 
     const bool single_node = (num_nodes == 1);
     const bool single_tensor = (num_tensors == 1);
-    const bool use_bidirectional = (num_blocks >= 2) && (num_local_ranks >= 2);
+    const bool use_hypernode_direct = resolve_ag_hypernode_direct(num_local_ranks);
+    const bool use_bidirectional = (!use_hypernode_direct) && (num_blocks >= 2) && (num_local_ranks >= 2);
+
+    if (use_hypernode_direct) {
+        const size_t direct_sig_bytes =
+            align_up<size_t>(static_cast<size_t>(num_local_ranks) * sizeof(void*), 128)
+            + static_cast<size_t>(num_blocks) * static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint64_t);
+        HOST_ASSERT(direct_sig_bytes <= 4ull * 1024ull * 1024ull);
+    }
 
     const uint64_t single_in_ptr = single_tensor ? args_cpu[0] : 0ull;
     const uint64_t single_tensor_bytes = single_tensor ? args_cpu[1] : 0ull;
@@ -166,6 +206,17 @@ void allgather_ring_func(
         && ((single_out_ptr & 0xFu) == 0u)
         && ((single_tensor_bytes & 0xFu) == 0u);
 
+    bool all_aligned16 = true;
+    for (int i = 0; i < num_tensors; ++i) {
+        const uint64_t in_p = args_cpu[4 * i + 0];
+        const uint64_t t_bytes = args_cpu[4 * i + 1];
+        const uint64_t out_p = args_cpu[4 * i + 2];
+        if (((in_p & 0xFu) != 0u) || ((out_p & 0xFu) != 0u) || ((t_bytes & 0xFu) != 0u)) {
+            all_aligned16 = false;
+            break;
+        }
+    }
+
     auto& rt = pace::jit::get_runtime();
     const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
     const auto [arch_major, arch_minor] = pace::jit::get_device_arch();
@@ -173,23 +224,30 @@ void allgather_ring_func(
 
     const bool use_tma = (backend == pace::jit::KernelBackend::TMA)
         && (arch_major >= 9)
-        && single_tensor
         && (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE)
-        && aligned16
-        && (single_tensor_bytes > 0);
+        && all_aligned16
+        && (total_aligned_bytes > 0);
 
     if (use_tma) {
+        if (!single_tensor) {
+            CUDACHECK(cudaMemcpyAsync(args_gpu, args_cpu,
+                                      sizeof(uint64_t) * static_cast<size_t>(num_tensors) * 4,
+                                      cudaMemcpyHostToDevice, stream));
+        }
         int tma_wg = 2;
         int stages = 6;
-        select_tma_config(pace::jit::get_device_smem_bytes(), num_ranks, tma_wg, stages);
+        const int static_smem_reserve = single_tensor ? 0 : (12 * 1024);
+        const int avail_smem = std::max(0, pace::jit::get_device_smem_bytes() - static_smem_reserve);
+        select_tma_config(avail_smem, num_ranks, tma_wg, stages);
         const int smem_bytes = tma_wg * stages * kTmaChunkBytes;
         const std::string tag = std::format(
-            "pace_ag_tma_ring_nl{}_nr{}_r{}_{}_sb{}_st{}_wg{}_bi{}",
-            num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes,
-            stages, tma_wg, use_bidirectional ? 1 : 0);
+            "pace_ag_tma_ring_nl{}_nr{}_st{}_r{}_{}_sb{}_stg{}_wg{}_bi{}_hd{}",
+            num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
+            stages, tma_wg, use_bidirectional ? 1 : 0, use_hypernode_direct ? 1 : 0);
         const std::string src = build_tma_source(
-            num_local_ranks, num_ranks, num_nodes, single_node,
-            nvl_ring, rdma_ring, slot_bytes, kTmaChunkBytes, stages, tma_wg, use_bidirectional);
+            num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
+            nvl_ring, rdma_ring, slot_bytes, kTmaChunkBytes, stages, tma_wg,
+            use_bidirectional, use_hypernode_direct);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -203,6 +261,8 @@ void allgather_ring_func(
             single_in_ptr,
             single_out_ptr,
             single_tensor_bytes,
+            args_gpu,
+            num_tensors,
             gin_win,
             gin_buffer,
             signal_buffer,
@@ -224,19 +284,24 @@ void allgather_ring_func(
             && ((single_in_ptr & 0x1Fu) == 0u)
             && ((single_out_ptr & 0x1Fu) == 0u)
             && ((single_tensor_bytes & 0x1Fu) == 0u);
-        // Single-node: kWG=4 (256 threads/WG) hides NVLink latency across 4 pipelines/SM.
-        // Multi-node: kWG=2 (512 threads/WG) overlaps RDMA & NVLink and matches TMA kTmaWG=2.
-        const int wg = (num_ranks == 1) ? 1 : (single_node ? 4 : 2);
+        // Hypernode Direct-Push: kWG=2 (Send WG=0 512T + Recv WG=1 512T concurrent full-duplex).
+        // Single-node Ring: kWG=4 (256 threads/WG) hides NVLink latency across 4 pipelines/SM.
+        // Multi-node Ring: kWG=2 (512 threads/WG) overlaps RDMA & NVLink and matches TMA kTmaWG=2.
+        const int wg = (num_ranks == 1)
+            ? 1
+            : (use_hypernode_direct ? 2 : (single_node ? 4 : 2));
 
         const std::string tag = std::format(
-            "pace_ag_thread_ring_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}",
+            "pace_ag_thread_ring_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}_hd{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes,
-            aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_bidirectional ? 1 : 0, wg);
+            aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_bidirectional ? 1 : 0, wg,
+            use_hypernode_direct ? 1 : 0);
         const std::string src = build_thread_source(
             num_local_ranks, num_ranks, num_nodes, single_node,
             single_tensor, input_dtype_mapping, nvl_ring, rdma_ring,
-            slot_bytes, aligned16, use_f8, use_bidirectional, wg);
+            slot_bytes, aligned16, use_f8, use_bidirectional, wg,
+            use_hypernode_direct);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,

@@ -176,6 +176,30 @@ __device__ __forceinline__ uint64_t* nvl_sig_block_local(void* signal_buffer, ui
         + static_cast<size_t>(sm_id) * kPerSmU64;
 }
 
+// Per-SM NVL signal layout for CTA-Rotated Latin-Square Direct-Push mode:
+//   [ header: align_up(kNumLocalRanks * sizeof(void*), 128) bytes (p2p table)
+//   | per-SM block: kNvlRing * 2 uint64_t:
+//       m * 2 + 0 = data_sig[m]   (written by src(gstep) -> epoch ep)
+//       m * 2 + 1 = slot_free[m]  (written exclusively by owner dst -> epoch ep) ]
+template <int kNumLocalRanks, int kNvlRing>
+__device__ __forceinline__ uint64_t* nvl_direct_sig_block_local(void* signal_buffer, uint32_t sm_id) {
+    constexpr size_t kHeaderBytes = align_up<size_t>(static_cast<size_t>(kNumLocalRanks) * sizeof(void*), 128);
+    constexpr size_t kPerSmU64 = static_cast<size_t>(kNvlRing) * 2;
+    return reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(signal_buffer) + kHeaderBytes)
+        + static_cast<size_t>(sm_id) * kPerSmU64;
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ int hypernode_shift(uint32_t sm_id, int wg, int k) {
+    if constexpr (kNumLocalRanks <= 1) {
+        return 0;
+    } else {
+        return 1 + static_cast<int>((static_cast<uint64_t>(sm_id) + static_cast<uint64_t>(wg)
+                                     + static_cast<uint64_t>(k))
+                                    % static_cast<uint64_t>(kNumLocalRanks - 1));
+    }
+}
+
 __device__ __forceinline__ uint8_t* nvl_p2p_ptr(
     uint8_t* local_ptr, uint8_t* local_gin_base, void* const* s_p2p, int dst_local_rank) {
     const size_t off = static_cast<size_t>(local_ptr - local_gin_base);

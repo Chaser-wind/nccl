@@ -86,6 +86,21 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
     const int64_t numel_align = out_numel_alignment();
 
     // --- Step 1: classify tensors by alignment ---
+    // Normalize any contiguous tensor whose outer dimension is evenly divisible by
+    // num_ranks into (chunks = num_ranks, chunk_elements = numel / num_ranks).
+    // This preserves identical row-major rank partitioning while ensuring 1D
+    // reduce_scatter_tensor-style inputs (e.g. shape (world_size * N,)) have
+    // chunk_elements = N instead of 1 and take the full-speed vectorized/TMA path.
+    auto logical_chunks_and_elems = [&](const torch::Tensor& t) -> std::pair<uint64_t, uint64_t> {
+        const uint64_t dim0 = static_cast<uint64_t>(t.size(0));
+        const uint64_t total_numel = static_cast<uint64_t>(t.numel());
+        const uint64_t nr = static_cast<uint64_t>(comm.topo.num_ranks);
+        if (dim0 % nr == 0) {
+            return {nr, total_numel / nr};
+        }
+        return {dim0, total_numel / dim0};
+    };
+
     // ptr aligned to input width (float in -> 16B / bf16 in -> 8B); elements 4-aligned (float4 load granularity)
     const size_t ptr_align = (e_type == torch::kFloat32) ? sizeof(float4) : sizeof(float2);
     const uint64_t elem_align = 4ULL;
@@ -95,7 +110,8 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
     for (int i = 0; i < num_tensors; ++i) {
         HOST_ASSERT(src[i].scalar_type() == e_type);
         uint64_t ptr = reinterpret_cast<uint64_t>(src[i].data_ptr());
-        uint64_t chunk_elements = static_cast<uint64_t>(src[i].numel()) / static_cast<uint64_t>(src[i].size(0));
+        auto [chunks, chunk_elements] = logical_chunks_and_elems(src[i]);
+        (void)chunks;
         bool is_aligned = (ptr % ptr_align == 0) && (chunk_elements % elem_align == 0);
         if (is_aligned)
             aligned_indices.push_back(i);
@@ -111,19 +127,21 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
     int64_t total_out_numel = 0;
     int slot = 0;
     for (int idx : aligned_indices) {
+        auto [chunks, chunk_elements] = logical_chunks_and_elems(src[idx]);
         args_data[4 * slot] = reinterpret_cast<uint64_t>(src[idx].data_ptr());
-        args_data[4 * slot + 1] = static_cast<uint64_t>(src[idx].size(0));
-        args_data[4 * slot + 2] = static_cast<uint64_t>(src[idx].numel()) / args_data[4 * slot + 1];
-        const int64_t out_numel = ceil_div(args_data[4 * slot + 1], static_cast<uint64_t>(comm.topo.num_ranks)) * static_cast<int64_t>(args_data[4 * slot + 2]);
+        args_data[4 * slot + 1] = chunks;
+        args_data[4 * slot + 2] = chunk_elements;
+        const int64_t out_numel = ceil_div(chunks, static_cast<uint64_t>(comm.topo.num_ranks)) * static_cast<int64_t>(chunk_elements);
         aligned_out_numel += align_up(out_numel, numel_align);
         slot++;
     }
     total_out_numel = aligned_out_numel;
     for (int idx : nonaligned_indices) {
+        auto [chunks, chunk_elements] = logical_chunks_and_elems(src[idx]);
         args_data[4 * slot] = reinterpret_cast<uint64_t>(src[idx].data_ptr());
-        args_data[4 * slot + 1] = static_cast<uint64_t>(src[idx].size(0));
-        args_data[4 * slot + 2] = static_cast<uint64_t>(src[idx].numel()) / args_data[4 * slot + 1];
-        const int64_t out_numel = ceil_div(args_data[4 * slot + 1], static_cast<uint64_t>(comm.topo.num_ranks)) * static_cast<int64_t>(args_data[4 * slot + 2]);
+        args_data[4 * slot + 1] = chunks;
+        args_data[4 * slot + 2] = chunk_elements;
+        const int64_t out_numel = ceil_div(chunks, static_cast<uint64_t>(comm.topo.num_ranks)) * static_cast<int64_t>(chunk_elements);
         total_out_numel += align_up(out_numel, numel_align);
         slot++;
     }

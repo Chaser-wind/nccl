@@ -307,10 +307,13 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         params.num_intra_recv_buckets = static_cast<int32_t>(intra_recv_buckets.size());
     }
 
-    // Build inter-domain send chunks + PPInterTxDesc batch (round-robin across active peers).
+    // Build inter-domain send chunks + PPInterTxDesc batch (round-robin across active peers),
+    // striping large chunks across multiple SMs so HBM staging saturates full IB line rate.
+    constexpr size_t kMinInterStripeBytes = 65536;  // 64 KiB -> 4 TMA chunks per SM stripe
     std::vector<PPInterTxDesc> tx_batch;
     std::vector<PPInterSendSlotBucket> inter_send_buckets;
     std::vector<PPInterSendChunk> inter_send_chunks;
+    size_t num_inter_counters = 0;
     if (has_inter_send) {
         HOST_ASSERT(in.inter_ib_engine != nullptr);
         HOST_ASSERT(in.inter_send_seq != nullptr && in.local_send_cursor != nullptr);
@@ -329,8 +332,10 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         }
         std::sort(active_peers.begin(), active_peers.end());
 
-        std::vector<std::vector<PPInterSendChunk>> per_slot_chunks(
-            static_cast<size_t>(in.send_ring_depth));
+        // Per-(local_slot, owner_sm) chunk lists preserve strict monotonic stage_round
+        // ordering on each SM while allowing up to grid_sms SMs to stage one chunk in parallel.
+        std::vector<std::vector<PPInterSendChunk>> per_slot_sm_chunks(
+            static_cast<size_t>(in.send_ring_depth) * static_cast<size_t>(grid_sms));
 
         bool progress = true;
         while (progress) {
@@ -352,15 +357,43 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
 
                 uint8_t* stage_dst = reinterpret_cast<uint8_t*>(in.data_buffer) +
                                      in.inter_send_base + local_slot * in.slot_bytes;
-                per_slot_chunks[local_slot].push_back(PPInterSendChunk{
-                    reinterpret_cast<uint64_t>(cur.ptr),
-                    reinterpret_cast<uint64_t>(stage_dst),
-                    in.inter_ib_engine->dev_host_send_freed(local_slot),
-                    in.inter_ib_engine->dev_gpu_send_staged(local_slot),
-                    stage_round,
-                    static_cast<uint32_t>(chunk),
-                    static_cast<uint32_t>(local_slot),
-                });
+
+                const int want_stripes =
+                    (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
+                        ? std::min<int>(grid_sms, static_cast<int>(chunk / kMinInterStripeBytes))
+                        : 1;
+                const uint64_t total_u32 = ceil_div<uint64_t>(chunk, 32ull);
+                std::vector<std::pair<size_t, size_t>> slices;
+                slices.reserve(static_cast<size_t>(want_stripes));
+                for (int k = 0; k < want_stripes; ++k) {
+                    const uint64_t u_start = (total_u32 * static_cast<uint64_t>(k)) / static_cast<uint64_t>(want_stripes);
+                    const uint64_t u_end = (total_u32 * static_cast<uint64_t>(k + 1)) / static_cast<uint64_t>(want_stripes);
+                    const size_t b_start = static_cast<size_t>(std::min<uint64_t>(u_start * 32ull, chunk));
+                    const size_t b_end = static_cast<size_t>(std::min<uint64_t>(u_end * 32ull, chunk));
+                    if (b_end > b_start) {
+                        slices.emplace_back(b_start, b_end - b_start);
+                    }
+                }
+                const uint32_t actual_stripes = static_cast<uint32_t>(slices.size());
+                const uint64_t counter_idx = (actual_stripes > 1u) ? static_cast<uint64_t>(num_inter_counters++) : 0ull;
+                for (uint32_t k = 0; k < actual_stripes; ++k) {
+                    const int owner_sm = (static_cast<int>(local_slot) + static_cast<int>(k)) % grid_sms;
+                    const size_t b_start = slices[k].first;
+                    const size_t b_len = slices[k].second;
+                    per_slot_sm_chunks[local_slot * static_cast<size_t>(grid_sms) + static_cast<size_t>(owner_sm)]
+                        .push_back(PPInterSendChunk{
+                            reinterpret_cast<uint64_t>(cur.ptr + b_start),
+                            reinterpret_cast<uint64_t>(stage_dst + b_start),
+                            in.inter_ib_engine->dev_host_send_freed(local_slot),
+                            in.inter_ib_engine->dev_gpu_send_staged(local_slot),
+                            stage_round,
+                            counter_idx,  // patched to device counter ptr below when actual_stripes > 1
+                            static_cast<uint32_t>(b_len),
+                            actual_stripes,
+                            static_cast<uint32_t>(local_slot),
+                            0u,
+                        });
+                }
 
                 const int dst_world = inter_peer_world_rank(dense_dst, in.rank, nvl);
                 tx_batch.push_back(PPInterTxDesc{
@@ -382,22 +415,27 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         }
 
         for (int s = 0; s < in.send_ring_depth; ++s) {
-            const auto& vec = per_slot_chunks[static_cast<size_t>(s)];
-            if (vec.empty()) continue;
-            inter_send_buckets.push_back(PPInterSendSlotBucket{
-                static_cast<int32_t>(s),
-                static_cast<int32_t>(inter_send_chunks.size()),
-                static_cast<int32_t>(vec.size()),
-                static_cast<int32_t>(s % grid_sms),
-                0,
-                0,
-            });
-            inter_send_chunks.insert(inter_send_chunks.end(), vec.begin(), vec.end());
+            for (int sm = 0; sm < grid_sms; ++sm) {
+                const auto& vec =
+                    per_slot_sm_chunks[static_cast<size_t>(s) * static_cast<size_t>(grid_sms) +
+                                       static_cast<size_t>(sm)];
+                if (vec.empty()) continue;
+                inter_send_buckets.push_back(PPInterSendSlotBucket{
+                    static_cast<int32_t>(s),
+                    static_cast<int32_t>(inter_send_chunks.size()),
+                    static_cast<int32_t>(vec.size()),
+                    static_cast<int32_t>(sm),
+                    0,
+                    0,
+                });
+                inter_send_chunks.insert(inter_send_chunks.end(), vec.begin(), vec.end());
+            }
         }
         params.num_inter_send_buckets = static_cast<int32_t>(inter_send_buckets.size());
     }
 
-    // Build inter-domain recv chunks grouped per dense_src (preserves monotonic recv_seq per peer).
+    // Build inter-domain recv chunks striped across SMs per dense_src (each SM processes
+    // recv_seq in strict monotonic order so causal ordering of gpu_recv_acked is preserved).
     std::vector<PPInterRecvPeerBucket> inter_recv_buckets;
     std::vector<PPInterRecvChunk> inter_recv_chunks;
     if (has_inter_recv) {
@@ -419,9 +457,10 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
 
         for (size_t active_idx = 0; active_idx < active_peers.size(); ++active_idx) {
             const int dense_src = active_peers[active_idx];
-            const int32_t chunk_off = static_cast<int32_t>(inter_recv_chunks.size());
             const uint64_t ready_addr = in.inter_ib_engine->dev_host_recv_ready(dense_src);
             const uint64_t acked_addr = in.inter_ib_engine->dev_gpu_recv_acked(dense_src);
+
+            std::vector<std::vector<PPInterRecvChunk>> per_sm_chunks(static_cast<size_t>(grid_sms));
 
             for (auto cur : by_peer[static_cast<size_t>(dense_src)]) {
                 while (cur.remaining > 0) {
@@ -433,36 +472,65 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                         reinterpret_cast<uint8_t*>(in.data_buffer) + in.inter_recv_base +
                         (static_cast<size_t>(dense_src) * static_cast<size_t>(in.inter_ring) + slot) *
                             in.slot_bytes;
-                    inter_recv_chunks.push_back(PPInterRecvChunk{
-                        reinterpret_cast<uint64_t>(stage_src),
-                        reinterpret_cast<uint64_t>(cur.ptr),
-                        ready_addr,
-                        acked_addr,
-                        recv_seq,
-                        static_cast<uint32_t>(chunk),
-                        0u,
-                    });
+
+                    const int want_stripes =
+                        (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
+                            ? std::min<int>(grid_sms, static_cast<int>(chunk / kMinInterStripeBytes))
+                            : 1;
+                    const uint64_t total_u32 = ceil_div<uint64_t>(chunk, 32ull);
+                    std::vector<std::pair<size_t, size_t>> slices;
+                    slices.reserve(static_cast<size_t>(want_stripes));
+                    for (int k = 0; k < want_stripes; ++k) {
+                        const uint64_t u_start = (total_u32 * static_cast<uint64_t>(k)) / static_cast<uint64_t>(want_stripes);
+                        const uint64_t u_end = (total_u32 * static_cast<uint64_t>(k + 1)) / static_cast<uint64_t>(want_stripes);
+                        const size_t b_start = static_cast<size_t>(std::min<uint64_t>(u_start * 32ull, chunk));
+                        const size_t b_end = static_cast<size_t>(std::min<uint64_t>(u_end * 32ull, chunk));
+                        if (b_end > b_start) {
+                            slices.emplace_back(b_start, b_end - b_start);
+                        }
+                    }
+                    const uint32_t actual_stripes = static_cast<uint32_t>(slices.size());
+                    const uint64_t counter_idx = (actual_stripes > 1u) ? static_cast<uint64_t>(num_inter_counters++) : 0ull;
+                    for (uint32_t k = 0; k < actual_stripes; ++k) {
+                        const int owner_sm = (static_cast<int>(active_idx) + static_cast<int>(k)) % grid_sms;
+                        const size_t b_start = slices[k].first;
+                        const size_t b_len = slices[k].second;
+                        per_sm_chunks[static_cast<size_t>(owner_sm)].push_back(PPInterRecvChunk{
+                            reinterpret_cast<uint64_t>(stage_src + b_start),
+                            reinterpret_cast<uint64_t>(cur.ptr + b_start),
+                            ready_addr,
+                            acked_addr,
+                            recv_seq,
+                            counter_idx,  // patched to device counter ptr below when actual_stripes > 1
+                            static_cast<uint32_t>(b_len),
+                            actual_stripes,
+                            0u,
+                            0u,
+                        });
+                    }
                     cur.ptr += chunk;
                     cur.remaining -= chunk;
                 }
             }
 
-            const int32_t chunk_cnt = static_cast<int32_t>(inter_recv_chunks.size()) - chunk_off;
-            if (chunk_cnt > 0) {
+            for (int sm = 0; sm < grid_sms; ++sm) {
+                const auto& vec = per_sm_chunks[static_cast<size_t>(sm)];
+                if (vec.empty()) continue;
                 inter_recv_buckets.push_back(PPInterRecvPeerBucket{
                     static_cast<int32_t>(dense_src),
-                    chunk_off,
-                    chunk_cnt,
-                    static_cast<int32_t>(active_idx % static_cast<size_t>(grid_sms)),
+                    static_cast<int32_t>(inter_recv_chunks.size()),
+                    static_cast<int32_t>(vec.size()),
+                    static_cast<int32_t>(sm),
                     0,
                     0,
                 });
+                inter_recv_chunks.insert(inter_recv_chunks.end(), vec.begin(), vec.end());
             }
         }
         params.num_inter_recv_buckets = static_cast<int32_t>(inter_recv_buckets.size());
     }
 
-    // Pack descriptor arrays into pinned/device ring slot when not purely inline.
+    // Pack descriptor arrays + zero-initialized inter-chunk completion counters into active_slot.
     auto section_bytes = [](size_t count, size_t elem_size) -> size_t {
         return count == 0 ? 0 : align_up<size_t>(count * elem_size, kDescAlignBytes);
     };
@@ -475,12 +543,32 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const size_t sz_xsc = section_bytes(inter_send_chunks.size(), sizeof(PPInterSendChunk));
     const size_t sz_xrb = section_bytes(inter_recv_buckets.size(), sizeof(PPInterRecvPeerBucket));
     const size_t sz_xrc = section_bytes(inter_recv_chunks.size(), sizeof(PPInterRecvChunk));
+    const size_t sz_cnt = section_bytes(num_inter_counters, sizeof(uint32_t));
     const size_t total_desc_bytes =
-        sz_isb + sz_iso + sz_irb + sz_iro + sz_xsb + sz_xsc + sz_xrb + sz_xrc;
+        sz_isb + sz_iso + sz_irb + sz_iro + sz_xsb + sz_xsc + sz_xrb + sz_xrc + sz_cnt;
 
     DescSlot* active_slot = nullptr;
     if (total_desc_bytes > 0) {
         active_slot = &acquire_desc_slot(total_desc_bytes);
+        if (sz_cnt > 0) {
+            const size_t cnt_off = total_desc_bytes - sz_cnt;
+            const uint64_t cnt_dev_base = reinterpret_cast<uint64_t>(active_slot->dev_buf + cnt_off);
+            std::memset(active_slot->host_buf + cnt_off, 0, sz_cnt);
+            for (auto& c : inter_send_chunks) {
+                if (c.num_stripes > 1u) {
+                    c.done_counter_addr = cnt_dev_base + c.done_counter_addr * sizeof(uint32_t);
+                } else {
+                    c.done_counter_addr = 0ull;
+                }
+            }
+            for (auto& c : inter_recv_chunks) {
+                if (c.num_stripes > 1u) {
+                    c.done_counter_addr = cnt_dev_base + c.done_counter_addr * sizeof(uint32_t);
+                } else {
+                    c.done_counter_addr = 0ull;
+                }
+            }
+        }
         size_t off = 0;
 
         auto pack = [&](const void* src_ptr, size_t count, size_t elem_size, size_t sec_sz) -> uint8_t* {

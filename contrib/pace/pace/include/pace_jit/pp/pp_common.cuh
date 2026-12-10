@@ -54,10 +54,13 @@ struct alignas(16) PPInterSendChunk {
     uint64_t freed_flag_addr;
     uint64_t staged_flag_addr;
     uint64_t stage_round;
+    uint64_t done_counter_addr;
     uint32_t chunk_bytes;
+    uint32_t num_stripes;
     uint32_t local_slot;
+    uint32_t _pad;
 };
-static_assert(sizeof(PPInterSendChunk) == 48, "PPInterSendChunk size mismatch");
+static_assert(sizeof(PPInterSendChunk) == 64, "PPInterSendChunk size mismatch");
 
 struct alignas(8) PPInterSendSlotBucket {
     int32_t local_slot;
@@ -75,10 +78,13 @@ struct alignas(16) PPInterRecvChunk {
     uint64_t ready_flag_addr;
     uint64_t acked_flag_addr;
     uint64_t recv_seq;
+    uint64_t done_counter_addr;
     uint32_t chunk_bytes;
-    uint32_t _pad;
+    uint32_t num_stripes;
+    uint32_t _pad0;
+    uint32_t _pad1;
 };
-static_assert(sizeof(PPInterRecvChunk) == 48, "PPInterRecvChunk size mismatch");
+static_assert(sizeof(PPInterRecvChunk) == 64, "PPInterRecvChunk size mismatch");
 
 struct alignas(8) PPInterRecvPeerBucket {
     int32_t dense_src;
@@ -126,9 +132,45 @@ struct alignas(16) PPWorkItem {
     uint64_t dst_addr;
     uint64_t sig_addr;
     uint64_t sig_val;
+    uint64_t done_counter_addr;
     uint32_t nbytes;
     uint32_t flags;
+    uint32_t num_stripes;
+    uint32_t _pad;
 };
+
+__device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu_u32(uint32_t* addr, uint32_t val)
+{
+#if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC__))
+    uint32_t prev;
+    asm volatile("atom.global.acq_rel.gpu.add.u32 %0, [%1], %2;"
+                 : "=r"(prev)
+                 : "l"(addr), "r"(val)
+                 : "memory");
+    return prev;
+#else
+    uint32_t prev = *addr;
+    *addr = prev + val;
+    return prev;
+#endif
+}
+
+__device__ __forceinline__ void pp_signal_complete(
+    uint64_t sig_addr,
+    uint64_t sig_val,
+    uint64_t done_counter_addr,
+    uint32_t num_stripes)
+{
+    if (num_stripes <= 1u) {
+        st_release_sys_global(reinterpret_cast<uint64_t*>(sig_addr), sig_val);
+    } else {
+        const uint32_t prev = atomic_add_acq_rel_gpu_u32(
+            reinterpret_cast<uint32_t*>(done_counter_addr), 1u);
+        if (prev + 1u == num_stripes) {
+            st_release_sys_global(reinterpret_cast<uint64_t*>(sig_addr), sig_val);
+        }
+    }
+}
 
 struct IntraBucketState {
     uint64_t seq;
@@ -331,8 +373,10 @@ struct PPSendScheduler {
                     out.dst_addr = reinterpret_cast<uint64_t>(dst_slot);
                     out.sig_addr = reinterpret_cast<uint64_t>(dst_sig + kSigDataReadyOff);
                     out.sig_val = next_seq;
+                    out.done_counter_addr = 0ull;
                     out.nbytes = chunk_bytes;
                     out.flags = 0u;
+                    out.num_stripes = 1u;
 
                     s_state[b].seq = next_seq;
                     if (chunk_off + static_cast<uint64_t>(chunk_bytes) < sm_bytes) {
@@ -373,8 +417,10 @@ struct PPSendScheduler {
                     out.dst_addr = chunk.stage_dst;
                     out.sig_addr = chunk.staged_flag_addr;
                     out.sig_val = chunk.stage_round;
+                    out.done_counter_addr = chunk.done_counter_addr;
                     out.nbytes = chunk.chunk_bytes;
                     out.flags = kTaskSysScope;
+                    out.num_stripes = chunk.num_stripes;
 
                     ib.cursor += 1;
                     if (ib.cursor >= ib.chunk_count) {
@@ -527,8 +573,10 @@ struct PPRecvScheduler {
                     out.dst_addr = op.ptr + byte_start + chunk_off;
                     out.sig_addr = reinterpret_cast<uint64_t>(peer_sig + kSigSlotAckOff);
                     out.sig_val = next_seq;
+                    out.done_counter_addr = 0ull;
                     out.nbytes = chunk_bytes;
                     out.flags = 0u;
+                    out.num_stripes = 1u;
 
                     s_state[b].seq = next_seq;
                     if (chunk_off + static_cast<uint64_t>(chunk_bytes) < sm_bytes) {
@@ -567,8 +615,10 @@ struct PPRecvScheduler {
                     out.dst_addr = chunk.user_dst;
                     out.sig_addr = chunk.acked_flag_addr;
                     out.sig_val = chunk.recv_seq;
+                    out.done_counter_addr = chunk.done_counter_addr;
                     out.nbytes = chunk.chunk_bytes;
                     out.flags = kTaskSysScope;
+                    out.num_stripes = chunk.num_stripes;
 
                     ib.cursor += 1;
                     if (ib.cursor >= ib.chunk_count) {

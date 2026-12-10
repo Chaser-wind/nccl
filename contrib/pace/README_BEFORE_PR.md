@@ -13,8 +13,9 @@ Do **not** include any of the following in the upstream PR:
 1. **All experimental / intermediate files under `contrib/pace/experiments/`**:
    - `contrib/pace/experiments/d2d_over_p2p/` (benchmarks, trace scripts, `sm_load.py`, markdown notes, native AG prototype)
    - `contrib/pace/experiments/jit_perf/` (`test_wave1_host.py`, `test_wave2_{ag,rs,sg}_host.py`)
-   - `contrib/pace/experiments/p2p_override/` (`test_p2p_override.py`, `test_p2p_override_gpu.py`)
-   - `contrib/pace/experiments/true_0sm/` (`test_true_0sm_host.py`, `test_host_cord_logic.cpp`, `bench_t123_multinode.py`)
+   - `contrib/pace/experiments/p2p_override/` (`test_p2p_override.py`, `test_p2p_override_gpu.py`, `bench_p2p1_vs_nccl.py`)
+   - `contrib/pace/experiments/true_0sm/` (`test_true_0sm_host.py`, `test_pp_onesided_host.py`, `test_host_cord_logic.cpp`, `bench_t123_multinode.py`)
+   - `contrib/pace/experiments/anytopo_tma/` (`test_sg_anytopo_host.py`, `test_ag_rs_anytopo_host.py`, `test_pp_sm_host.py`, `bench_anytopo_and_ppsm.py`)
    - Any other future directories added under `contrib/pace/experiments/`
 2. **This reminder file itself**:
    - `contrib/pace/README_BEFORE_PR.md`

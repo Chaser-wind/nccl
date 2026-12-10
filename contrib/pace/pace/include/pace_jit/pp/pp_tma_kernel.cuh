@@ -36,8 +36,11 @@ struct alignas(16) PPTmaStoreTask {
     uint64_t dst_addr;
     uint64_t sig_addr;
     uint64_t sig_val;
+    uint64_t done_counter_addr;
     uint32_t nbytes;
     uint32_t flags;
+    uint32_t num_stripes;
+    uint32_t _pad;
 };
 
 struct alignas(16) PPTmaTaskQueue {
@@ -69,7 +72,7 @@ __device__ __forceinline__ PPTmaStoreTask tma_queue_pop(
     return task;
 }
 
-template <int kStages, int kChunkBytes>
+template <int kStages, int kChunkBytes, bool kIsRecv>
 __device__ __forceinline__ void run_tma_store_loop(
     PPTmaTaskQueue& q,
     pace_jit::TmaRingMeta<kStages>& meta,
@@ -84,21 +87,41 @@ __device__ __forceinline__ void run_tma_store_loop(
         }
         uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(task.dst_addr);
         const uint32_t num_chunks = ceil_div<uint32_t>(task.nbytes, static_cast<uint32_t>(kChunkBytes));
-        const uint32_t base_iter = store_iter;
-        for (uint32_t c = 0u; c < num_chunks; ++c) {
-            const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
-            const int bytes = static_cast<int>(
-                pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
-            pace_jit::tma_ring_store_chunk<kStages, 1>(
-                meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, c, /*evict_first=*/true);
-            ++store_iter;
-        }
-        if ((task.flags & kTaskSysScope) != 0u) {
-            pace_jit::tma_ring_drain_and_fence<true, kStages, 1>(meta, base_iter, num_chunks);
+        if constexpr (kIsRecv) {
+            // Recv early-ACK: once the last chunk's TMA Load finishes into SMEM
+            // (inside tma_ring_store_chunk's mbarrier_wait_parity(&full)), the
+            // staging slot is 100% free to reuse — no per-slot store drain needed!
+            for (uint32_t c = 0u; c < num_chunks; ++c) {
+                const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
+                const int bytes = static_cast<int>(
+                    pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
+                pace_jit::tma_ring_store_chunk<kStages, 1>(
+                    meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, store_iter, /*evict_first=*/true);
+                ++store_iter;
+            }
+            pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         } else {
-            pace_jit::tma_ring_drain_and_fence<false, kStages, 1>(meta, base_iter, num_chunks);
+            const uint32_t base_iter = store_iter;
+            for (uint32_t c = 0u; c < num_chunks; ++c) {
+                const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
+                const int bytes = static_cast<int>(
+                    pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
+                pace_jit::tma_ring_store_chunk<kStages, 1>(
+                    meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, c, /*evict_first=*/true);
+                ++store_iter;
+            }
+            if ((task.flags & kTaskSysScope) != 0u) {
+                pace_jit::tma_ring_drain_and_fence<true, kStages, 1>(meta, base_iter, num_chunks);
+            } else {
+                pace_jit::tma_ring_drain_and_fence<false, kStages, 1>(meta, base_iter, num_chunks);
+            }
+            pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         }
-        st_release_sys_global(reinterpret_cast<uint64_t*>(task.sig_addr), task.sig_val);
+    }
+    if constexpr (kIsRecv) {
+        if (store_iter > 0u) {
+            pace_jit::tma_ring_drain_and_fence<false>();
+        }
     }
 }
 
@@ -162,7 +185,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                     PPWorkItem item;
                     while (sched.next_task(item)) {
                         PPTmaStoreTask task{
-                            item.dst_addr, item.sig_addr, item.sig_val, item.nbytes, item.flags};
+                            item.dst_addr, item.sig_addr, item.sig_val, item.done_counter_addr,
+                            item.nbytes, item.flags, item.num_stripes, 0u};
                         tma_queue_push(s_q[kSendDir], local_head, task);
                         const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(item.src_addr);
                         const uint32_t num_chunks =
@@ -176,12 +200,12 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                                 src_ptr + off, bytes, load_iter++, /*evict_first=*/true);
                         }
                     }
-                    PPTmaStoreTask sentinel{0ull, 0ull, 0ull, 0u, kTaskSentinel};
+                    PPTmaStoreTask sentinel{0ull, 0ull, 0ull, 0ull, 0u, kTaskSentinel, 1u, 0u};
                     tma_queue_push(s_q[kSendDir], local_head, sentinel);
                 }
             } else {
                 if (elect_one_sync()) {
-                    run_tma_store_loop<kStages, kChunkBytes>(s_q[kSendDir], s_meta[kSendDir], dir_ring_buf);
+                    run_tma_store_loop<kStages, kChunkBytes, false>(s_q[kSendDir], s_meta[kSendDir], dir_ring_buf);
                 }
             }
             return;
@@ -199,7 +223,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                     PPWorkItem item;
                     while (sched.next_task(item)) {
                         PPTmaStoreTask task{
-                            item.dst_addr, item.sig_addr, item.sig_val, item.nbytes, item.flags};
+                            item.dst_addr, item.sig_addr, item.sig_val, item.done_counter_addr,
+                            item.nbytes, item.flags, item.num_stripes, 0u};
                         tma_queue_push(s_q[kRecvDir], local_head, task);
                         const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(item.src_addr);
                         const uint32_t num_chunks =
@@ -213,12 +238,12 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                                 src_ptr + off, bytes, load_iter++, /*evict_first=*/true);
                         }
                     }
-                    PPTmaStoreTask sentinel{0ull, 0ull, 0ull, 0u, kTaskSentinel};
+                    PPTmaStoreTask sentinel{0ull, 0ull, 0ull, 0ull, 0u, kTaskSentinel, 1u, 0u};
                     tma_queue_push(s_q[kRecvDir], local_head, sentinel);
                 }
             } else {
                 if (elect_one_sync()) {
-                    run_tma_store_loop<kStages, kChunkBytes>(s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf);
+                    run_tma_store_loop<kStages, kChunkBytes, true>(s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf);
                 }
             }
             return;

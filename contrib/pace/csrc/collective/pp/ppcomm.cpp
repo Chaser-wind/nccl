@@ -4,6 +4,7 @@
 #include "collective/pp/ppcomm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <stdexcept>
@@ -46,6 +47,27 @@ void emit_wait_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {
     emit_wait_value_64(stream, reinterpret_cast<CUdeviceptr>(addr), value);
 }
 
+struct PinnedSigRing {
+    static constexpr size_t kCap = 16384;  // 128 KiB pinned host ring
+    uint64_t* buf = nullptr;
+    std::atomic<uint64_t> cursor{0};
+
+    PinnedSigRing() {
+        CUDACHECK(cudaHostAlloc(reinterpret_cast<void**>(&buf), kCap * sizeof(uint64_t), cudaHostAllocDefault));
+    }
+
+    uint64_t* push(uint64_t value) {
+        const uint64_t idx = cursor.fetch_add(1, std::memory_order_relaxed) & (kCap - 1);
+        buf[idx] = value;
+        return &buf[idx];
+    }
+};
+
+uint64_t* alloc_pinned_sig_val(uint64_t value) {
+    static PinnedSigRing ring;
+    return ring.push(value);
+}
+
 void emit_write_value_64(cudaStream_t stream, CUdeviceptr addr, uint64_t value) {
     CUstreamBatchMemOpParams param;
     std::memset(&param, 0, sizeof(param));
@@ -54,7 +76,19 @@ void emit_write_value_64(cudaStream_t stream, CUdeviceptr addr, uint64_t value) 
     param.writeValue.address = addr;
     param.writeValue.value64 = value;
     param.writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
-    CUCHECK(cuStreamBatchMemOp(static_cast<CUstream>(stream), 1, &param, 0));
+    const CUresult res = cuStreamBatchMemOp(static_cast<CUstream>(stream), 1, &param, 0);
+    if (res == CUDA_ERROR_INVALID_VALUE) {
+        // Cross-tray MNNVL FABRIC memory (e.g. NVL72 hypernode) does not support
+        // cuStreamWriteValue64 / cuStreamBatchMemOp, whereas an 8-byte Copy Engine
+        // HtoD transfer from PINNED host memory is 100% asynchronous (never blocks
+        // the host thread or synchronizes the stream) and executes in FIFO stream
+        // order over MNNVL with 0 SMs.
+        uint64_t* pinned_src = alloc_pinned_sig_val(value);
+        CUDACHECK(cudaMemcpyAsync(
+            reinterpret_cast<void*>(addr), pinned_src, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        return;
+    }
+    CUCHECK(res);
 }
 
 void emit_write_value_64(cudaStream_t stream, uint64_t* addr, uint64_t value) {

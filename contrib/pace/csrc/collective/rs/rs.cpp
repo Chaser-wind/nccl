@@ -26,19 +26,18 @@ bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_rin
         // FP32->BF16 Direct-Push reserves 1 NVL slot for FP32 scratch accumulation.
         return false;
     }
+    // Bidirectional multi-channel Ring is strictly 1-to-1 per hop (zero many-to-one
+    // incast even on NVL72 hypernodes). Keep Direct-Push strictly opt-in via
+    // PACE_RS_HYPERNODE_DIRECT=1.
     const char* env = std::getenv("PACE_RS_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return num_local_ranks > 8;
+        return false;
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
         return true;
     }
-    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0
-        || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
-        return false;
-    }
-    return num_local_ranks > 8;
+    return false;
 }
 
 std::string build_rs_cfg_preamble(

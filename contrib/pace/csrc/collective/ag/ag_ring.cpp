@@ -24,19 +24,18 @@ bool resolve_ag_hypernode_direct(int num_local_ranks) {
     if (num_local_ranks < 2) {
         return false;
     }
+    // Bidirectional multi-channel Ring is strictly 1-to-1 per hop (zero many-to-one
+    // incast even on NVL72 hypernodes) and outperforms Direct-Push on medium/large
+    // payloads. Keep Direct-Push strictly opt-in via PACE_AG_HYPERNODE_DIRECT=1.
     const char* env = std::getenv("PACE_AG_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return num_local_ranks > 8;
+        return false;
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
         return true;
     }
-    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0
-        || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
-        return false;
-    }
-    return num_local_ranks > 8;
+    return false;
 }
 
 void select_tma_config(int device_smem_bytes, int num_ranks, int& out_tma_wg, int& out_stages) {

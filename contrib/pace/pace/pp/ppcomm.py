@@ -207,9 +207,16 @@ class PPComm(BaseComm):
         if num_sms == 0:
             slot_unroll = 64 if num_local_ranks > 8 else 128
         else:
-            slot_unroll = 32 if num_local_ranks > 8 else 64
+            # Give each SM >= 128 KiB sub-slot on standard 4-8 GPU nodes (4 MiB slot
+            # at 32 SMs -> 128 KiB/SM) while capping total buffer on NVL16/NVL72.
+            if num_local_ranks > 16:
+                slot_unroll = 64
+            elif num_local_ranks > 8:
+                slot_unroll = 128
+            else:
+                slot_unroll = 256
             if num_local_ranks <= 8 and num_sms > slot_unroll:
-                slot_unroll = min(128, ((num_sms + 15) // 16) * 16)
+                slot_unroll = min(512, ((num_sms + 15) // 16) * 16)
         ring_size = 4
         if min_buffer_bytes > ring_size * slot_unroll * _SLOT_UNIT_BYTES:
             target_slot_bytes = (min_buffer_bytes + 3) // 4

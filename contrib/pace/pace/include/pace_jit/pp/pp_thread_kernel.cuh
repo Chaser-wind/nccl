@@ -181,7 +181,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 }
                 pp_wg_sync<1, kSingleGroup>();
                 if (wg_tid == 0) {
-                    st_release_sys_global(reinterpret_cast<uint64_t*>(task.sig_addr), task.sig_val);
+                    pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
                 }
             }
             return;
@@ -216,7 +216,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 }
                 pp_wg_sync<2, kSingleGroup>();
                 if (wg_tid == 0) {
-                    st_release_sys_global(reinterpret_cast<uint64_t*>(task.sig_addr), task.sig_val);
+                    pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
                 }
             }
             return;

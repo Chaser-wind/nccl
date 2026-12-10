@@ -159,7 +159,9 @@ def test_static_and_deepjit_rules():
     assert "tma_ring_drain_and_fence" in tma_raw
     assert "evict_first=*/true" in tma_raw
     assert "evict_first=*/false" not in tma_raw
-    assert "st_release_sys_global" in tma_raw
+    common_raw = (PP_JIT_DIR / "pp_common.cuh").read_text(encoding="utf-8")
+    assert "pp_signal_complete" in tma_raw
+    assert "st_release_sys_global" in common_raw
 
     thread_raw = (PP_JIT_DIR / "pp_thread_kernel.cuh").read_text(encoding="utf-8")
     assert "bar.sync" in thread_raw
@@ -222,7 +224,7 @@ def _write_cpp_stubs(stub: Path):
         "#include <cstdint>\n"
         "#define CUDA_VERSION 12080\n"
         "typedef int CUresult;\n"
-        "enum { CUDA_SUCCESS = 0 };\n"
+        "enum { CUDA_SUCCESS = 0, CUDA_ERROR_INVALID_VALUE = 1 };\n"
         "typedef uint64_t CUdeviceptr;\n"
         "typedef struct CUstream_st* CUstream;\n"
         "typedef struct CUctx_st* CUcontext;\n"
@@ -294,7 +296,7 @@ def _write_cpp_stubs(stub: Path):
         "#ifndef __host__\n#define __host__\n#endif\n"
         "#ifndef __device__\n#define __device__\n#endif\n"
         "typedef int cudaError_t;\n"
-        "enum { cudaSuccess = 0, cudaStreamNonBlocking = 1, cudaHostAllocMapped = 2, "
+        "enum { cudaSuccess = 0, cudaHostAllocDefault = 0, cudaStreamNonBlocking = 1, cudaHostAllocMapped = 2, "
         "cudaIpcMemLazyEnablePeerAccess = 1, cudaDevAttrClockRate = 13 };\n"
         "enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };\n"
         "typedef CUstream cudaStream_t;\n"
@@ -555,6 +557,7 @@ def test_cpp20_syntax():
             "template <int kStages> inline void tma_ring_load_chunk(TmaRingMeta<kStages>&, void*, size_t, const void*, int, uint32_t, bool=true) {}\n"
             "template <int kStages, int M=1> inline void tma_ring_store_chunk(TmaRingMeta<kStages>&, const void*, size_t, void*, int, uint32_t, uint32_t, bool=true) {}\n"
             "template <bool S, int kStages, int M=1> inline void tma_ring_drain_and_fence(TmaRingMeta<kStages>&, uint32_t, uint32_t) {}\n"
+    "template <bool S> inline void tma_ring_drain_and_fence() {}\n"
             "}\n"
         )
         for name in ("pp_common.cuh", "pp_tma_kernel.cuh", "pp_thread_kernel.cuh"):
@@ -716,10 +719,10 @@ def test_python_api_and_configs():
 
         # SM defaults
         c_sm16 = PPComm.get_recommended_config(8, 16, num_sms=16, kernel_backend="tma")
-        assert c_sm16.num_sms == 16 and c_sm16.slot_unroll == 64 and c_sm16.kernel_backend == "tma"
+        assert c_sm16.num_sms == 16 and c_sm16.slot_unroll == 256 and c_sm16.kernel_backend == "tma"
 
         c_sm32_72 = PPComm.get_recommended_config(72, 144, num_sms=32, kernel_backend="auto")
-        assert c_sm32_72.num_sms == 32 and c_sm32_72.slot_unroll == 32 and c_sm32_72.nvl_ring_size == 4
+        assert c_sm32_72.num_sms == 32 and c_sm32_72.slot_unroll == 64 and c_sm32_72.nvl_ring_size == 4
 
         c_sm_th = PPComm.get_recommended_config(4, 8, num_sms=8, kernel_backend="thread")
         assert c_sm_th.num_sms == 8 and c_sm_th.kernel_backend == "thread" and c_sm_th.kernel_backend_code() == 2

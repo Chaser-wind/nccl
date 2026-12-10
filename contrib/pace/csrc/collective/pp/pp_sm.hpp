@@ -43,10 +43,13 @@ struct alignas(16) PPInterSendChunk {
     uint64_t freed_flag_addr = 0;
     uint64_t staged_flag_addr = 0;
     uint64_t stage_round = 0;
+    uint64_t done_counter_addr = 0;
     uint32_t chunk_bytes = 0;
+    uint32_t num_stripes = 1;
     uint32_t local_slot = 0;
+    uint32_t _pad = 0;
 };
-static_assert(sizeof(PPInterSendChunk) == 48, "PPInterSendChunk size mismatch");
+static_assert(sizeof(PPInterSendChunk) == 64, "PPInterSendChunk size mismatch");
 
 struct alignas(8) PPInterSendSlotBucket {
     int32_t local_slot = 0;
@@ -64,10 +67,13 @@ struct alignas(16) PPInterRecvChunk {
     uint64_t ready_flag_addr = 0;
     uint64_t acked_flag_addr = 0;
     uint64_t recv_seq = 0;
+    uint64_t done_counter_addr = 0;
     uint32_t chunk_bytes = 0;
-    uint32_t _pad = 0;
+    uint32_t num_stripes = 1;
+    uint32_t _pad0 = 0;
+    uint32_t _pad1 = 0;
 };
-static_assert(sizeof(PPInterRecvChunk) == 48, "PPInterRecvChunk size mismatch");
+static_assert(sizeof(PPInterRecvChunk) == 64, "PPInterRecvChunk size mismatch");
 
 struct alignas(8) PPInterRecvPeerBucket {
     int32_t dense_src = 0;

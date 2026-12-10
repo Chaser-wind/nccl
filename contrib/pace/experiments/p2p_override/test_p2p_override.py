@@ -309,7 +309,7 @@ def test_source_invariants():
     assert "rs_gin_unlock(&s_gin_lock)" in rs_thr
     assert "sg_gin_lock(&s_gin_lock)" in sg_mn
     assert "sg_gin_unlock(&s_gin_lock)" in sg_mn
-    assert "num_nodes <= 64" in sg_mn
+    assert "SgBitset" in sg_mn and "num_nodes <= 64" not in sg_mn
 
     # 9. Python syntax check
     for rel in ("pace/utils.py", "pace/ag/agcomm.py", "pace/rs/rscomm.py", "pace/sg/sgcomm.py"):

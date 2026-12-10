@@ -4,15 +4,20 @@
 #include <cstdint>
 #include <pace_jit/ag/ag_common.cuh>
 
+#ifndef PACE_AG_HAS_HYPERNODE_DIRECT
+constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
+#endif
+
 // ==========================================================================
-// DeepJIT ThreadCopy Ring AllGather Kernel (Wave 3 tuned)
+// DeepJIT ThreadCopy Ring & Hypernode Direct-Push AllGather Kernel
 //   - Primary path on sm_120 (RTX 5090 / RTX PRO 6000) and < sm_90
-//   - Fallback on sm_90+ for multi-tensor lists, unaligned pointers,
-//     non-16B-multiple tensor byte lengths, and FP32_TO_BF16 wire casting.
+//   - Fallback on sm_90+ for unaligned pointers, non-16B-multiple tensor byte
+//     lengths, and FP32_TO_BF16 wire casting.
 //
 // Expects compile-time constexpr constants injected by ag_ring.cpp:
 //   kNumLocalRanks, kNumRanks, kNumNodes, kSingleNode, kSingleTensor, kImap,
-//   kNvlRing, kRdmaRing, kSlotBytes, kAligned16, kUseF8, kUseBidirectional, kWG
+//   kNvlRing, kRdmaRing, kSlotBytes, kAligned16, kUseF8, kUseBidirectional,
+//   kWG, kUseHypernodeDirect
 // ==========================================================================
 
 extern "C" __global__ void __launch_bounds__(GIN_CTA_THREADS, 1)
@@ -155,7 +160,8 @@ pace_ag_thread_ring_kernel(
                           int4* nvl_fwd_dst,
                           int4* rdma_send_dst,
                           bool will_nvl_fwd,
-                          bool do_rdma_stage) {
+                          bool do_rdma_stage,
+                          bool write_output = true) {
         if (slice_f4_len <= 0) {
             return;
         }
@@ -187,7 +193,9 @@ pace_ag_thread_ring_kernel(
                 #pragma unroll
                 for (int u = 0; u < kUnrollF8; ++u) {
                     const int li = i + u * kWGThreads;
-                    st_na_global(out_f8 + li, vbuf[u]);
+                    if (write_output) {
+                        st_na_global(out_f8 + li, vbuf[u]);
+                    }
                     if (will_nvl_fwd) {
                         st_na_global(nvl_f8 + li, vbuf[u]);
                     }
@@ -200,7 +208,9 @@ pace_ag_thread_ring_kernel(
             }
             for (int li = kMain + wg_tid; li < slice_f8; li += kWGThreads) {
                 const float8 val = from_input ? ld_nc_global(in_f8 + li) : ld_nc_global(recv_f8 + li);
-                st_na_global(out_f8 + li, val);
+                if (write_output) {
+                    st_na_global(out_f8 + li, val);
+                }
                 if (will_nvl_fwd) {
                     st_na_global(nvl_f8 + li, val);
                 }
@@ -246,7 +256,9 @@ pace_ag_thread_ring_kernel(
                 #pragma unroll
                 for (int u = 0; u < kUnrollI4; ++u) {
                     const int li = i + u * kWGThreads;
-                    st_na_global(out_f4 + li, vbuf[u]);
+                    if (write_output) {
+                        st_na_global(out_f4 + li, vbuf[u]);
+                    }
                     if (will_nvl_fwd) {
                         st_na_global(nvl_fwd_dst + li, vbuf[u]);
                     }
@@ -270,7 +282,9 @@ pace_ag_thread_ring_kernel(
                 } else {
                     val = ld_nc_global(recv_buf + li);
                 }
-                st_na_global(out_f4 + li, val);
+                if (write_output) {
+                    st_na_global(out_f4 + li, val);
+                }
                 if (will_nvl_fwd) {
                     st_na_global(nvl_fwd_dst + li, val);
                 }
@@ -308,7 +322,9 @@ pace_ag_thread_ring_kernel(
                 } else {
                     val = ld_nc_global(recv_buf + li);
                 }
-                store_int4_partial(out_base + static_cast<uint64_t>(li) * sizeof(int4), val, valid_comm_bytes);
+                if (write_output) {
+                    store_int4_partial(out_base + static_cast<uint64_t>(li) * sizeof(int4), val, valid_comm_bytes);
+                }
                 if (will_nvl_fwd) {
                     st_na_global(nvl_fwd_dst + li, val);
                 }
@@ -347,10 +363,12 @@ pace_ag_thread_ring_kernel(
                 } else {
                     val = ld_nc_global(recv_buf + li);
                 }
-                uint8_t* out_p = reinterpret_cast<uint8_t*>(s_output_ptrs[my_t])
-                    + static_cast<uint64_t>(src_rank) * tensor_bytes
-                    + comm_byte_off;
-                store_int4_partial(out_p, val, valid_comm_bytes);
+                if (write_output) {
+                    uint8_t* out_p = reinterpret_cast<uint8_t*>(s_output_ptrs[my_t])
+                        + static_cast<uint64_t>(src_rank) * tensor_bytes
+                        + comm_byte_off;
+                    store_int4_partial(out_p, val, valid_comm_bytes);
+                }
                 if (will_nvl_fwd) {
                     st_na_global(nvl_fwd_dst + li, val);
                 }
@@ -376,6 +394,168 @@ pace_ag_thread_ring_kernel(
         return;
     }
 
+    const int rdma_next_node = (node_id + 1) % kNumNodes;
+    const int rdma_prev_node = (node_id + kNumNodes - 1) % kNumNodes;
+    const int rdma_next_rank = rdma_next_node * kNumLocalRanks + local_rank;
+    const int rdma_prev_rank = rdma_prev_node * kNumLocalRanks + local_rank;
+
+    // Buffers & signals for this (SM, WG).
+    SmBufferLayout<kSingleNode, kNumLocalRanks, kNvlRing, kRdmaRing, kSlotBytes> buf(gin_buffer, sm_id);
+
+    // ======================================================================
+    // NVL Hypernode Hotspot-Free Uniform Distribution:
+    // O(1)-Memory CTA-Rotated Latin-Square 1-Hop Direct-Push (Send WG=0, Recv WG=1)
+    // ======================================================================
+    if constexpr (kUseHypernodeDirect && kNumLocalRanks >= 2) {
+        static_assert(!(kUseHypernodeDirect && kNumLocalRanks >= 2) || kWG == 2,
+                      "Hypernode Direct-Push ThreadCopy requires kWG == 2 (Send WG=0, Recv WG=1)");
+        constexpr uint64_t kPeersPerStep = static_cast<uint64_t>(kNumLocalRanks - 1);
+        uint64_t* my_direct_sigs = nvl_direct_sig_block_local<kNumLocalRanks, kNvlRing>(signal_buffer, sm_id);
+        const uint32_t r_data_sig_0 = rdma_data_sig_idx(sm_id, 0u);
+        const uint32_t r_ack_sig_0 = rdma_ack_sig_idx(sm_id, 0u);
+
+        for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
+            base_slot, total_slots_for_sm,
+            [&](uint64_t s, int n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq, uint64_t nvl_step) {
+                const int slot_f4_local = static_cast<int>(
+                    (s < unrolled_times) ? kSlotF4 : ((s == unrolled_times) ? tail_f4 : 0ull));
+                const uint64_t f4_slice_start = smf4start + s * kSlotF4;
+                const int src_node = (node_id - n + kNumNodes) % kNumNodes;
+
+                if (wg == 0) {
+                    // Send WG (512 threads): self output + RDMA stage + 1-hop Direct-Push to all peers.
+                    const bool from_rdma = (!kSingleNode) && (n >= 1);
+                    const bool do_rdma_stage = (!kSingleNode) && (n < kNumNodes - 1);
+                    const int my_src_rank = src_node * kNumLocalRanks + local_rank;
+
+                    bool need_rdma_sync = false;
+                    if constexpr (!kSingleNode) {
+                        if (from_rdma) {
+                            need_rdma_sync = true;
+                            if (wg_tid == 0) {
+                                ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                    gin, r_data_sig_0, rdma_recv_seq + 1ull, rdma_prev_rank, "rdma_data",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                        }
+                        if (do_rdma_stage && (rdma_push_seq + 1ull > static_cast<uint64_t>(kRdmaRing))) {
+                            need_rdma_sync = true;
+                            if (wg_tid == kAckWaitLane) {
+                                ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                                    gin, r_ack_sig_0, rdma_push_seq + 1ull - static_cast<uint64_t>(kRdmaRing),
+                                    rdma_next_rank, "rdma_ack",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                        }
+                    }
+                    if (need_rdma_sync) {
+                        wg_sync();
+                    }
+
+                    const int4* recv_buf = nullptr;
+                    int4* rdma_send_dst = nullptr;
+                    if constexpr (!kSingleNode) {
+                        if (from_rdma) {
+                            recv_buf = reinterpret_cast<const int4*>(
+                                buf.rdma_recv_slot(rdma_recv_seq % static_cast<uint64_t>(kRdmaRing)));
+                        }
+                        if (do_rdma_stage) {
+                            rdma_send_dst = reinterpret_cast<int4*>(
+                                buf.rdma_send_slot(rdma_push_seq % static_cast<uint64_t>(kRdmaRing)));
+                        }
+                    }
+
+                    for (int k = 0; k < kNumLocalRanks - 1; ++k) {
+                        const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                        const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                        const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                        const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                        const int dst_local = (local_rank + d) % kNumLocalRanks;
+                        uint64_t* dst_sigs = nvl_p2p_u64(my_direct_sigs, buf.gin_base, s_p2p, dst_local);
+                        if (ep > 1ull) {
+                            if (wg_tid == 0) {
+                                wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                    ep - 1ull, dst_sigs + m * 2ull + 1ull,
+                                    node_id * kNumLocalRanks + dst_local,
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                            wg_sync();
+                        }
+                        int4* nvl_fwd_dst = reinterpret_cast<int4*>(
+                            nvl_p2p_ptr(buf.nvl_recv_slot(m), buf.gin_base, s_p2p, dst_local));
+                        const bool first_k = (k == 0);
+                        const bool stage_rdma_now = first_k && do_rdma_stage;
+                        copy_slice(/*from_input=*/(n == 0), my_src_rank, f4_slice_start, slot_f4_local,
+                                   recv_buf, nvl_fwd_dst, rdma_send_dst,
+                                   /*will_nvl_fwd=*/true, stage_rdma_now, /*write_output=*/first_k);
+                        if constexpr (!kSingleNode) {
+                            if (stage_rdma_now) {
+                                __threadfence_system();
+                            }
+                        }
+                        wg_sync();
+                        if (wg_tid == 0) {
+                            st_release_sys_global(dst_sigs + m * 2ull + 0ull, ep);
+                            if constexpr (!kSingleNode) {
+                                if (stage_rdma_now) {
+                                    ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                                    ncclTeam world = ncclTeamWorld(dev_comm);
+                                    if (slot_f4_local > 0) {
+                                        const uint64_t rslot = rdma_push_seq % static_cast<uint64_t>(kRdmaRing);
+                                        gin.put(world, rdma_next_rank,
+                                                gin_win, buf.rdma_recv_offset(rslot, 0),
+                                                gin_win, buf.rdma_send_offset(rslot, 0),
+                                                static_cast<size_t>(slot_f4_local) * sizeof(int4),
+                                                ncclGin_SignalInc{r_data_sig_0});
+                                    } else {
+                                        gin.signal(world, rdma_next_rank, ncclGin_SignalInc{r_data_sig_0});
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if constexpr (!kSingleNode) {
+                        if (from_rdma && wg_tid == 0) {
+                            ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                            ncclTeam world = ncclTeamWorld(dev_comm);
+                            gin.signal(world, rdma_prev_rank, ncclGin_SignalInc{r_ack_sig_0});
+                        }
+                    }
+                } else {
+                    // Recv WG (512 threads): wait my_data_sig[m] >= ep, copy to output[src_rank], release my_slot_free[m].
+                    for (int k = 0; k < kNumLocalRanks - 1; ++k) {
+                        const uint64_t gstep = nvl_step * kPeersPerStep + static_cast<uint64_t>(k);
+                        const uint64_t m = gstep % static_cast<uint64_t>(kNvlRing);
+                        const uint64_t ep = gstep / static_cast<uint64_t>(kNvlRing) + 1ull;
+                        const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                        const int src_local = (local_rank - d + kNumLocalRanks) % kNumLocalRanks;
+                        const int src_rank = src_node * kNumLocalRanks + src_local;
+
+                        if (wg_tid == 0) {
+                            wait_nvl_sig<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                ep, my_direct_sigs + m * 2ull + 0ull,
+                                node_id * kNumLocalRanks + src_local,
+                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
+                        wg_sync();
+
+                        const int4* recv_buf = reinterpret_cast<const int4*>(buf.nvl_recv_slot(m));
+                        copy_slice(/*from_input=*/false, src_rank, f4_slice_start, slot_f4_local,
+                                   recv_buf, nullptr, nullptr, false, false, true);
+                        wg_sync();
+
+                        if (wg_tid == 0) {
+                            st_release_sys_global(my_direct_sigs + m * 2ull + 1ull, ep);
+                        }
+                    }
+                }
+            });
+        return;
+    }
+
     // Ring neighbors.
     int nvl_next_local = local_rank;
     int nvl_prev_local = local_rank;
@@ -385,13 +565,6 @@ pace_ag_thread_ring_kernel(
     const int nvl_next_rank = node_id * kNumLocalRanks + nvl_next_local;
     const int nvl_prev_rank = node_id * kNumLocalRanks + nvl_prev_local;
 
-    const int rdma_next_node = (node_id + 1) % kNumNodes;
-    const int rdma_prev_node = (node_id + kNumNodes - 1) % kNumNodes;
-    const int rdma_next_rank = rdma_next_node * kNumLocalRanks + local_rank;
-    const int rdma_prev_rank = rdma_prev_node * kNumLocalRanks + local_rank;
-
-    // Buffers & signals for this (SM, WG).
-    SmBufferLayout<kSingleNode, kNumLocalRanks, kNvlRing, kRdmaRing, kSlotBytes> buf(gin_buffer, sm_id);
     const uint64_t wg_buf_f4_off = static_cast<uint64_t>(wg) * kSubSlotF4;
     const size_t wg_buf_byte_off = static_cast<size_t>(wg) * kSubSlotBytes;
 

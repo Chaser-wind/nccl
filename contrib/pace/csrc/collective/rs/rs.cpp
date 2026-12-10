@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <format>
 #include <string>
 
@@ -14,6 +16,30 @@
 namespace pace {
 
 namespace {
+
+bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_ring, bool in_is_bf16, bool out_is_bf16) {
+    if (num_local_ranks < 2) {
+        return false;
+    }
+    const bool need_scratch_acc = (!in_is_bf16 && out_is_bf16) && (num_nodes > 1 || num_local_ranks > 2);
+    if (need_scratch_acc && nvl_ring < 2) {
+        // FP32->BF16 Direct-Push reserves 1 NVL slot for FP32 scratch accumulation.
+        return false;
+    }
+    const char* env = std::getenv("PACE_RS_HYPERNODE_DIRECT");
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_local_ranks > 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
+        || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0
+        || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
+        return false;
+    }
+    return num_local_ranks > 8;
+}
 
 std::string build_rs_cfg_preamble(
     bool in_is_bf16,
@@ -34,10 +60,12 @@ std::string build_rs_cfg_preamble(
     int chunk_bytes,
     int stages,
     bool use_f8,
-    bool direct16) {
+    bool direct16,
+    bool use_hypernode_direct) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
+        "#define PACE_RS_HAS_HYPERNODE_DIRECT 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -58,6 +86,7 @@ std::string build_rs_cfg_preamble(
         "constexpr int kStages = {};\n"
         "constexpr bool kUseF8 = {};\n"
         "constexpr bool kDirect16 = {};\n"
+        "constexpr bool kUseHypernodeDirect = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -77,7 +106,8 @@ std::string build_rs_cfg_preamble(
         chunk_bytes,
         stages,
         use_f8 ? "true" : "false",
-        direct16 ? "true" : "false");
+        direct16 ? "true" : "false",
+        use_hypernode_direct ? "true" : "false");
 }
 
 }  // namespace
@@ -150,6 +180,39 @@ void reduce_scatter_func(const int& type, const int& red_op,
         }
     }
 
+    // Check TMA 16B alignment & zero-tail-padding across ALL nargs tensors (single or multi-tensor).
+    bool all_tma_aligned = data_aligned && (nargs <= 256);
+    size_t total_tma_per_rank_elems = 0;
+    if (all_tma_aligned) {
+        for (size_t i = 0; i < nargs; ++i) {
+            const uint64_t in_addr_i = args_cpu[4 * i + 0];
+            const uint64_t chunks_i = args_cpu[4 * i + 1];
+            const uint64_t chunk_elems_i = args_cpu[4 * i + 2];
+            if ((chunks_i % static_cast<uint64_t>(num_ranks)) != 0) {
+                all_tma_aligned = false;
+                break;
+            }
+            const size_t per_rank_i = static_cast<size_t>((chunks_i / static_cast<uint64_t>(num_ranks)) * chunk_elems_i);
+            const size_t in_bytes_i = per_rank_i * in_elem_bytes;
+            const size_t out_bytes_i = per_rank_i * out_elem_bytes;
+            if (((in_addr_i % 16ULL) != 0) || ((in_bytes_i % 16ULL) != 0) || ((out_bytes_i % 16ULL) != 0)) {
+                all_tma_aligned = false;
+                break;
+            }
+            total_tma_per_rank_elems += per_rank_i;
+        }
+    }
+
+    const bool use_hypernode_direct = resolve_rs_hypernode_direct(num_local_ranks, num_nodes, nvl_ring, in_is_bf16, out_is_bf16);
+    if (use_hypernode_direct) {
+        const size_t table_bytes = ((static_cast<size_t>(num_local_ranks) * sizeof(uint64_t) + 127ULL) / 128ULL) * 128ULL;
+        const size_t header = std::max<size_t>(1024ULL, table_bytes);
+        const size_t need_bytes = header
+            + (static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups) * static_cast<size_t>(nvl_ring) * 2ULL
+               + static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups)) * sizeof(uint64_t);
+        HOST_ASSERT(need_bytes <= 4ULL * 1024ULL * 1024ULL);
+    }
+
     const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_ptr);
     const size_t slot_bytes = static_cast<size_t>(rdma_unroll) * static_cast<size_t>(GIN_CTA_THREADS) * 16ULL;
     constexpr int kChunkBytes = 16384;
@@ -163,47 +226,45 @@ void reduce_scatter_func(const int& type, const int& red_op,
     const bool tma_eligible =
         (backend == pace::jit::KernelBackend::TMA) &&
         (arch_major >= 9) &&
-        single_tensor &&
-        data_aligned &&
-        no_tail_pad &&
-        (single_per_rank_elems > 0) &&
-        ((single_in_addr % 16ULL) == 0) &&
+        all_tma_aligned &&
+        (total_tma_per_rank_elems > 0) &&
         ((out_addr % 16ULL) == 0) &&
-        ((single_in_per_rank_bytes % 16ULL) == 0) &&
-        ((single_out_per_rank_bytes % 16ULL) == 0) &&
         (slot_bytes >= static_cast<size_t>(kChunkBytes));
 
     if (tma_eligible) {
         const int device_smem = pace::jit::get_device_smem_bytes();
-        const int in_chunk_bytes = (in_is_bf16 && !wire_bf16) ? (kChunkBytes / 2) : kChunkBytes;
+        const bool direct_active = use_hypernode_direct && (num_local_ranks >= 2);
+        const int in_chunk_bytes = (in_is_bf16 && !wire_bf16 && !direct_active) ? (kChunkBytes / 2) : kChunkBytes;
         const int stage_bytes = kChunkBytes + in_chunk_bytes;
-        const int usable_smem = device_smem > 4096 ? (device_smem - 4096) : device_smem;
+        const int static_smem_reserve = single_tensor ? 4096 : (4096 + 8192);
+        const int usable_smem = device_smem > static_smem_reserve ? (device_smem - static_smem_reserve) : device_smem;
 
-        int tma_num_wg = (use_wg && num_local_ranks > 1) ? 2 : 1;
+        int tma_num_wg = (use_wg && num_ranks > 1) ? 2 : 1;
         if (tma_num_wg == 2 && (usable_smem / 2 - 256) < 2 * stage_bytes) {
             tma_num_wg = 1;
         }
         const int max_stages = (usable_smem / tma_num_wg - 256) / stage_bytes;
+        const bool half_in_chunk = (in_chunk_bytes == (kChunkBytes / 2));
         const int target_stages = (tma_num_wg == 2)
-                                      ? ((in_is_bf16 && !wire_bf16) ? 4 : 3)
-                                      : ((in_is_bf16 && !wire_bf16) ? 8 : 6);
+                                      ? (half_in_chunk ? 4 : 3)
+                                      : (half_in_chunk ? 8 : 6);
         const int stages = std::max(2, std::min(target_stages, max_stages));
         const int smem_bytes = tma_num_wg * (256 + stages * stage_bytes);
         const int tma_cta_threads = tma_num_wg * kTmaWgThreads;
 
         const std::string tag = std::format(
-            "pace_rs_tma_in{}_w{}_m{}_o{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}",
+            "pace_rs_tma_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}_hd{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
-            num_local_ranks, num_ranks, use_wg ? 1 : 0, tma_num_wg, nvl_ring, rdma_ring,
-            slot_bytes, stages);
+            single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0, tma_num_wg,
+            nvl_ring, rdma_ring, slot_bytes, stages, use_hypernode_direct ? 1 : 0);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
-            /*aligned=*/true, /*single_tensor=*/true,
+            /*aligned=*/true, single_tensor,
             num_local_ranks, num_ranks, num_nodes,
             use_wg, kRSRingWarpGroups, tma_num_wg, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, stages,
-            /*use_f8=*/false, /*direct16=*/false);
+            /*use_f8=*/false, /*direct16=*/false, use_hypernode_direct);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -220,6 +281,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
             extra_post_mul,
             in_ptr_arg,
             single_per_rank_elems,
+            args,
+            nargs,
             out_ptr,
             gin_win,
             gin_win_ptr,
@@ -232,7 +295,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         return;
     }
 
-    // ThreadCopy JIT kernel (sm_120 / RTX 5090 / RTX PRO 6000, < sm_90, or multi-tensor/unaligned fallback)
+    // ThreadCopy JIT kernel (sm_120 / RTX 5090 / RTX PRO 6000, < sm_90, or unaligned/tail-padded fallback)
     const size_t f8_in_align = (in_is_bf16 && !wire_bf16) ? 16ULL : 32ULL;
     const size_t f8_out_align = (!in_is_bf16 && out_is_bf16) ? 16ULL : 32ULL;
     const size_t f8_unit_elems = wire_bf16 ? 16ULL : 8ULL;
@@ -264,10 +327,11 @@ void reduce_scatter_func(const int& type, const int& red_op,
         ((single_out_per_rank_bytes % v16_out_align) == 0);
 
     const std::string tag = std::format(
-        "pace_rs_thr_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}",
+        "pace_rs_thr_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_hd{}",
         in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
         data_aligned ? 1 : 0, single_tensor ? 1 : 0, use_f8 ? 1 : 0, direct16 ? 1 : 0,
-        num_local_ranks, num_ranks, use_wg ? 1 : 0, nvl_ring, rdma_ring, slot_bytes);
+        num_local_ranks, num_ranks, use_wg ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
+        use_hypernode_direct ? 1 : 0);
 
     std::string source = build_rs_cfg_preamble(
         in_is_bf16, wire_bf16, use_mul, out_mode,
@@ -275,7 +339,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         num_local_ranks, num_ranks, num_nodes,
         use_wg, kRSRingWarpGroups, /*tma_wg=*/1, nvl_ring, rdma_ring,
         slot_bytes, kChunkBytes, /*stages=*/0,
-        use_f8, direct16);
+        use_f8, direct16, use_hypernode_direct);
     source += "#include <pace_jit/rs/rs_thread_ring_kernel.cuh>\n";
 
     const auto kernel = rt.compile(tag, source);

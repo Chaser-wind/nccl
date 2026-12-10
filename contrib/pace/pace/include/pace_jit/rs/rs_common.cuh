@@ -189,7 +189,7 @@ __device__ __forceinline__ uint8_t* rs_rdma_recv_slot_bytes(
 template <int kNumLocalRanks, int kNumNodes>
 __device__ __forceinline__ void rs_emit_arrival_beacon(
     ncclDevComm devComm, int rank, int local_rank, int node_id, int arrival_sig_base) {
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
     if constexpr (kNumNodes > 1) {
         ncclGin g_dbg{devComm, static_cast<int>(blockIdx.x)};
         ncclTeam world_dbg = ncclTeamWorld(devComm);
@@ -230,7 +230,7 @@ __device__ __forceinline__ void rs_wait_nvl_signal_ge(
             printf("[rank %d dev %d sm %d %s=%d]: fail to read NVL sig from rank %d in time, %lu !>= %lu\n",
                    rank, cuda_device_id, static_cast<int>(blockIdx.x), desc, step,
                    peer, static_cast<unsigned long>(value), static_cast<unsigned long>(expect));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
             ::dump_arrival_status(devComm, kNumLocalRanks, kNumNodes,
                                   local_rank, node_id, arrival_sig_base, round_n,
                                   rank, static_cast<int>(blockIdx.x), cuda_device_id);
@@ -258,7 +258,7 @@ __device__ __forceinline__ void rs_wait_gin_signal_ge(
             printf("[rank %d dev %d sm %d %s=%d]: fail to read GIN sig %u from rank %d in time, %lu !>= %lu\n",
                    rank, cuda_device_id, static_cast<int>(blockIdx.x), desc, step,
                    sig_idx, peer, static_cast<unsigned long>(value), static_cast<unsigned long>(expect));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
             ::dump_arrival_status(devComm, kNumLocalRanks, kNumNodes,
                                   local_rank, node_id, arrival_sig_base, round_n,
                                   rank, static_cast<int>(blockIdx.x), cuda_device_id);

@@ -188,6 +188,8 @@ struct PPInterDomainIbEngine::Impl {
     size_t total_pending_tx = 0;
     int tx_rr_cursor = 0;
     int inflight_sends = 0;
+    int inflight_flushes = 0;
+    std::vector<uint64_t> rx_flush_posted_seq;
     std::vector<uint64_t> rx_ready_seq;
     std::vector<uint64_t> rx_ack_sent;
 
@@ -217,8 +219,10 @@ struct PPInterDomainIbEngine::Impl {
         }
         offsets = PPFlagOffsets::compute(cfg.send_ring_depth, num_inter_peers);
         pending_tx.resize(static_cast<size_t>(num_inter_peers));
+        rx_flush_posted_seq.assign(static_cast<size_t>(num_inter_peers), 0);
         rx_ready_seq.assign(static_cast<size_t>(num_inter_peers), 0);
         rx_ack_sent.assign(static_cast<size_t>(num_inter_peers), 0);
+        inflight_flushes = 0;
     }
 
     uint64_t* ptr_u64(size_t off, size_t idx) const {
@@ -255,7 +259,7 @@ struct PPInterDomainIbEngine::Impl {
 
     bool is_drained_now() const {
         if (tx_has_items.load(std::memory_order_acquire)) return false;
-        if (total_pending_tx != 0 || inflight_sends != 0) return false;
+        if (total_pending_tx != 0 || inflight_sends != 0 || inflight_flushes != 0) return false;
         for (int p = 0; p < num_inter_peers; ++p) {
             const uint64_t acked = load_acquire_u64(ptr_u64(offsets.gpu_recv_acked, static_cast<size_t>(p)));
             if (rx_ack_sent[static_cast<size_t>(p)] < acked) {
@@ -372,10 +376,38 @@ struct PPInterDomainIbEngine::Impl {
             }
         }
 
-        // 4. Advance RX across all inter-domain source peers (one-sided data_sig).
+        static auto encode_flush_wr_id = [](int p, uint64_t seq) -> uint64_t {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(p)) << 48) |
+                   (seq & 0x0000FFFFFFFFFFFFULL);
+        };
+        static auto decode_flush_wr_id = [](uint64_t wr_id, int* p, uint64_t* seq) {
+            *p = static_cast<int>(wr_id >> 48);
+            *seq = wr_id & 0x0000FFFFFFFFFFFFULL;
+        };
+
+        // 4a. Drain completed async GDR flushes and publish host_recv_ready.
+        if (inflight_flushes > 0) {
+            uint64_t flush_wrs[32];
+            const int nf = transport->poll_flush_cq(flush_wrs, 32);
+            if (nf > 0) {
+                did_work = true;
+                for (int i = 0; i < nf; ++i) {
+                    if (inflight_flushes > 0) --inflight_flushes;
+                    int p = 0;
+                    uint64_t seq = 0;
+                    decode_flush_wr_id(flush_wrs[i], &p, &seq);
+                    if (p >= 0 && p < num_inter_peers && seq > rx_ready_seq[static_cast<size_t>(p)]) {
+                        rx_ready_seq[static_cast<size_t>(p)] = seq;
+                        store_release_u64(ptr_u64(offsets.host_recv_ready, static_cast<size_t>(p)), seq);
+                    }
+                }
+            }
+        }
+
+        // 4b. Advance RX across all inter-domain source peers (one-sided data_sig).
         for (int p = 0; p < num_inter_peers; ++p) {
             for (int iter = 0; iter < cfg.inter_ring; ++iter) {
-                const uint64_t next_seq = rx_ready_seq[static_cast<size_t>(p)] + 1;
+                const uint64_t next_seq = rx_flush_posted_seq[static_cast<size_t>(p)] + 1;
                 const size_t slot = static_cast<size_t>((next_seq - 1) % ring_u64);
                 const uint64_t expected_round = (next_seq - 1) / ring_u64 + 1;
 
@@ -387,22 +419,36 @@ struct PPInterDomainIbEngine::Impl {
                     cfg.inter_recv_base +
                     (static_cast<size_t>(p) * static_cast<size_t>(cfg.inter_ring) + slot) *
                         cfg.slot_bytes;
-                transport->flush_gpu_recv(recv_off);
-                rx_ready_seq[static_cast<size_t>(p)] = next_seq;
-                store_release_u64(ptr_u64(offsets.host_recv_ready, static_cast<size_t>(p)), next_seq);
+                const int fres = transport->post_flush_gpu_recv_async(
+                    recv_off, encode_flush_wr_id(p, next_seq));
+                if (fres < 0) {
+                    break;
+                }
+                rx_flush_posted_seq[static_cast<size_t>(p)] = next_seq;
+                if (fres > 0) {
+                    ++inflight_flushes;
+                } else if (next_seq > rx_ready_seq[static_cast<size_t>(p)]) {
+                    rx_ready_seq[static_cast<size_t>(p)] = next_seq;
+                    store_release_u64(ptr_u64(offsets.host_recv_ready, static_cast<size_t>(p)), next_seq);
+                }
                 did_work = true;
             }
         }
 
-        // 5. Advance ACKs across all inter-domain source peers (one-sided ack_sig).
+        // 5. Advance ACKs across all inter-domain source peers (8B inline RDMA Write
+        //    to remote host ack_sig slot — no GPU data precedes an ACK).
         for (int p = 0; p < num_inter_peers; ++p) {
             const int src_world_rank = peer_world_ranks[static_cast<size_t>(p)];
             const uint64_t acked =
                 load_acquire_u64(ptr_u64(offsets.gpu_recv_acked, static_cast<size_t>(p)));
-            while (rx_ack_sent[static_cast<size_t>(p)] < acked &&
-                   transport->sq_available(src_world_rank, 0) >= 1) {
+            while (rx_ack_sent[static_cast<size_t>(p)] < acked) {
                 const uint64_t ack_seq = rx_ack_sent[static_cast<size_t>(p)] + 1;
                 const size_t slot = static_cast<size_t>((ack_seq - 1) % ring_u64);
+                const uint64_t ack_round = (ack_seq - 1) / ring_u64 + 1;
+                const int ack_qp = static_cast<int>((ack_seq - 1) % static_cast<uint64_t>(num_qps));
+                if (transport->sq_available(src_world_rank, ack_qp) < 1) {
+                    break;
+                }
                 const int remote_my_dense =
                     dense_inter_peer_idx(cfg.my_rank, src_world_rank, cfg.nvl_local_ranks);
                 const size_t remote_ack_sig_idx =
@@ -410,14 +456,14 @@ struct PPInterDomainIbEngine::Impl {
                     static_cast<size_t>(remote_my_dense) * static_cast<size_t>(cfg.inter_ring) +
                     slot;
 
-                if (!transport->post_atomic_fa(
+                if (!transport->post_signal_inline(
                         src_world_rank,
                         remote_ack_sig_idx,
-                        1ULL,
+                        ack_round,
                         kPpAckWrId,
                         /*signaled=*/true,
-                        0)) {
-                    record_error("PPInterDomainIbEngine: post_atomic_fa(ack) failed");
+                        ack_qp)) {
+                    record_error("PPInterDomainIbEngine: post_signal_inline(ack) failed");
                     return false;
                 }
 

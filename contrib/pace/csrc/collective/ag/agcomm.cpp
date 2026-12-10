@@ -103,11 +103,9 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         comm.transport.gin_sigs = (num_nodes == 1)
             ? 0u
             : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (AG_RING_GIN_SIGS_PER_ENGINE * eng));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
         // Reserve num_ranks GIN sig slots for the kernel-entry arrival debug. Only
-        // meaningful in the multi-node case (single-node has no inter-rank gin
-        // signaling needed for arrival), but allocate unconditionally for layout
-        // simplicity. Base index = end of regular sigs.
+        // enabled when explicitly opted in via PACE_ARRIVAL_DEBUG=1.
         if (comm.transport.gin_sigs > 0) {
             comm.launch.arrival_sig_base = static_cast<int>(comm.transport.gin_sigs);
             comm.transport.gin_sigs += static_cast<uint32_t>(comm.topo.num_ranks);

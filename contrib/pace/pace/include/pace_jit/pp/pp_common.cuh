@@ -155,6 +155,19 @@ __device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu_u32(uint32_t* addr, u
 #endif
 }
 
+__device__ __forceinline__ void atomic_max_release_sys_u64(uint64_t* addr, uint64_t val)
+{
+#if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC__))
+    uint64_t unused;
+    asm volatile("atom.global.release.sys.max.u64 %0, [%1], %2;"
+                 : "=l"(unused)
+                 : "l"(addr), "l"(val)
+                 : "memory");
+#else
+    if (val > *addr) *addr = val;
+#endif
+}
+
 __device__ __forceinline__ void pp_signal_complete(
     uint64_t sig_addr,
     uint64_t sig_val,
@@ -167,7 +180,7 @@ __device__ __forceinline__ void pp_signal_complete(
         const uint32_t prev = atomic_add_acq_rel_gpu_u32(
             reinterpret_cast<uint32_t*>(done_counter_addr), 1u);
         if (prev + 1u == num_stripes) {
-            st_release_sys_global(reinterpret_cast<uint64_t*>(sig_addr), sig_val);
+            atomic_max_release_sys_u64(reinterpret_cast<uint64_t*>(sig_addr), sig_val);
         }
     }
 }
@@ -246,6 +259,8 @@ struct PPSendScheduler {
     int intra_active;
     int inter_active;
     int intra_cursor;
+    int inter_begin;
+    int inter_end;
     int inter_cursor;
     bool prefer_inter;
 
@@ -315,22 +330,28 @@ struct PPSendScheduler {
         }
 
         const int n_inter = params->num_inter_send_buckets;
+        inter_begin = n_inter;
+        inter_end = 0;
         for (int i = 0; i < n_inter; ++i) {
             const PPInterSendSlotBucket& ib = params->inter_send_buckets[i];
             if (ib.owner_sm == sm_id && ib.cursor < ib.chunk_count) {
+                if (i < inter_begin) inter_begin = i;
+                inter_end = i + 1;
                 ++inter_active;
             }
         }
 
         // CTA-rotated starting peer prevents NVSwitch hotspot on multi-peer fan-out.
+        // Prioritize inter-domain staging first so IB chunk 0 hits the NIC immediately
+        // instead of waiting behind an intra-domain NVLink sub-slot.
         intra_cursor = (n_intra > 0) ? (sm_id % n_intra) : 0;
         inter_cursor = 0;
-        prefer_inter = false;
+        prefer_inter = (inter_active > 0);
     }
 
     __device__ __forceinline__ bool next_task(PPWorkItem& out) {
         const int n_intra = (sm_id < params->intra_active_sms) ? params->num_intra_send_buckets : 0;
-        const int n_inter = params->num_inter_send_buckets;
+        const int n_inter_span = (inter_end > inter_begin) ? (inter_end - inter_begin) : 0;
 
         while (intra_active > 0 || inter_active > 0) {
             if (intra_active > 0 && (!prefer_inter || inter_active == 0)) {
@@ -397,9 +418,10 @@ struct PPSendScheduler {
                 }
             }
 
-            if (inter_active > 0) {
-                for (int step = 0; step < n_inter; ++step) {
-                    const int i = (inter_cursor + step) % n_inter;
+            if (inter_active > 0 && n_inter_span > 0) {
+                for (int step = 0; step < n_inter_span; ++step) {
+                    const int rel = (inter_cursor + step) % n_inter_span;
+                    const int i = inter_begin + rel;
                     PPInterSendSlotBucket& ib = params->inter_send_buckets[i];
                     if (ib.owner_sm != sm_id || ib.cursor >= ib.chunk_count) continue;
 
@@ -426,7 +448,7 @@ struct PPSendScheduler {
                     if (ib.cursor >= ib.chunk_count) {
                         --inter_active;
                     }
-                    inter_cursor = (i + 1) % n_inter;
+                    inter_cursor = (rel + 1) % n_inter_span;
                     prefer_inter = false;
                     return true;
                 }
@@ -450,6 +472,8 @@ struct PPRecvScheduler {
     int intra_active;
     int inter_active;
     int intra_cursor;
+    int inter_begin;
+    int inter_end;
     int inter_cursor;
     bool prefer_inter;
 
@@ -519,21 +543,25 @@ struct PPRecvScheduler {
         }
 
         const int n_inter = params->num_inter_recv_buckets;
+        inter_begin = n_inter;
+        inter_end = 0;
         for (int i = 0; i < n_inter; ++i) {
             const PPInterRecvPeerBucket& ib = params->inter_recv_buckets[i];
             if (ib.owner_sm == sm_id && ib.cursor < ib.chunk_count) {
+                if (i < inter_begin) inter_begin = i;
+                inter_end = i + 1;
                 ++inter_active;
             }
         }
 
         intra_cursor = (n_intra > 0) ? (sm_id % n_intra) : 0;
         inter_cursor = 0;
-        prefer_inter = false;
+        prefer_inter = (inter_active > 0);
     }
 
     __device__ __forceinline__ bool next_task(PPWorkItem& out) {
         const int n_intra = (sm_id < params->intra_active_sms) ? params->num_intra_recv_buckets : 0;
-        const int n_inter = params->num_inter_recv_buckets;
+        const int n_inter_span = (inter_end > inter_begin) ? (inter_end - inter_begin) : 0;
 
         while (intra_active > 0 || inter_active > 0) {
             if (intra_active > 0 && (!prefer_inter || inter_active == 0)) {
@@ -597,9 +625,10 @@ struct PPRecvScheduler {
                 }
             }
 
-            if (inter_active > 0) {
-                for (int step = 0; step < n_inter; ++step) {
-                    const int i = (inter_cursor + step) % n_inter;
+            if (inter_active > 0 && n_inter_span > 0) {
+                for (int step = 0; step < n_inter_span; ++step) {
+                    const int rel = (inter_cursor + step) % n_inter_span;
+                    const int i = inter_begin + rel;
                     PPInterRecvPeerBucket& ib = params->inter_recv_buckets[i];
                     if (ib.owner_sm != sm_id || ib.cursor >= ib.chunk_count) continue;
 
@@ -624,7 +653,7 @@ struct PPRecvScheduler {
                     if (ib.cursor >= ib.chunk_count) {
                         --inter_active;
                     }
-                    inter_cursor = (i + 1) % n_inter;
+                    inter_cursor = (rel + 1) % n_inter_span;
                     prefer_inter = false;
                     return true;
                 }

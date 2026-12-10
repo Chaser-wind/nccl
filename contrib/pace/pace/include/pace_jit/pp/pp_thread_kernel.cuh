@@ -176,9 +176,10 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                     reinterpret_cast<uint8_t*>(task.dst_addr),
                     reinterpret_cast<const uint8_t*>(task.src_addr),
                     task.nbytes, wg_tid, kThreadGroupSize);
-                if ((task.flags & kTaskSysScope) != 0u) {
-                    __threadfence_system();
-                }
+                // Always fence peer/HBM writes at system scope before wg_tid 0
+                // signals data_ready (required for multi-tray MNNVL NVSwitch
+                // ordering as well as mapped-host IB flags).
+                __threadfence_system();
                 pp_wg_sync<1, kSingleGroup>();
                 if (wg_tid == 0) {
                     pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);

@@ -184,6 +184,9 @@ std::shared_ptr<deep_jit::Runtime<deep_jit::CUDA>> get_runtime_shared() {
 #ifdef PACE_TIMEOUT_DEBUG
     rt->default_compiler_options.nvcc_flags->emplace_back("-DPACE_TIMEOUT_DEBUG");
 #endif
+#ifdef PACE_ARRIVAL_DEBUG
+    rt->default_compiler_options.nvcc_flags->emplace_back("-DPACE_ARRIVAL_DEBUG");
+#endif
 #ifdef PACE_FAST_DEBUG
     rt->default_compiler_options.nvcc_flags->emplace_back("-DPACE_FAST_DEBUG");
 #endif

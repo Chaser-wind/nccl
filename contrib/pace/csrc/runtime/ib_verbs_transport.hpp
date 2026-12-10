@@ -57,8 +57,23 @@ public:
         bool signaled,
         int qp_hint = 0) = 0;
 
+    // Post a standalone 8-byte inline RDMA Write of `sig_val` to remote host
+    // signal slot `remote_sig_idx` (used for single-writer monotonic ACKs where
+    // no GPU Data-Direct write precedes the signal). Default fallback calls
+    // post_atomic_fa(..., 1) for mock compatibility.
+    virtual bool post_signal_inline(
+        int peer_idx,
+        size_t remote_sig_idx,
+        uint64_t sig_val,
+        uint64_t wr_id,
+        bool signaled,
+        int qp_hint = 0) {
+        (void)sig_val;
+        return post_atomic_fa(peer_idx, remote_sig_idx, 1ULL, wr_id, signaled, qp_hint);
+    }
+
     // Wait-free acquire load of local signal slot sig_idx (updated directly by
-    // remote peers' one-sided RDMA Atomic Fetch-and-Add operations).
+    // remote peers' one-sided RDMA Atomic Fetch-and-Add or inline writes).
     virtual uint64_t read_signal(size_t sig_idx) const = 0;
 
     // Drain up to max_wc send completions, writing user wr_ids into out_wr_ids
@@ -68,6 +83,22 @@ public:
     // Optional GPUDirect RDMA PCIe posted-write flush so received data at
     // gpu_off is guaranteed visible in GPU HBM before waking GPU stream waits.
     virtual void flush_gpu_recv(size_t gpu_off) = 0;
+
+    // Non-blocking pipelined GDR flush: posts a 4-byte loopback RDMA Read on
+    // flush_qp tagged with wr_id.
+    // Returns 1 if async flush posted, 0 if disabled/done synchronously, -1 if SQ full.
+    virtual int post_flush_gpu_recv_async(size_t gpu_off, uint64_t wr_id) {
+        (void)wr_id;
+        flush_gpu_recv(gpu_off);
+        return 0;
+    }
+
+    // Non-blocking poll of async flush completions. Returns count of completed wr_ids.
+    virtual int poll_flush_cq(uint64_t* out_wr_ids, int max_wc) {
+        (void)out_wr_ids;
+        (void)max_wc;
+        return 0;
+    }
 
     // Number of send WR slots currently available on (peer_idx, qp_hint).
     // Note: post_rdma_write_atomic_fa with bytes > 0 requires >= 2 slots.
@@ -162,11 +193,23 @@ public:
         bool signaled,
         int qp_hint = 0) override;
 
+    bool post_signal_inline(
+        int peer_idx,
+        size_t remote_sig_idx,
+        uint64_t sig_val,
+        uint64_t wr_id,
+        bool signaled,
+        int qp_hint = 0) override;
+
     uint64_t read_signal(size_t sig_idx) const override;
 
     int poll_send_cq(uint64_t* out_wr_ids, int max_wc) override;
 
     void flush_gpu_recv(size_t gpu_off) override;
+
+    int post_flush_gpu_recv_async(size_t gpu_off, uint64_t wr_id) override;
+
+    int poll_flush_cq(uint64_t* out_wr_ids, int max_wc) override;
 
     int sq_available(int peer_idx, int qp_hint = 0) const override;
 

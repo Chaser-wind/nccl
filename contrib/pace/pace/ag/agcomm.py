@@ -60,6 +60,8 @@ class AGComm(BaseComm):
         else:
             if num_local_ranks == num_ranks:
                 return CommConfig(64, 4, 4, num_sms)
+            elif num_local_ranks == 1 or num_local_ranks >= 8:
+                return CommConfig(16, 4, 4, num_sms)
             else:
                 return CommConfig(32, 4, 4, num_sms)
     def all_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, input_dtype_mapping: Optional[Tuple[torch.dtype, torch.dtype]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):

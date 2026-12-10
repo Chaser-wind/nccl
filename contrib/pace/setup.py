@@ -78,6 +78,8 @@ def get_extension_gin_cpp():
                  '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes']
     if os.environ.get('PACE_TIMEOUT_DEBUG', '1') not in ['0', 'false', 'False']:  # default on
         cxx_flags.extend(['-DPACE_TIMEOUT_DEBUG'])
+    if os.environ.get('PACE_ARRIVAL_DEBUG', None) in ['1', 'true', 'True']:  # default off
+        cxx_flags.extend(['-DPACE_ARRIVAL_DEBUG'])
     if os.environ.get('PACE_FAST_DEBUG', None) in ['1', 'true', 'True']:  # default off
         cxx_flags.extend(['-DPACE_FAST_DEBUG'])
 

@@ -99,6 +99,14 @@ __device__ __forceinline__ void run_tma_store_loop(
                     meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, store_iter, /*evict_first=*/true);
                 ++store_iter;
             }
+            // Order async-proxy TMA Loads from staging slot before generic-proxy
+            // ACK signal release so the peer / IB host thread cannot overwrite
+            // the staging slot while TMA reads are still unordered in the proxy.
+            if ((task.flags & kTaskSysScope) != 0u) {
+                tma_store_gmem_fence<2>();
+            } else {
+                tma_store_gmem_fence<1>();
+            }
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         } else {
             const uint32_t base_iter = store_iter;

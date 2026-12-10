@@ -363,7 +363,7 @@ __device__ __forceinline__ void wait_nvl_sig(
             printf("[rank %d dev %d sm %u] ag_ring nvl sig wait timeout from rank %d: %lu !>= %lu\n",
                    rank, cuda_device_id, sm_id, peer_rank,
                    static_cast<unsigned long>(value), static_cast<unsigned long>(expect));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
             if constexpr (!kSingleNode) {
                 ::dump_arrival_status(dev_comm, kNumLocalRanks, kNumNodes,
                                       rank % kNumLocalRanks, rank / kNumLocalRanks,
@@ -400,7 +400,7 @@ __device__ __forceinline__ void wait_rdma_sig(
             printf("[rank %d dev %d sm %u] ag_ring %s wait timeout (peer=%d): %lu !>= %lu\n",
                    rank, cuda_device_id, sm_id, tag, peer_rank,
                    static_cast<unsigned long>(value), static_cast<unsigned long>(expect));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
             ::dump_arrival_status(dev_comm, kNumLocalRanks, kNumNodes,
                                   rank % kNumLocalRanks, rank / kNumLocalRanks,
                                   arrival_sig_base, round_n, rank, static_cast<int>(sm_id),
@@ -418,7 +418,7 @@ __device__ __forceinline__ void wait_rdma_sig(
 template <bool kSingleNode, int kNumLocalRanks, int kNumNodes>
 __device__ __forceinline__ void emit_arrival_beacon(
     ncclDevComm dev_comm, int rank, uint32_t sm_id, int arrival_sig_base) {
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
     if constexpr (!kSingleNode) {
         const int node_id = rank / kNumLocalRanks;
         const int local_rank = rank % kNumLocalRanks;

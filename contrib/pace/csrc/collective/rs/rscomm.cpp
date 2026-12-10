@@ -53,11 +53,10 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         // sub-branch (pure-inter or mixed) executes. Scale gin_sigs by WG for
         // any all-ring multi-node case so the index range is in bounds.
         comm.transport.gin_sigs = static_cast<uint32_t>(kRSRingWarpGroups) * 2u * static_cast<uint32_t>(std::max(1, num_sms));
-#ifdef PACE_TIMEOUT_DEBUG
+#ifdef PACE_ARRIVAL_DEBUG
         // Kernel-entry arrival debug reserves num_ranks extra GIN sig slots so each
-        // peer can increment our local arrival counter once per kernel call. Base
-        // index = end of the regular sigs region so the existing kernel indexing
-        // stays unchanged.
+        // peer can increment our local arrival counter once per kernel call.
+        // Opt-in via PACE_ARRIVAL_DEBUG=1 to avoid per-launch GIN signal flood.
         comm.launch.arrival_sig_base = static_cast<int>(comm.transport.gin_sigs);
         comm.transport.gin_sigs += static_cast<uint32_t>(comm.topo.num_ranks);
 #else

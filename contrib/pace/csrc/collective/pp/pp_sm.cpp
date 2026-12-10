@@ -308,8 +308,10 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     }
 
     // Build inter-domain send chunks + PPInterTxDesc batch (round-robin across active peers),
-    // striping large chunks across multiple SMs so HBM staging saturates full IB line rate.
-    constexpr size_t kMinInterStripeBytes = 65536;  // 64 KiB -> 4 TMA chunks per SM stripe
+    // striping large chunks across up to kMaxInterStripes SMs so HBM staging saturates
+    // >1 TB/s without 64-way atomic contention or starving intra-NVLink SMs.
+    constexpr size_t kMinInterStripeBytes = 262144;  // 256 KiB per SM stripe
+    constexpr int kMaxInterStripes = 8;
     std::vector<PPInterTxDesc> tx_batch;
     std::vector<PPInterSendSlotBucket> inter_send_buckets;
     std::vector<PPInterSendChunk> inter_send_chunks;
@@ -332,10 +334,10 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         }
         std::sort(active_peers.begin(), active_peers.end());
 
-        // Per-(local_slot, owner_sm) chunk lists preserve strict monotonic stage_round
-        // ordering on each SM while allowing up to grid_sms SMs to stage one chunk in parallel.
-        std::vector<std::vector<PPInterSendChunk>> per_slot_sm_chunks(
-            static_cast<size_t>(in.send_ring_depth) * static_cast<size_t>(grid_sms));
+        // Per-(owner_sm, local_slot) chunk lists keep every SM's buckets contiguous
+        // in inter_send_buckets (O(send_ring_depth) scan instead of O(grid_sms * depth)).
+        std::vector<std::vector<PPInterSendChunk>> per_sm_slot_chunks(
+            static_cast<size_t>(grid_sms) * static_cast<size_t>(in.send_ring_depth));
 
         bool progress = true;
         while (progress) {
@@ -360,7 +362,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
 
                 const int want_stripes =
                     (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
-                        ? std::min<int>(grid_sms, static_cast<int>(chunk / kMinInterStripeBytes))
+                        ? std::min<int>(std::min<int>(grid_sms, kMaxInterStripes),
+                                        static_cast<int>(chunk / kMinInterStripeBytes))
                         : 1;
                 const uint64_t total_u32 = ceil_div<uint64_t>(chunk, 32ull);
                 std::vector<std::pair<size_t, size_t>> slices;
@@ -377,10 +380,11 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                 const uint32_t actual_stripes = static_cast<uint32_t>(slices.size());
                 const uint64_t counter_idx = (actual_stripes > 1u) ? static_cast<uint64_t>(num_inter_counters++) : 0ull;
                 for (uint32_t k = 0; k < actual_stripes; ++k) {
-                    const int owner_sm = (static_cast<int>(local_slot) + static_cast<int>(k)) % grid_sms;
+                    const int owner_sm = (static_cast<int>(local_slot) * kMaxInterStripes + static_cast<int>(k)) % grid_sms;
                     const size_t b_start = slices[k].first;
                     const size_t b_len = slices[k].second;
-                    per_slot_sm_chunks[local_slot * static_cast<size_t>(grid_sms) + static_cast<size_t>(owner_sm)]
+                    per_sm_slot_chunks[static_cast<size_t>(owner_sm) * static_cast<size_t>(in.send_ring_depth) +
+                                       local_slot]
                         .push_back(PPInterSendChunk{
                             reinterpret_cast<uint64_t>(cur.ptr + b_start),
                             reinterpret_cast<uint64_t>(stage_dst + b_start),
@@ -414,11 +418,11 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             }
         }
 
-        for (int s = 0; s < in.send_ring_depth; ++s) {
-            for (int sm = 0; sm < grid_sms; ++sm) {
+        for (int sm = 0; sm < grid_sms; ++sm) {
+            for (int s = 0; s < in.send_ring_depth; ++s) {
                 const auto& vec =
-                    per_slot_sm_chunks[static_cast<size_t>(s) * static_cast<size_t>(grid_sms) +
-                                       static_cast<size_t>(sm)];
+                    per_sm_slot_chunks[static_cast<size_t>(sm) * static_cast<size_t>(in.send_ring_depth) +
+                                       static_cast<size_t>(s)];
                 if (vec.empty()) continue;
                 inter_send_buckets.push_back(PPInterSendSlotBucket{
                     static_cast<int32_t>(s),
@@ -434,8 +438,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         params.num_inter_send_buckets = static_cast<int32_t>(inter_send_buckets.size());
     }
 
-    // Build inter-domain recv chunks striped across SMs per dense_src (each SM processes
-    // recv_seq in strict monotonic order so causal ordering of gpu_recv_acked is preserved).
+    // Build inter-domain recv chunks striped across up to kMaxInterStripes SMs per dense_src
+    // (each SM processes recv_seq in strict monotonic order so causal ordering is preserved).
     std::vector<PPInterRecvPeerBucket> inter_recv_buckets;
     std::vector<PPInterRecvChunk> inter_recv_chunks;
     if (has_inter_recv) {
@@ -475,7 +479,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
 
                     const int want_stripes =
                         (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
-                            ? std::min<int>(grid_sms, static_cast<int>(chunk / kMinInterStripeBytes))
+                            ? std::min<int>(std::min<int>(grid_sms, kMaxInterStripes),
+                                            static_cast<int>(chunk / kMinInterStripeBytes))
                             : 1;
                     const uint64_t total_u32 = ceil_div<uint64_t>(chunk, 32ull);
                     std::vector<std::pair<size_t, size_t>> slices;
@@ -492,7 +497,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                     const uint32_t actual_stripes = static_cast<uint32_t>(slices.size());
                     const uint64_t counter_idx = (actual_stripes > 1u) ? static_cast<uint64_t>(num_inter_counters++) : 0ull;
                     for (uint32_t k = 0; k < actual_stripes; ++k) {
-                        const int owner_sm = (static_cast<int>(active_idx) + static_cast<int>(k)) % grid_sms;
+                        const int owner_sm = (static_cast<int>(active_idx) * kMaxInterStripes + static_cast<int>(k)) % grid_sms;
                         const size_t b_start = slices[k].first;
                         const size_t b_len = slices[k].second;
                         per_sm_chunks[static_cast<size_t>(owner_sm)].push_back(PPInterRecvChunk{

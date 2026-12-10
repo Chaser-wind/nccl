@@ -327,8 +327,8 @@ def test_pp_sm(group, rank: int, world_size: int, local_world_size: int,
 
     modes = [
         ("0sm", 0, "auto"),
-        ("sm_tma", 32, "tma"),
-        ("sm_thread", 32, "thread"),
+        ("sm_tma", 64, "tma"),
+        ("sm_thread", 64, "thread"),
     ]
     comms = {}
     for name, num_sms, kb in modes:

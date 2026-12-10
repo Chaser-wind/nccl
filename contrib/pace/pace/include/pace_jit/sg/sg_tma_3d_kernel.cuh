@@ -367,7 +367,7 @@ pace_sg_tma_3d_kernel(
             if (lane_id == 0) {
                 uint32_t send_iter = 0;
                 constexpr int kSignalBatch = (kNlr > 8) ? 4 : (kNlr - 1);
-                const int batch_sz = (seg_batch <= 1) ? 1 : kSignalBatch;
+                const int batch_sz = (seg_batch <= 1 && kNlr <= 4) ? 1 : kSignalBatch;
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
@@ -589,12 +589,11 @@ pace_sg_tma_3d_kernel(
                     }
                 }
                 if (seg_batch > 0) {
+                    // No network wait at kernel exit: my_rdma_send_st_ptr is persistent
+                    // in gin_win and protected across calls by the gslot >= R rdma_picked
+                    // wait above. Advance local-HBM c1_done/c2_ack shadow counters so
+                    // switching backends on the same SGComm stays consistent.
                     const uint64_t end_slot = gstart_id + static_cast<uint64_t>(seg_batch);
-                    for (int n = 0; n < kNumNodes - 1; ++n) {
-                        const int dst_node = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes;
-                        LOOP_READ_GIN_SIGNAL_64GE(end_slot, gin.readSignal(rdma_picked_sig_r_index(dst_node)),
-                                                  dst_node, static_cast<int>(sm_id));
-                    }
                     for (int N = 0; N < kNumNodes; ++N) {
                         st_release_sys_global(c1_done_st_ptr(N, 0), end_slot);
                         st_release_sys_global(c2_ack_st_ptr(N, 0), end_slot);

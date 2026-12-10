@@ -195,7 +195,6 @@ class PPComm(BaseComm):
         `rdma_ring_size` so that per-peer one-sided buffer capacity
         (`ring_size * slot_unroll * 16 KiB`) is at least `min_buffer_bytes`.
         """
-        del num_ranks
         if isinstance(min_buffer_bytes, bool) or not isinstance(min_buffer_bytes, int) or min_buffer_bytes < 0:
             raise ValueError(
                 f"Invalid min_buffer_bytes={min_buffer_bytes!r}; expected integer >= 0"
@@ -204,31 +203,36 @@ class PPComm(BaseComm):
             raise ValueError(
                 f"Invalid num_sms={num_sms!r}; expected integer >= 0"
             )
+        is_multinode = (num_local_ranks != num_ranks)
         if num_sms == 0:
             slot_unroll = 64 if num_local_ranks > 8 else 128
+            nvl_ring = 4
+            rdma_ring = 8 if is_multinode else 4
         else:
-            # Give each SM >= 128 KiB sub-slot on standard 4-8 GPU nodes (4 MiB slot
-            # at 32 SMs -> 128 KiB/SM) while capping total buffer on NVL16/NVL72.
+            # Single-node NVLink favors 8 MiB slots (unroll=512 -> 128 KiB/SM at 64 SMs);
+            # multi-node IB favors 4 MiB slots x 8 inter ring slots for deep RDMA pipelining.
             if num_local_ranks > 16:
                 slot_unroll = 64
             elif num_local_ranks > 8:
                 slot_unroll = 128
             else:
-                slot_unroll = 256
+                slot_unroll = 256 if is_multinode else 512
             if num_local_ranks <= 8 and num_sms > slot_unroll:
                 slot_unroll = min(512, ((num_sms + 15) // 16) * 16)
-        ring_size = 4
-        if min_buffer_bytes > ring_size * slot_unroll * _SLOT_UNIT_BYTES:
+            nvl_ring = 4
+            rdma_ring = 8 if is_multinode else 4
+        if min_buffer_bytes > nvl_ring * slot_unroll * _SLOT_UNIT_BYTES:
             target_slot_bytes = (min_buffer_bytes + 3) // 4
             needed_unroll = (target_slot_bytes + _SLOT_UNIT_BYTES - 1) // _SLOT_UNIT_BYTES
             needed_unroll = ((needed_unroll + 15) // 16) * 16
             slot_unroll = min(max(slot_unroll, needed_unroll), 512)
             slot_bytes = slot_unroll * _SLOT_UNIT_BYTES
-            ring_size = max(4, (min_buffer_bytes + slot_bytes - 1) // slot_bytes)
+            nvl_ring = max(4, (min_buffer_bytes + slot_bytes - 1) // slot_bytes)
+            rdma_ring = max(rdma_ring, nvl_ring)
         return CommConfig(
             slot_unroll=slot_unroll,
-            nvl_ring_size=ring_size,
-            rdma_ring_size=ring_size,
+            nvl_ring_size=nvl_ring,
+            rdma_ring_size=rdma_ring,
             num_sms=num_sms,
             kernel_backend=kernel_backend,
         )

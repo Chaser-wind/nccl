@@ -67,9 +67,31 @@ __device__ __forceinline__ void ag_mm_st_cs_u4(uint4* ptr, uint4 v) {
 __device__ __forceinline__ void ag_mm_st_v4(void* mm_ptr, uint4 v) {
     asm volatile(
         "multimem.st.global.v4.f32 [%0], {%1, %2, %3, %4};"
-        :: "l"(mm_ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-        : "memory");
+        :: "l"(mm_ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+struct alignas(32) ag_mm_u32x8 {
+    uint32_t a, b, c, d, e, f, g, h;
+};
+
+__device__ __forceinline__ ag_mm_u32x8 ag_mm_ld_nc_u8(const ag_mm_u32x8* ptr) {
+    ag_mm_u32x8 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void ag_mm_st_cs_u8(ag_mm_u32x8* ptr, const ag_mm_u32x8& v) {
+    asm volatile(
+        "st.global.cs.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
+           "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+}
+#endif
 
 __device__ __forceinline__ void ag_mm_red_release_sys_add_u32(uint32_t* mm_sig_ptr) {
     asm volatile(
@@ -130,19 +152,25 @@ __device__ __forceinline__ void ag_mm_bcast_contiguous(
     uint4* rdma_dst,
     size_t n_v4,
     size_t wg_tid) {
+    // Warp-contiguous coalesced unrolling (each warp streams kUnroll * 32 * 16B = 4 KiB
+    // contiguously) so all kUnroll multimem.st instructions issue back-to-back to hide
+    // NVSwitch latency.
     constexpr int kUnroll = 8;
-    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
-    const size_t main_n = (n_v4 / kStride) * kStride;
-    size_t i = wg_tid;
-    for (; i < main_n; i += kStride) {
+    constexpr size_t kWarp = 32;
+    constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);  // 256 uint4 = 4 KiB
+    constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
+    const size_t warp_id = wg_tid >> 5;
+    const size_t lane_id = wg_tid & 31u;
+    const size_t main_n = (n_v4 / kGroupChunk) * kGroupChunk;
+    for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
         uint4 v[kUnroll];
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kGroupThreads);
+            v[u] = ag_mm_ld_nc_u4(src + base + static_cast<size_t>(u) * kWarp);
         }
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
+            const size_t idx = base + static_cast<size_t>(u) * kWarp;
             ag_mm_st_v4(mm_dst + idx, v[u]);
             if constexpr (kWriteOut) {
                 ag_mm_st_cs_u4(out_dst + idx, v[u]);
@@ -152,6 +180,7 @@ __device__ __forceinline__ void ag_mm_bcast_contiguous(
             }
         }
     }
+    #pragma unroll 4
     for (size_t idx = main_n + wg_tid; idx < n_v4; idx += static_cast<size_t>(kGroupThreads)) {
         const uint4 v = ag_mm_ld_nc_u4(src + idx);
         ag_mm_st_v4(mm_dst + idx, v);
@@ -170,21 +199,56 @@ __device__ __forceinline__ void ag_mm_copy_local_contiguous(
     uint4* dst,
     size_t n_v4,
     size_t wg_tid) {
-    constexpr int kUnroll = 4;
-    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
-    const size_t main_n = (n_v4 / kStride) * kStride;
-    size_t i = wg_tid;
-    for (; i < main_n; i += kStride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if ((((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 31u) == 0u) &&
+        ((n_v4 & 1u) == 0u)) {
+        const size_t n_v8 = n_v4 >> 1;
+        const auto* s8 = reinterpret_cast<const ag_mm_u32x8*>(src);
+        auto* d8 = reinterpret_cast<ag_mm_u32x8*>(dst);
+        constexpr int kUnroll = 8;
+        constexpr size_t kWarp = 32;
+        constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
+        constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
+        const size_t warp_id = wg_tid >> 5;
+        const size_t lane_id = wg_tid & 31u;
+        const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
+        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+            ag_mm_u32x8 v[kUnroll];
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                v[u] = ag_mm_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
+            }
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                ag_mm_st_cs_u8(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
+            }
+        }
+        #pragma unroll 4
+        for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+            ag_mm_st_cs_u8(d8 + idx, ag_mm_ld_nc_u8(s8 + idx));
+        }
+        return;
+    }
+#endif
+    constexpr int kUnroll = 8;
+    constexpr size_t kWarp = 32;
+    constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
+    constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
+    const size_t warp_id = wg_tid >> 5;
+    const size_t lane_id = wg_tid & 31u;
+    const size_t main_n = (n_v4 / kGroupChunk) * kGroupChunk;
+    for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
         uint4 v[kUnroll];
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kGroupThreads);
+            v[u] = ag_mm_ld_nc_u4(src + base + static_cast<size_t>(u) * kWarp);
         }
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            ag_mm_st_cs_u4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
+            ag_mm_st_cs_u4(dst + base + static_cast<size_t>(u) * kWarp, v[u]);
         }
     }
+    #pragma unroll 4
     for (size_t idx = main_n + wg_tid; idx < n_v4; idx += static_cast<size_t>(kGroupThreads)) {
         ag_mm_st_cs_u4(dst + idx, ag_mm_ld_nc_u4(src + idx));
     }
@@ -222,10 +286,10 @@ pace_ag_multimem_kernel(
 
     constexpr size_t kRawSubBytes = (kSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kUseProducerConsumer = kSingleNode && (kNvlRing >= 2);
-    // Cap per-slot sub-chunk to 32 KiB in single-node Producer/Consumer mode so 256 MiB
-    // pipelines 8 slots instead of 4 (87.5% steady-state NVLink TX + local HBM drain overlap).
-    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 32768ull)
-        ? 32768ull
+    // Cap per-slot sub-chunk to 64 KiB in single-node Producer/Consumer mode so each slot
+    // issues two full 32 KiB unrolled bursts with minimal barrier overhead.
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 65536ull)
+        ? 65536ull
         : kRawSubBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0, "kSubBytes must be >= 256 and 16B-aligned");
 

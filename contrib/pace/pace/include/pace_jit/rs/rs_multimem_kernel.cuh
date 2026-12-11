@@ -48,10 +48,9 @@ __device__ __forceinline__ void rs_mm_wg_sync(int bar_id) {
 __device__ __forceinline__ int4 rs_mm_ld_reduce_bf16x8(const void* mm_ptr) {
     uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     asm volatile(
-        "multimem.ld_reduce.global.add.acc::f32.v4.bf16x2 {%0, %1, %2, %3}, [%4];"
+        "multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 {%0, %1, %2, %3}, [%4];"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "l"(mm_ptr)
-        : "memory");
+        : "l"(mm_ptr));
     return make_int4(static_cast<int>(r0), static_cast<int>(r1),
                      static_cast<int>(r2), static_cast<int>(r3));
 }
@@ -59,12 +58,34 @@ __device__ __forceinline__ int4 rs_mm_ld_reduce_bf16x8(const void* mm_ptr) {
 __device__ __forceinline__ float4 rs_mm_ld_reduce_f4(const void* mm_ptr) {
     float4 v{0.0f, 0.0f, 0.0f, 0.0f};
     asm volatile(
-        "multimem.ld_reduce.global.add.v4.f32 {%0, %1, %2, %3}, [%4];"
+        "multimem.ld_reduce.relaxed.sys.global.add.v4.f32 {%0, %1, %2, %3}, [%4];"
         : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-        : "l"(mm_ptr)
-        : "memory");
+        : "l"(mm_ptr));
     return v;
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+struct alignas(32) rs_mm_u32x8 {
+    uint32_t a, b, c, d, e, f, g, h;
+};
+
+__device__ __forceinline__ rs_mm_u32x8 rs_mm_ld_nc_u8(const rs_mm_u32x8* ptr) {
+    rs_mm_u32x8 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void rs_mm_st_cs_u8(rs_mm_u32x8* ptr, const rs_mm_u32x8& v) {
+    asm volatile(
+        "st.global.cs.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
+           "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+}
+#endif
 
 __device__ __forceinline__ void rs_mm_st_cs_i4(int4* ptr, int4 v) {
     asm volatile(
@@ -139,26 +160,59 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
     size_t n_units,
     float extra_mul,
     size_t wg_tid) {
-    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kRsMultimemUnroll);
+    constexpr int kUnroll = 8;
+    constexpr size_t kWarp = 32;
+    constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
+    constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
+    const size_t warp_id = wg_tid >> 5;
+    const size_t lane_id = wg_tid & 31u;
     if constexpr (kWireBF16) {
-        // BF16 -> BF16 wire (1 int4 = 8 BF16 per unit)
+        // BF16 -> BF16 wire (1 int4 = 8 BF16 per unit), Blackwell 256-bit v8 fast path when !kMul
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if constexpr (!kMul) {
+            if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
+                ((n_units & 1u) == 0u)) {
+                const size_t n_v8 = n_units >> 1;
+                const auto* s8 = reinterpret_cast<const rs_mm_u32x8*>(src_in);
+                auto* d8 = reinterpret_cast<rs_mm_u32x8*>(dst_wire);
+                const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
+                for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+                    rs_mm_u32x8 v[kUnroll];
+                    #pragma unroll
+                    for (int u = 0; u < kUnroll; ++u) {
+                        v[u] = rs_mm_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < kUnroll; ++u) {
+                        rs_mm_st_cs_u8(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
+                    }
+                }
+                #pragma unroll 4
+                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                    rs_mm_st_cs_u8(d8 + idx, rs_mm_ld_nc_u8(s8 + idx));
+                }
+                return;
+            }
+        }
+#endif
         const auto* src = reinterpret_cast<const int4*>(src_in);
         auto* dst = reinterpret_cast<int4*>(dst_wire);
-        const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = wg_tid; i < main_n; i += kStride) {
-            int4 v[kRsMultimemUnroll];
+        const size_t main_n = (n_units / kGroupChunk) * kGroupChunk;
+        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+            int4 v[kUnroll];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
+            for (int u = 0; u < kUnroll; ++u) {
+                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kUnroll; ++u) {
                 if constexpr (kMul) {
                     v[u] = rs_bf16x8_scale(v[u], extra_mul);
                 }
-                rs_mm_st_cs_i4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
+                rs_mm_st_cs_i4(dst + base + static_cast<size_t>(u) * kWarp, v[u]);
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
             int4 v = ld_nc_global(src + idx);
             if constexpr (kMul) {
@@ -168,26 +222,30 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
         }
     } else if constexpr (kInIsBF16) {
         // BF16 -> FP32 wire (1 int4 = 8 BF16 in -> 2 float4 = 8 FP32 wire per unit)
+        constexpr int kU4 = 4;
+        constexpr size_t kWc4 = kWarp * static_cast<size_t>(kU4);
+        constexpr size_t kGc4 = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc4;
         const auto* src = reinterpret_cast<const int4*>(src_in);
         auto* dst = reinterpret_cast<float4*>(dst_wire);
-        const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = wg_tid; i < main_n; i += kStride) {
-            int4 v[kRsMultimemUnroll];
+        const size_t main_n = (n_units / kGc4) * kGc4;
+        for (size_t base = warp_id * kWc4 + lane_id; base < main_n; base += kGc4) {
+            int4 v[kU4];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
+            for (int u = 0; u < kU4; ++u) {
+                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kU4; ++u) {
                 float8 f = rs_bf16x8_to_f8(v[u]);
                 if constexpr (kMul) {
                     f = rs_f8_scale(f, extra_mul);
                 }
-                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 rs_mm_st_cs_f4(dst + idx * 2ULL + 0ULL, f.low);
                 rs_mm_st_cs_f4(dst + idx * 2ULL + 1ULL, f.high);
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
             float8 f = rs_bf16x8_to_f8(ld_nc_global(src + idx));
             if constexpr (kMul) {
@@ -201,21 +259,22 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
         const size_t n_f4 = kOutIsBF16 ? (n_units * 2ULL) : n_units;
         const auto* src = reinterpret_cast<const float4*>(src_in);
         auto* dst = reinterpret_cast<float4*>(dst_wire);
-        const size_t main_n = (n_f4 / kStride) * kStride;
-        for (size_t i = wg_tid; i < main_n; i += kStride) {
-            float4 v[kRsMultimemUnroll];
+        const size_t main_n = (n_f4 / kGroupChunk) * kGroupChunk;
+        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+            float4 v[kUnroll];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
+            for (int u = 0; u < kUnroll; ++u) {
+                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kUnroll; ++u) {
                 if constexpr (kMul) {
                     v[u] = rs_f4_scale(v[u], extra_mul);
                 }
-                rs_mm_st_cs_f4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
+                rs_mm_st_cs_f4(dst + base + static_cast<size_t>(u) * kWarp, v[u]);
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_f4; idx += static_cast<size_t>(kGroupThreads)) {
             float4 v = ld_nc_global(src + idx);
             if constexpr (kMul) {
@@ -235,19 +294,25 @@ __device__ __forceinline__ void rs_mm_reduce_store(
     size_t wire_bytes,
     float post_scale,
     size_t wg_tid) {
+    // Warp-contiguous coalesced unrolling (kUnroll=8 => 4 KiB per warp burst) to hide
+    // cross-NVSwitch multimem.ld_reduce latency.
     constexpr int kUnroll = 8;
-    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
+    constexpr size_t kWarp = 32;
+    constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
+    constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
+    const size_t warp_id = wg_tid >> 5;
+    const size_t lane_id = wg_tid & 31u;
     if constexpr (kWireBF16) {
         const auto* mm_v = reinterpret_cast<const int4*>(mm_src);
         const auto* r_v = reinterpret_cast<const int4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<int4*>(dst_buf);
-        const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = wg_tid; i < main_n; i += kStride) {
+        const size_t main_n = (n_units / kGroupChunk) * kGroupChunk;
+        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
             int4 v[kUnroll];
             int4 rv[kUnroll];
             #pragma unroll
             for (int u = 0; u < kUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 v[u] = rs_mm_ld_reduce_bf16x8(mm_v + idx);
                 if constexpr (kHasRdmaIn) {
                     rv[u] = ld_nc_global(r_v + idx);
@@ -262,9 +327,10 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 } else if constexpr (kIsFinalOut && kNeedFinalScale) {
                     out_v = rs_bf16x8_scale(out_v, post_scale);
                 }
-                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kGroupThreads, out_v);
+                rs_mm_st_cs_i4(dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
             int4 out_v = rs_mm_ld_reduce_bf16x8(mm_v + idx);
             if constexpr (kHasRdmaIn) {
@@ -282,13 +348,13 @@ __device__ __forceinline__ void rs_mm_reduce_store(
         const auto* mm_v = reinterpret_cast<const float4*>(mm_src);
         const auto* r_v = reinterpret_cast<const float4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<float4*>(dst_buf);
-        const size_t main_n = (n_f4 / kStride) * kStride;
-        for (size_t i = wg_tid; i < main_n; i += kStride) {
+        const size_t main_n = (n_f4 / kGroupChunk) * kGroupChunk;
+        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
             float4 v[kUnroll];
             float4 rv[kUnroll];
             #pragma unroll
             for (int u = 0; u < kUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 v[u] = rs_mm_ld_reduce_f4(mm_v + idx);
                 if constexpr (kHasRdmaIn) {
                     rv[u] = ld_nc_global(r_v + idx);
@@ -303,9 +369,10 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 if constexpr (kIsFinalOut && kNeedFinalScale) {
                     out_v = rs_f4_scale(out_v, post_scale);
                 }
-                rs_mm_st_cs_f4(dst_v + i + static_cast<size_t>(u) * kGroupThreads, out_v);
+                rs_mm_st_cs_f4(dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_f4; idx += static_cast<size_t>(kGroupThreads)) {
             float4 out_v = rs_mm_ld_reduce_f4(mm_v + idx);
             if constexpr (kHasRdmaIn) {
@@ -319,17 +386,18 @@ __device__ __forceinline__ void rs_mm_reduce_store(
     } else {
         // FP32 wire -> final BF16 out (2 float4 wire -> 1 int4 = 8 BF16 out per unit)
         constexpr int kCastUnroll = 4;
-        constexpr size_t kCastStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kCastUnroll);
+        constexpr size_t kCastWc = kWarp * static_cast<size_t>(kCastUnroll);
+        constexpr size_t kCastGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kCastWc;
         const auto* mm_v = reinterpret_cast<const float4*>(mm_src);
         const auto* r_v = reinterpret_cast<const float4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<int4*>(dst_buf);
-        const size_t main_n = (n_units / kCastStride) * kCastStride;
-        for (size_t i = wg_tid; i < main_n; i += kCastStride) {
+        const size_t main_n = (n_units / kCastGc) * kCastGc;
+        for (size_t base = warp_id * kCastWc + lane_id; base < main_n; base += kCastGc) {
             float8 acc[kCastUnroll];
             float8 rv[kCastUnroll];
             #pragma unroll
             for (int u = 0; u < kCastUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 acc[u].low = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 0ULL);
                 acc[u].high = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 1ULL);
                 if constexpr (kHasRdmaIn) {
@@ -346,10 +414,11 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 if constexpr (kNeedFinalScale) {
                     acc[u] = rs_f8_scale(acc[u], post_scale);
                 }
-                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kGroupThreads,
+                rs_mm_st_cs_i4(dst_v + base + static_cast<size_t>(u) * kWarp,
                                rs_f8_to_bf16x8(acc[u]));
             }
         }
+        #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
             float8 acc;
             acc.low = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 0ULL);
@@ -414,10 +483,10 @@ pace_reduce_scatter_multimem(
     constexpr size_t kFullSlotBytes = kWgStride * kSlotBytes;
     constexpr size_t kRawSubBytes = (kFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kUseProducerConsumer = (kNumNodes == 1) && (kNvlRing >= 2);
-    // Cap per-slot sub-chunk to 32 KiB in single-node Producer/Consumer mode so 256 MiB
-    // pipelines 8 slots (87.5% steady-state overlap of local HBM staging + NVSwitch ld_reduce).
-    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 32768ULL)
-        ? 32768ULL
+    // Cap per-slot sub-chunk to 64 KiB in single-node Producer/Consumer mode so each slot
+    // issues two full 32 KiB warp-contiguous unrolled bursts with minimal barrier overhead.
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 65536ULL)
+        ? 65536ULL
         : kRawSubBytes;
     constexpr size_t kSubUnits = kSubBytes / kWireUnitBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0 && kSubUnits >= 1,

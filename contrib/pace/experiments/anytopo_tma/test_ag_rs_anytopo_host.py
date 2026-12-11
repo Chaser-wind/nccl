@@ -80,12 +80,53 @@ def test_static_source_checks():
     assert "const bool ccw = (num_sms >= 2) && (kNumRanks >= 2) && ((sm_id & 1) != 0);" in mode3_tma
     assert "rs_for_each_sn<kNumNodes, kRdmaRing>" in mode3_tma
     assert "rs_gin_lock(&s_gin_lock)" in mode3_tma
+    assert "eff_slot_units" in mode3_tma
+    assert "mode3_seg_batch" in mode3_tma
 
     mode3_thr = rs_thr_cuh[rs_thr_cuh.index("kNumNodes > 1 && kNumLocalRanks == 1"):
                            rs_thr_cuh.index("kNumNodes > 1 && kNumLocalRanks > 1")]
     assert "const bool ccw = (num_sms >= 2) && (kNumRanks >= 2) && ((sm_id & 1) != 0);" in mode3_thr
     assert "rs_for_each_sn<kNumNodes, kRdmaRing>" in mode3_thr
     assert "rs_gin_lock(&s_gin_lock)" in mode3_thr
+    assert "eff_slot_units" in mode3_thr
+    assert "mode3_seg_batch" in mode3_thr
+
+    # 3. NVLS Multimem host plumbing & DeepJIT kernel static checks
+    agcomm_cpp = (AG_CSRC_DIR / "agcomm.cpp").read_text(encoding="utf-8")
+    rscomm_cpp = (RS_CSRC_DIR / "rscomm.cpp").read_text(encoding="utf-8")
+    ag_mm_cuh = (AG_JIT_DIR / "ag_multimem_kernel.cuh").read_text(encoding="utf-8")
+    rs_mm_cuh = (RS_JIT_DIR / "rs_multimem_kernel.cuh").read_text(encoding="utf-8")
+
+    assert "comm.transport.request_multimem = (num_sms > 0);" in agcomm_cpp
+    assert "comm.buffer.multimem_ptr" in agcomm_cpp
+    assert "comm.transport.request_multimem = (num_sms > 0);" in rscomm_cpp
+    assert "comm.buffer.multimem_ptr" in rscomm_cpp
+
+    assert "PACE_AG_MULTIMEM" in ag_ring_cpp
+    assert "<pace_jit/ag/ag_multimem_kernel.cuh>" in ag_ring_cpp
+    assert "PACE_RS_MULTIMEM" in rs_cpp
+    assert "<pace_jit/rs/rs_multimem_kernel.cuh>" in rs_cpp
+
+    assert "multimem.st.global.v4.f32" in ag_mm_cuh
+    assert "multimem.red.release.sys.add.u32" in ag_mm_cuh
+    assert "ld.acquire.sys.global.u32" in ag_mm_cuh
+    assert "multimem.ld_reduce.global.add.acc::f32.v4.bf16x2" in rs_mm_cuh
+    assert "multimem.ld_reduce.global.add.v4.f32" in rs_mm_cuh
+    assert "multimem.red.release.sys.add.u32" in rs_mm_cuh
+
+    for fname, txt, expected_sym in [
+        ("ag_multimem_kernel.cuh", ag_mm_cuh, "pace_ag_multimem_kernel"),
+        ("rs_multimem_kernel.cuh", rs_mm_cuh, "pace_reduce_scatter_multimem"),
+    ]:
+        no_comments = re.sub(r"//.*", "", txt)
+        no_comments = re.sub(r"/\*.*?\*/", "", no_comments, flags=re.DOTALL)
+        assert len(re.findall(r'\b__global__\b', no_comments)) == 1, f"{fname}: expected 1 __global__"
+        assert len(re.findall(r'extern\s+"C"\s+__global__\s+void\b', no_comments)) == 1
+        assert expected_sym in no_comments
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            s = line.lstrip()
+            if s.startswith("#include"):
+                assert '"' not in s, f"{fname}:{lineno}: DeepJIT forbids quoted includes: {s}"
 
     print("[PASS] Static checks on AG & RS host launchers and JIT kernels passed")
 
@@ -880,6 +921,7 @@ def test_cpp20_compile_new_specializations():
             "#define __align__(x)\n"
             "struct int2 { int x, y; };\n"
             "struct int4 { int x, y, z, w; };\n"
+            "struct uint4 { unsigned int x, y, z, w; };\n"
             "struct float4 { float x, y, z, w; };\n"
             "inline int2 make_int2(int x, int y) { return {x, y}; }\n"
             "inline int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }\n"
@@ -1124,8 +1166,578 @@ def test_cpp20_compile_new_specializations():
             if res.returncode != 0:
                 raise AssertionError(f"RS ThreadCopy compile check failed for {name}:\n{res.stderr}")
 
-        total_tus = len(ag_tus) + len(ag_thr_tus) + len(rs_tma_tus) + len(rs_thr_tus)
+        # AG Multimem specializations (single/multi-node, single/multi-tensor, Nlr=2..72)
+        ag_mm_tus = [
+            ("ag_mm_1x2_st", 2, 2, 1, True, True, 4, 4, 1048576),
+            ("ag_mm_1x8_mt", 8, 8, 1, True, False, 4, 4, 1048576),
+            ("ag_mm_1x16_st", 16, 16, 1, True, True, 4, 4, 1048576),
+            ("ag_mm_1x36_mt", 36, 36, 1, True, False, 4, 4, 1048576),
+            ("ag_mm_1x72_st", 72, 72, 1, True, True, 4, 4, 1048576),
+            ("ag_mm_2x8_st", 8, 16, 2, False, True, 4, 4, 524288),
+            ("ag_mm_2x16_mt", 16, 32, 2, False, False, 4, 4, 524288),
+            ("ag_mm_4x8_mt", 8, 32, 4, False, False, 4, 4, 524288),
+        ]
+        for name, nl, nr, nn, sn, st, nvr, rr, sb in ag_mm_tus:
+            tu = stub / f"{name}.cpp"
+            tu.write_text(
+                "#include <cstddef>\n"
+                f"constexpr int kNumLocalRanks = {nl};\n"
+                f"constexpr int kNumRanks = {nr};\n"
+                f"constexpr int kNumNodes = {nn};\n"
+                f"constexpr bool kSingleNode = {'true' if sn else 'false'};\n"
+                f"constexpr bool kSingleTensor = {'true' if st else 'false'};\n"
+                f"constexpr int kNvlRing = {nvr};\n"
+                f"constexpr int kRdmaRing = {rr};\n"
+                f"constexpr size_t kSlotBytes = {sb}ull;\n"
+                "#include <pace_jit/ag/ag_multimem_kernel.cuh>\n"
+            )
+            res = subprocess.run(
+                [cxx, "-std=c++20", "-fsyntax-only", "-DPACE_TIMEOUT_DEBUG",
+                 "-include", str(cuda_shim), f"-I{sanitized_inc}", f"-I{stub}", str(tu)],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                raise AssertionError(f"AG Multimem compile check failed for {name}:\n{res.stderr}")
+
+        # RS Multimem specializations (all 4 dtype modes, SUM/AVG/mul, single/multi-node, Nlr=2..72)
+        rs_mm_tus = [
+            # (name, in_bf, w_bf, mul, om, st, nl, nr, nn, use_wg, nvr, rr, sb)
+            ("rs_mm_1x2_bf16", True, True, False, 2, True, 2, 2, 1, True, 4, 0, 524288),
+            ("rs_mm_1x8_bf32_mul", True, False, True, 1, False, 8, 8, 1, True, 4, 0, 524288),
+            ("rs_mm_1x16_bf16_avg", True, True, False, 3, True, 16, 16, 1, True, 4, 0, 524288),
+            ("rs_mm_1x16_f32_bf16", False, False, True, 3, False, 16, 16, 1, True, 4, 0, 524288),
+            ("rs_mm_1x36_f32_nowg", False, False, False, 0, True, 36, 36, 1, False, 4, 0, 524288),
+            ("rs_mm_1x72_bf16", True, True, True, 3, True, 72, 72, 1, True, 4, 0, 524288),
+            ("rs_mm_2x8_bf16", True, True, False, 2, True, 8, 16, 2, True, 4, 4, 262144),
+            ("rs_mm_2x8_f32bf16_mt", False, False, True, 3, False, 8, 16, 2, True, 4, 4, 262144),
+            ("rs_mm_3x8_bf32", True, False, False, 1, True, 8, 24, 3, True, 4, 4, 262144),
+            ("rs_mm_4x16_f32", False, False, False, 0, False, 16, 64, 4, True, 4, 4, 262144),
+        ]
+        for name, in_bf, w_bf, mul, om, st, nl, nr, nn, use_wg, nvr, rr, sb in rs_mm_tus:
+            tu = stub / f"{name}.cpp"
+            tu.write_text(
+                "#include <cstddef>\n#include <cstdint>\n"
+                "namespace pace_rs_cfg {\n"
+                f"constexpr bool kInIsBF16 = {'true' if in_bf else 'false'};\n"
+                f"constexpr bool kWireBF16 = {'true' if w_bf else 'false'};\n"
+                f"constexpr bool kMul = {'true' if mul else 'false'};\n"
+                f"constexpr int kOutMode = {om};\n"
+                "constexpr bool kAligned = true;\n"
+                f"constexpr bool kSingleTensor = {'true' if st else 'false'};\n"
+                f"constexpr int kNumLocalRanks = {nl};\n"
+                f"constexpr int kNumRanks = {nr};\n"
+                f"constexpr int kNumNodes = {nn};\n"
+                f"constexpr bool kUseWG = {'true' if use_wg else 'false'};\n"
+                "constexpr int kWG = 4;\n"
+                "constexpr int kTmaWG = 1;\n"
+                f"constexpr int kNvlRing = {nvr};\n"
+                f"constexpr int kRdmaRing = {rr};\n"
+                f"constexpr size_t kSlotBytes = {sb}ULL;\n"
+                "constexpr int kChunkBytes = 16384;\n"
+                "constexpr int kStages = 0;\n"
+                "constexpr bool kUseF8 = false;\n"
+                "constexpr bool kDirect16 = false;\n"
+                "constexpr bool kUseHypernodeDirect = false;\n"
+                "}\n"
+                "#include <pace_jit/rs/rs_multimem_kernel.cuh>\n"
+            )
+            res = subprocess.run(
+                [cxx, "-std=c++20", "-fsyntax-only", "-DPACE_TIMEOUT_DEBUG",
+                 "-include", str(cuda_shim), f"-I{sanitized_inc}", f"-I{stub}", str(tu)],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                raise AssertionError(f"RS Multimem compile check failed for {name}:\n{res.stderr}")
+
+        total_tus = (
+            len(ag_tus) + len(ag_thr_tus) + len(rs_tma_tus) + len(rs_thr_tus)
+            + len(ag_mm_tus) + len(rs_mm_tus)
+        )
         print(f"[PASS] C++20 compile checks ({Path(cxx).name}) passed for all {total_tus} new AG/RS specializations")
+
+
+def test_ag_multimem_simulation():
+    """Verify AG Multimem sub-slot sizing, SIGNAL_BYTES bounds, multi-tensor boundaries,
+    barrier epoch progression (incl. uint32 wrap-around), and single+multi-node simulation."""
+    rng = random.Random(77)
+    signal_bytes = 4 * 1024 * 1024
+    mm_sig_off = 2 * 1024 * 1024
+
+    # 1. Sub-slot & SIGNAL_BYTES bounds across Nlr in {2, 4, 8, 16, 36, 72} and Nn in {1, 2, 4}
+    for nlr in (2, 4, 8, 16, 36, 72):
+        for nn in (1, 2, 4):
+            slot_bytes = (64 if nn == 1 else 32) * 1024 * 16  # 1 MiB single-node, 512 KiB multi-node
+            sub_bytes = (slot_bytes // nlr) & ~15
+            assert sub_bytes >= 256 and (sub_bytes % 16) == 0
+            assert sub_bytes * nlr <= slot_bytes
+            for nvl_ring in (2, 4, 8):
+                per_sm_sig = ((nvl_ring * 2 * 4 + 8 + 127) // 128) * 128
+                for num_sms in (16, 64, 160):
+                    assert mm_sig_off + num_sms * per_sm_sig <= signal_bytes
+
+    # 2. Multi-tensor boundary slicing into kSubBytes slots
+    tensor_bytes_list = [48, 256, 65536 + 32, 16, 131072]
+    prefix = []
+    p = 0
+    for tb in tensor_bytes_list:
+        assert tb % 16 == 0
+        p += tb
+        prefix.append(p)
+    total_bytes = p
+    sub_bytes = 65536
+    # Verify every 16B chunk across all SMs maps cleanly to input & output
+    for num_sms in (1, 4, 16, 64):
+        covered = set()
+        total_f4 = total_bytes // 16
+        for sm_id in range(num_sms):
+            basic = total_f4 // num_sms
+            rem = total_f4 - basic * num_sms
+            s0 = basic * sm_id + min(sm_id, rem)
+            s1 = s0 + basic + (1 if sm_id < rem else 0)
+            b0, b1 = s0 * 16, s1 * 16
+            if b1 == b0:
+                continue
+            sm_slots = (b1 - b0 + sub_bytes - 1) // sub_bytes
+            for s in range(sm_slots):
+                v_off = b0 + s * sub_bytes
+                blen = min(sub_bytes, b1 - v_off)
+                assert blen > 0 and blen % 16 == 0
+                cur, rem_b = v_off, blen
+                t = 0
+                while prefix[t] <= cur:
+                    t += 1
+                while rem_b > 0:
+                    while cur >= prefix[t]:
+                        t += 1
+                    sub = min(rem_b, prefix[t] - cur)
+                    assert sub > 0 and sub % 16 == 0
+                    for off in range(cur, cur + sub, 16):
+                        assert off not in covered
+                        covered.add(off)
+                    cur += sub
+                    rem_b -= sub
+        assert len(covered) == total_f4
+
+    # 3. Full randomized multi-rank event-driven simulation (single-node & multi-node)
+    # Also test uint32_t counter wrap-around near 2^32!
+    for num_nodes, nlr, nvl_ring, rdma_ring, init_base in [
+        (1, 2, 4, 4, 0),
+        (1, 8, 4, 4, 0),
+        (1, 16, 4, 4, 0),
+        (1, 36, 4, 4, 0),
+        (1, 72, 4, 4, 0),
+        (2, 8, 4, 4, 0),
+        (2, 16, 4, 4, 0),
+        (4, 8, 4, 4, 0),
+        (1, 16, 4, 4, (0xFFFFFFFF // 16) * 4 - 6),  # uint32 wrap-around boundary!
+    ]:
+        nr = num_nodes * nlr
+        # Per-node multicast signal & buffer state
+        data_sig = [[(init_base * num_nodes // nvl_ring * nlr) & 0xFFFFFFFF for _ in range(nvl_ring)] for _ in range(num_nodes)]
+        ack_sig = [[(init_base * num_nodes // nvl_ring * nlr) & 0xFFFFFFFF for _ in range(nvl_ring)] for _ in range(num_nodes)]
+        # Make sure initial counters match exact completed prior epochs for wrap-around test
+        if init_base > 0:
+            for node in range(num_nodes):
+                for m in range(nvl_ring):
+                    completed_steps = init_base * num_nodes
+                    completed_ep = (completed_steps - 1 - m) // nvl_ring + 1 if completed_steps > m else 0
+                    data_sig[node][m] = (completed_ep * nlr) & 0xFFFFFFFF
+                    ack_sig[node][m] = (completed_ep * nlr) & 0xFFFFFFFF
+        nvl_buf = [[[None] * nlr for _ in range(nvl_ring)] for _ in range(num_nodes)]
+        rdma_data_sig = [init_base * max(0, num_nodes - 1)] * nr
+        rdma_ack_sig = [init_base * max(0, num_nodes - 1)] * nr
+        rdma_buf = [[None] * rdma_ring for _ in range(nr)]
+        rdma_busy = [[False] * rdma_ring for _ in range(nr)]
+
+        mm_base = init_base
+        for call_idx, sm_slots in enumerate((1, 2, 5)):
+            ops = _gen_ag_for_each_sn(num_nodes, rdma_ring, mm_base, sm_slots)
+            inputs = [[(call_idx, r, s) for s in range(sm_slots)] for r in range(nr)]
+            outputs = [[[None] * sm_slots for _ in range(nr)] for _ in range(nr)]
+            # Each rank has 2 phases per op: phase 0 (wait prereqs + bcast + signal data), phase 1 (wait data + drain + signal ack)
+            pc = [0] * nr
+            phase = [0] * nr
+
+            while any(pc[r] < len(ops) for r in range(nr)):
+                progressed = False
+                order = list(range(nr))
+                rng.shuffle(order)
+                for r in order:
+                    if pc[r] >= len(ops):
+                        continue
+                    node_id = r // nlr
+                    lr = r % nlr
+                    s, n, rp, rr, ns = ops[pc[r]]
+                    m = ns % nvl_ring
+                    ep = ns // nvl_ring + 1
+                    src_node = (node_id - n + num_nodes) % num_nodes
+                    from_rdma = (num_nodes > 1) and (n >= 1)
+                    do_rdma = (num_nodes > 1) and (n < num_nodes - 1)
+
+                    if phase[r] == 0:
+                        if from_rdma and rdma_data_sig[r] < rr + 1:
+                            continue
+                        if do_rdma and (rp + 1 > rdma_ring) and rdma_ack_sig[r] < (rp + 1 - rdma_ring):
+                            continue
+                        if ep > 1:
+                            ack_target = ((ep - 1) * nlr) & 0xFFFFFFFF
+                            if ((ack_sig[node_id][m] - ack_target) & 0xFFFFFFFF) > 0x7FFFFFFF:
+                                continue
+                        # Phase B + C arrive
+                        if n == 0:
+                            val = inputs[r][s]
+                        else:
+                            rslot = rr % rdma_ring
+                            assert rdma_busy[r][rslot]
+                            val = rdma_buf[r][rslot]
+                            rdma_busy[r][rslot] = False
+                            rdma_prev = ((node_id - 1) % num_nodes) * nlr + lr
+                            rdma_ack_sig[rdma_prev] += 1
+                        outputs[r][src_node * nlr + lr][s] = val
+                        nvl_buf[node_id][m][lr] = val
+                        if do_rdma:
+                            rdma_next = ((node_id + 1) % num_nodes) * nlr + lr
+                            pslot = rp % rdma_ring
+                            assert not rdma_busy[rdma_next][pslot]
+                            rdma_buf[rdma_next][pslot] = val
+                            rdma_busy[rdma_next][pslot] = True
+                            rdma_data_sig[rdma_next] += 1
+                        data_sig[node_id][m] = (data_sig[node_id][m] + 1) & 0xFFFFFFFF
+                        phase[r] = 1
+                        progressed = True
+                    else:
+                        data_target = (ep * nlr) & 0xFFFFFFFF
+                        if ((data_sig[node_id][m] - data_target) & 0xFFFFFFFF) > 0x7FFFFFFF:
+                            continue
+                        # Phase D drain
+                        for off in range(1, nlr):
+                            peer_lr = (lr + off) % nlr
+                            outputs[r][src_node * nlr + peer_lr][s] = nvl_buf[node_id][m][peer_lr]
+                        # Phase E ack
+                        ack_sig[node_id][m] = (ack_sig[node_id][m] + 1) & 0xFFFFFFFF
+                        pc[r] += 1
+                        phase[r] = 0
+                        progressed = True
+                assert progressed, f"AG Multimem deadlock N={num_nodes} nlr={nlr} call={call_idx}"
+
+            # Final ack barrier check on last_nvl_step
+            last_ns = ops[-1][4]
+            last_m = last_ns % nvl_ring
+            last_ep = last_ns // nvl_ring + 1
+            last_target = (last_ep * nlr) & 0xFFFFFFFF
+            for node in range(num_nodes):
+                assert ((ack_sig[node][last_m] - last_target) & 0xFFFFFFFF) <= 0x7FFFFFFF
+            for r in range(nr):
+                assert not any(rdma_busy[r])
+                for src_r in range(nr):
+                    for s in range(sm_slots):
+                        assert outputs[r][src_r][s] == (call_idx, src_r, s)
+            mm_base += sm_slots
+
+    print("[PASS] AG Multimem layout, SIGNAL_BYTES bounds, wrap-around, and single+multi-node simulation passed")
+
+
+def test_rs_multimem_simulation():
+    """Verify RS Multimem slot layout, all 4 dtype modes, SIGNAL_BYTES & GIN bounds,
+    and single+multi-node outer RDMA + inner multimem.ld_reduce simulation."""
+    rng = random.Random(314)
+    signal_bytes = 4 * 1024 * 1024
+    mm_sig_off = 2 * 1024 * 1024
+
+    # 1. Buffer & signal bounds across Nlr in {2, 4, 8, 16, 36, 72}, Nn in {1, 2, 4}, all 4 dtypes
+    for nlr in (2, 4, 8, 16, 36, 72):
+        for nn in (1, 2, 4):
+            unroll = 32 if nn == 1 else 16
+            slot_bytes = unroll * 1024 * 16
+            full_slot_bytes = 4 * slot_bytes  # kRSRingWarpGroups = 4
+            sub_bytes = (full_slot_bytes // nlr) & ~15
+            assert sub_bytes >= 256 and (sub_bytes % 16) == 0
+            for in_bf16, out_bf16 in [(True, True), (True, False), (False, False), (False, True)]:
+                wire_bf16 = in_bf16 and out_bf16
+                unit_elems = 8 if (in_bf16 or out_bf16) else 4
+                wire_unit_bytes = unit_elems * (2 if wire_bf16 else 4)
+                sub_units = sub_bytes // wire_unit_bytes
+                assert sub_units >= 1
+                assert sub_units * wire_unit_bytes <= sub_bytes
+            for nvl_ring in (2, 4):
+                per_sm_sig = ((nvl_ring * 2 * 4 + 16 + 127) // 128) * 128
+                for num_sms in (16, 64, 160):
+                    assert mm_sig_off + num_sms * per_sm_sig <= signal_bytes
+                    # Dedicated GIN signals: (num_sms * 4 + sm_id) * 2 + {0, 1} < (4 + 1) * 2 * num_sms
+                    max_gin_idx = (num_sms * 4 + (num_sms - 1)) * 2 + 1
+                    alloc_gin_sigs = (4 + 1) * 2 * num_sms
+                    assert max_gin_idx < alloc_gin_sigs
+
+    # 2. Full event-driven simulation across all 4 dtype combos, single-node & multi-node
+    configs = [
+        (1, 2, 4, 0, True, True, False, 1.0, 1.0),
+        (1, 8, 4, 0, True, False, True, 0.5, 2.0),
+        (1, 16, 4, 0, False, False, True, 1.0, 1.0),
+        (1, 16, 4, 0, False, True, True, 0.25, 4.0),
+        (1, 36, 4, 0, True, True, True, 1.0, 1.0),
+        (1, 72, 4, 0, False, False, True, 1.0, 1.0),
+        (2, 8, 4, 4, True, True, True, 1.0, 1.0),
+        (2, 8, 4, 4, True, False, False, 0.5, 2.0),
+        (2, 8, 4, 4, False, True, True, 1.0, 1.0),
+        (3, 4, 4, 4, False, False, True, 1.0, 1.0),
+        (4, 8, 4, 4, True, True, False, 1.0, 1.0),
+    ]
+
+    for num_nodes, nlr, nvl_ring, rdma_ring, in_bf16, out_bf16, is_avg, extra_mul, extra_post_mul in configs:
+        nr = num_nodes * nlr
+        wire_bf16 = in_bf16 and out_bf16
+        post_scale = (1.0 / nr if is_avg else 1.0) * extra_post_mul
+
+        data_sig = [[0] * nvl_ring for _ in range(num_nodes)]
+        ack_sig = [[0] * nvl_ring for _ in range(num_nodes)]
+        # local_stage[node][m][src_lr][target_lr] = staged wire value
+        local_stage = [[[[None] * nlr for _ in range(nlr)] for _ in range(nvl_ring)] for _ in range(num_nodes)]
+        rdma_data_sig = [0] * nr
+        rdma_ack_sig = [0] * nr
+        rdma_buf = [[None] * max(1, rdma_ring) for _ in range(nr)]
+        rdma_busy = [[False] * max(1, rdma_ring) for _ in range(nr)]
+
+        nvl_step_base = 0
+        rdma_gstart = 0
+
+        for call_idx, sm_segs in enumerate((1, 2, 5)):
+            if num_nodes == 1:
+                ops = [(s, 0, 0, 0) for s in range(sm_segs)]
+            else:
+                ops = _gen_rs_for_each_sn(num_nodes, rdma_ring, rdma_gstart, sm_segs)
+
+            # Use exact powers of 2 / small integers so BF16 arithmetic is exact
+            inputs = [
+                [[float((r + 1) + c + s + call_idx) for s in range(sm_segs)] for c in range(nr)]
+                for r in range(nr)
+            ]
+            if in_bf16:
+                inputs = [[[_bf16_round(v) for v in row] for row in mat] for mat in inputs]
+            outputs = [[None] * sm_segs for _ in range(nr)]
+
+            pc = [0] * nr
+            phase = [0] * nr
+            while any(pc[r] < len(ops) for r in range(nr)):
+                progressed = False
+                order = list(range(nr))
+                rng.shuffle(order)
+                for r in order:
+                    if pc[r] >= len(ops):
+                        continue
+                    node_id = r // nlr
+                    lr = r % nlr
+                    step_idx = pc[r]
+                    s_idx, _n, p_seq, c_seq = ops[step_idx]
+                    cur_ns = nvl_step_base + step_idx
+                    m = cur_ns % nvl_ring
+                    ep = cur_ns // nvl_ring + 1
+                    has_rdma_in = (num_nodes > 1) and (_n != 0)
+                    has_rdma_out = (num_nodes > 1) and (_n != num_nodes - 1)
+                    wnode = 0 if num_nodes == 1 else ((node_id - 1 - _n + 2 * num_nodes) % num_nodes)
+
+                    if phase[r] == 0:
+                        if ep > 1 and ack_sig[node_id][m] < (ep - 1) * nlr:
+                            continue
+                        if has_rdma_out and p_seq >= rdma_ring and rdma_ack_sig[r] < (p_seq - rdma_ring + 1):
+                            continue
+                        # Stage all Nlr shards into THIS rank's local HBM
+                        for peer_lr in range(nlr):
+                            v = inputs[r][wnode * nlr + peer_lr][s_idx] * extra_mul
+                            if wire_bf16:
+                                v = _bf16_round(v)
+                            local_stage[node_id][m][lr][peer_lr] = v
+                        data_sig[node_id][m] += 1
+                        phase[r] = 1
+                        progressed = True
+                    else:
+                        if data_sig[node_id][m] < ep * nlr:
+                            continue
+                        if has_rdma_in and rdma_data_sig[r] < c_seq + 1:
+                            continue
+                        # Hardware multimem.ld_reduce (FP32 accumulation across all Nlr peers!)
+                        acc = sum(local_stage[node_id][m][src_lr][lr] for src_lr in range(nlr))
+                        if wire_bf16:
+                            acc = _bf16_round(acc)
+                        if has_rdma_in:
+                            rslot = (c_seq + 1) % rdma_ring
+                            assert rdma_busy[r][rslot]
+                            acc = acc + rdma_buf[r][rslot]
+                            if wire_bf16:
+                                acc = _bf16_round(acc)
+                            rdma_busy[r][rslot] = False
+                            rdma_prev = ((node_id - 1) % num_nodes) * nlr + lr
+                            rdma_ack_sig[rdma_prev] += 1
+                        if has_rdma_out:
+                            rdma_next = ((node_id + 1) % num_nodes) * nlr + lr
+                            wslot = (p_seq + 1) % rdma_ring
+                            assert not rdma_busy[rdma_next][wslot]
+                            rdma_buf[rdma_next][wslot] = acc
+                            rdma_busy[rdma_next][wslot] = True
+                            rdma_data_sig[rdma_next] += 1
+                        else:
+                            out_v = acc * post_scale
+                            if out_bf16:
+                                out_v = _bf16_round(out_v)
+                            outputs[r][s_idx] = out_v
+                        ack_sig[node_id][m] += 1
+                        pc[r] += 1
+                        phase[r] = 0
+                        progressed = True
+                assert progressed, f"RS Multimem deadlock N={num_nodes} nlr={nlr} call={call_idx}"
+
+            for r in range(nr):
+                assert not any(rdma_busy[r])
+                for s_idx in range(sm_segs):
+                    ref = sum(inputs[src][r][s_idx] * extra_mul for src in range(nr)) * post_scale
+                    got = outputs[r][s_idx]
+                    tol = max(1e-2 * abs(ref), 1e-3) if (wire_bf16 or out_bf16) else 1e-4
+                    assert abs(got - ref) <= tol, (
+                        f"RS Multimem mismatch N={num_nodes} nlr={nlr} in_bf={in_bf16} out_bf={out_bf16} "
+                        f"r={r} s={s_idx}: got={got} ref={ref}"
+                    )
+            nvl_step_base += len(ops)
+            if num_nodes > 1:
+                rdma_gstart += sm_segs
+
+    print("[PASS] RS Multimem layout, all 4 dtype modes, GIN/SIGNAL_BYTES bounds, and single+multi-node simulation passed")
+
+
+def test_rs_mode3_dynamic_subslot_and_configs():
+    """Verify RS Mode 3 dynamic eff_slot_units across 1 MiB..1 GiB and recommended AG/RS configs."""
+    # 1. Dynamic eff_slot_units math (Nlr=1, Nn=8, sms=16, u=16 -> kSlotBytes=256 KiB, kTmaWG=2)
+    num_ranks = 8
+    num_sms = 16
+    k_slot_bytes = 16 * 1024 * 16  # 256 KiB
+    k_tma_wg = 2
+    target_segs = k_tma_wg * 4  # 8
+
+    for wire_unit_bytes, unit_elems, elem_bytes in [(16, 8, 2), (16, 4, 4)]:  # BF16->BF16 and FP32->FP32
+        k_slot_units = k_slot_bytes // wire_unit_bytes
+        min_slot_units = (32768 + wire_unit_bytes - 1) // wire_unit_bytes
+
+        for total_mib in (1, 16, 64, 256, 1024):
+            total_bytes = total_mib * 1024 * 1024
+            per_rank_elems = (total_bytes // num_ranks) // elem_bytes
+            total_units = per_rank_elems // unit_elems
+            for sm_id in range(num_sms):
+                basic = total_units // num_sms
+                rem = total_units - basic * num_sms
+                sm_u_start = basic * sm_id + min(sm_id, rem)
+                sm_u_end = sm_u_start + basic + (1 if sm_id < rem else 0)
+                sm_units = sm_u_end - sm_u_start
+
+                eff_slot_units = k_slot_units
+                if sm_units > 0 and sm_units < k_slot_units * target_segs:
+                    eff_slot_units = (sm_units + target_segs - 1) // target_segs
+                    if eff_slot_units < min_slot_units:
+                        eff_slot_units = min_slot_units
+                    if eff_slot_units > k_slot_units:
+                        eff_slot_units = k_slot_units
+                seg_batch = (sm_units + eff_slot_units - 1) // eff_slot_units if sm_units > 0 else 0
+
+                assert 1 <= eff_slot_units <= k_slot_units, (
+                    f"eff_slot_units out of bounds: {eff_slot_units} vs {k_slot_units}"
+                )
+                assert eff_slot_units * wire_unit_bytes <= k_slot_bytes
+                if total_mib == 16:
+                    assert seg_batch >= 2 * k_tma_wg, (
+                        f"16 MiB must produce seg_batch >= {2 * k_tma_wg} for both WGs to pipeline, got {seg_batch}"
+                    )
+                if total_mib >= 64:
+                    assert seg_batch >= 4 * k_tma_wg, (
+                        f"{total_mib} MiB must produce seg_batch >= {4 * k_tma_wg}, got {seg_batch}"
+                    )
+
+                # Verify exact disjoint coverage of [sm_u_start, sm_u_end) across WGs
+                covered_units = 0
+                for wg in range(k_tma_wg):
+                    my_segs = (seg_batch - wg + k_tma_wg - 1) // k_tma_wg if wg < seg_batch else 0
+                    for s_idx in range(my_segs):
+                        s = wg + s_idx * k_tma_wg
+                        u0 = sm_u_start + s * eff_slot_units
+                        u_len = min(eff_slot_units, sm_u_end - u0)
+                        assert u_len > 0 and u_len <= eff_slot_units
+                        covered_units += u_len
+                assert covered_units == sm_units
+
+    # 2. Recommended configs in agcomm.py and rscomm.py for GB300 (major=10, sm_count=148)
+    import importlib.util
+    import types
+
+    saved = {k: sys.modules.get(k) for k in (
+        "torch", "torch.distributed", "pace_cpp", "pace", "pace.utils",
+        "pace.ag", "pace.ag.agcomm", "pace.rs", "pace.rs.rscomm")}
+    try:
+        torch_mod = types.ModuleType("torch")
+        torch_mod.Tensor = object
+        torch_mod.Stream = object
+        torch_mod.dtype = object
+        torch_mod.float32 = "float32"
+        torch_mod.bfloat16 = "bfloat16"
+        torch_dist = types.ModuleType("torch.distributed")
+        torch_dist.ProcessGroup = object
+        class _ReduceOpStub:
+            RedOpType = object
+            SUM = 1
+            AVG = 2
+            PREMUL_SUM = 3
+
+        torch_dist.ReduceOp = _ReduceOpStub
+        torch_mod.distributed = torch_dist
+        torch_mod.cuda = types.SimpleNamespace(
+            Stream=object,
+            get_device_properties=lambda idx=0: types.SimpleNamespace(major=10, multi_processor_count=148),
+        )
+        pace_cpp_mod = types.ModuleType("pace_cpp")
+        pace_cpp_mod.EventHandle = object
+        sys.modules["torch"] = torch_mod
+        sys.modules["torch.distributed"] = torch_dist
+        sys.modules["pace_cpp"] = pace_cpp_mod
+
+        pace_pkg = types.ModuleType("pace")
+        pace_pkg.__path__ = [str(PACE_ROOT / "pace")]
+        sys.modules["pace"] = pace_pkg
+
+        def _load(name, rel):
+            spec = importlib.util.spec_from_file_location(name, PACE_ROOT / rel)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        _load("pace.utils", "pace/utils.py")
+        for sub in ("ag", "rs"):
+            pkg = types.ModuleType(f"pace.{sub}")
+            pkg.__path__ = [str(PACE_ROOT / "pace" / sub)]
+            sys.modules[f"pace.{sub}"] = pkg
+        ag_mod = _load("pace.ag.agcomm", "pace/ag/agcomm.py")
+        rs_mod = _load("pace.rs.rscomm", "pace/rs/rscomm.py")
+
+        # Pure RDMA (1x8): RS defaults to 16 SMs, u=16, rdma_ring=8; AG keeps caller's num_sms with u=32
+        rs_rdma = rs_mod.RSComm.get_recommended_config(1, 8)
+        assert (rs_rdma.slot_unroll, rs_rdma.nvl_ring_size, rs_rdma.rdma_ring_size, rs_rdma.num_sms, rs_rdma.use_wg) == (16, 0, 8, 16, True)
+        ag_rdma = ag_mod.AGComm.get_recommended_config(1, 8, num_sms=16)
+        assert (ag_rdma.slot_unroll, ag_rdma.nvl_ring_size, ag_rdma.rdma_ring_size, ag_rdma.num_sms) == (32, 4, 4, 16)
+
+        # Single NVL16 supernode (16x1): RS -> sms=64, u=32; AG -> u=64
+        rs_nvl16 = rs_mod.RSComm.get_recommended_config(16, 16)
+        assert (rs_nvl16.slot_unroll, rs_nvl16.nvl_ring_size, rs_nvl16.rdma_ring_size, rs_nvl16.num_sms, rs_nvl16.use_wg) == (32, 4, 0, 64, True)
+        ag_nvl16 = ag_mod.AGComm.get_recommended_config(16, 16, num_sms=64)
+        assert (ag_nvl16.slot_unroll, ag_nvl16.nvl_ring_size, ag_nvl16.rdma_ring_size, ag_nvl16.num_sms) == (64, 4, 4, 64)
+
+        # 2x8 MNNVL+IB (8, 16): RS -> sms=64, u=16, nvl=4, rdma=4; AG -> u=32
+        rs_mnnvl = rs_mod.RSComm.get_recommended_config(8, 16)
+        assert (rs_mnnvl.slot_unroll, rs_mnnvl.nvl_ring_size, rs_mnnvl.rdma_ring_size, rs_mnnvl.num_sms, rs_mnnvl.use_wg) == (16, 4, 4, 64, True)
+        ag_mnnvl = ag_mod.AGComm.get_recommended_config(8, 16, num_sms=64)
+        assert (ag_mnnvl.slot_unroll, ag_mnnvl.nvl_ring_size, ag_mnnvl.rdma_ring_size, ag_mnnvl.num_sms) == (32, 4, 4, 64)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    print("[PASS] RS Mode 3 dynamic eff_slot_units (1 MiB..1 GiB) and AG/RS recommended configs verified")
 
 
 def main():
@@ -1134,8 +1746,11 @@ def main():
     test_rs_hypernode_direct_push_simulation()
     test_rs_mode3_bidirectional_pipelined_simulation()
     test_multitensor_tma_chunk_partitioning()
+    test_ag_multimem_simulation()
+    test_rs_multimem_simulation()
+    test_rs_mode3_dynamic_subslot_and_configs()
     test_cpp20_compile_new_specializations()
-    print("\nAll AG & RS any-topology TMA & Hypernode Direct-Push host tests PASSED.")
+    print("\nAll AG & RS any-topology TMA, NVLS Multimem & Pure-RDMA host tests PASSED.")
 
 
 if __name__ == "__main__":

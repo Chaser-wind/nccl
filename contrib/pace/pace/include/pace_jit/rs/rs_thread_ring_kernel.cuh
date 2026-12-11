@@ -1043,7 +1043,17 @@ pace_reduce_scatter_thread_ring(
         }
         __syncthreads();
 
-        const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
+        constexpr size_t kMinSlotUnits = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        size_t eff_slot_units = kSlotUnits;
+        constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kWG >= 2) ? kWG : 1) * 4ULL;
+        if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
+            eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
+            if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
+            if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
+        }
+        const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
+
+        const bool wg_work = kUseWG && (kWG >= 2) && (mode3_seg_batch >= 2);
         constexpr int kWGthreads = kThreadCtaThreads / kWG;
         const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
         const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
@@ -1063,17 +1073,17 @@ pace_reduce_scatter_thread_ring(
         const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
 
         const size_t my_segs = wg_work
-                                   ? ((static_cast<size_t>(wg) < seg_batch)
-                                          ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                   ? ((static_cast<size_t>(wg) < mode3_seg_batch)
+                                          ? ((mode3_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
                                           : 0ULL)
-                                   : seg_batch;
+                                   : mode3_seg_batch;
 
         rs_for_each_sn<kNumNodes, kRdmaRing>(
             my_gstart, my_segs,
             [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
                 const size_t s = static_cast<size_t>(wg) + s_idx * wg_step;
-                const size_t seg_u_off = sm_u_start + s * kSlotUnits;
-                const size_t seg_units = (sm_u_end - seg_u_off) < kSlotUnits ? (sm_u_end - seg_u_off) : kSlotUnits;
+                const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
                 const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
                 uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 

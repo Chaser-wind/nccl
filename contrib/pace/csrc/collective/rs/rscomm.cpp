@@ -35,6 +35,7 @@ namespace pace {
 RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend, int p2p_domain_size): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_wg(use_wg) {
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.transport.gin_qps = num_sms;
+    comm.transport.request_multimem = (num_sms > 0);
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, use_wg]() {
         const int num_ultra_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         if (comm.topo.nvl_local_ranks == 1) {
@@ -50,9 +51,9 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
 
         // All-ring path indexes inter GIN signals as (blockIdx.x * WG + wg) * 2,
         // so the kernel uses up to gridDim.x * WG * 2 sigs regardless of which
-        // sub-branch (pure-inter or mixed) executes. Scale gin_sigs by WG for
-        // any all-ring multi-node case so the index range is in bounds.
-        comm.transport.gin_sigs = static_cast<uint32_t>(kRSRingWarpGroups) * 2u * static_cast<uint32_t>(std::max(1, num_sms));
+        // sub-branch (pure-inter or mixed) executes. Reserve 2 extra GIN sigs per
+        // SM after the WG range for the NVLS Multimem multi-node kernel.
+        comm.transport.gin_sigs = (static_cast<uint32_t>(kRSRingWarpGroups) + 1u) * 2u * static_cast<uint32_t>(std::max(1, num_sms));
 #ifdef PACE_ARRIVAL_DEBUG
         // Kernel-entry arrival debug reserves num_ranks extra GIN sig slots so each
         // peer can increment our local arrival counter once per kernel call.
@@ -182,10 +183,10 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
     if (n_aligned > 0) { round_n_aligned = comm.buffer.round_n; comm.buffer.round_n += 1; }
     if (n_nonaligned > 0) { round_n_nonaligned = comm.buffer.round_n; comm.buffer.round_n += 1; }
     if (n_aligned > 0) {
-        reduce_scatter_func(dtype_, red_op, extra_mul, extra_post_mul, out_cast_type, comm.launch.unroll, args_data, comm.launch.args_gpu, n_aligned, output_ptr, comm.buffer.gin_win, comm.buffer.data_buffer, reinterpret_cast<int*>(comm.buffer.signal_buffer), comm.launch.nvl_ring, comm.launch.rdma_ring, round_n_aligned, use_wg, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.arrival_sig_base, comm.topo.cuda_device_id, comm.launch.kernel_backend);
+        reduce_scatter_func(dtype_, red_op, extra_mul, extra_post_mul, out_cast_type, comm.launch.unroll, args_data, comm.launch.args_gpu, n_aligned, output_ptr, comm.buffer.gin_win, comm.buffer.data_buffer, reinterpret_cast<int*>(comm.buffer.signal_buffer), comm.launch.nvl_ring, comm.launch.rdma_ring, round_n_aligned, use_wg, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.arrival_sig_base, comm.topo.cuda_device_id, comm.launch.kernel_backend, comm.buffer.multimem_ptr, comm.buffer.buffer_bytes);
     }
     if (n_nonaligned > 0) {
-        reduce_scatter_func(dtype_, red_op, extra_mul, extra_post_mul, out_cast_type, comm.launch.unroll, args_data + n_aligned * 4, comm.launch.args_gpu + n_aligned * 4, n_nonaligned, nonaligned_output_ptr, comm.buffer.gin_win, comm.buffer.data_buffer, reinterpret_cast<int*>(comm.buffer.signal_buffer), comm.launch.nvl_ring, comm.launch.rdma_ring, round_n_nonaligned, use_wg, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.arrival_sig_base, comm.topo.cuda_device_id, comm.launch.kernel_backend);
+        reduce_scatter_func(dtype_, red_op, extra_mul, extra_post_mul, out_cast_type, comm.launch.unroll, args_data + n_aligned * 4, comm.launch.args_gpu + n_aligned * 4, n_nonaligned, nonaligned_output_ptr, comm.buffer.gin_win, comm.buffer.data_buffer, reinterpret_cast<int*>(comm.buffer.signal_buffer), comm.launch.nvl_ring, comm.launch.rdma_ring, round_n_nonaligned, use_wg, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.arrival_sig_base, comm.topo.cuda_device_id, comm.launch.kernel_backend, comm.buffer.multimem_ptr, comm.buffer.buffer_bytes);
     }
     if (async) {
         event = EventHandle(launch_stream);

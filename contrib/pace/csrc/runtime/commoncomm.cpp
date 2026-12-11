@@ -98,11 +98,13 @@ void configure_gin_connection(
             throw std::runtime_error(
                 "requested NCCL_GIN_CONNECTION_FULL but nccl ginMinStride=" +
                 std::to_string(props.ginMinStride));
+        } else {
+            reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+            return;
         }
 #endif
 #endif
-        reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
-        return;
+        throw std::runtime_error("NCCL build lacks NCCL_GIN_CONNECTION_FULL");
     }
     if (nvl_local_ranks == nccl_lsa_team_size) {
         reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;

@@ -75,7 +75,8 @@ void allgather_ring_func(
     int num_sms,
     cudaStream_t stream,
     int arrival_sig_base = 0, int cuda_device_id = 0,
-    int kernel_backend = 0);
+    int kernel_backend = 0,
+    void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
 
 // 0SM Multi-node Ring AllGather: handled by `allgather_zero_sm_func` with
 // `use_ring=true`. The cord kernel's send/forward shape switches from

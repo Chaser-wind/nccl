@@ -20,6 +20,50 @@ namespace {
 constexpr int kRingMaxTensors = 256;
 constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
 
+bool resolve_ag_multimem(void* multimem_ptr, int num_local_ranks, size_t slot_bytes, int nvl_ring) {
+    if (multimem_ptr == nullptr || num_local_ranks < 2 || nvl_ring < 1) {
+        return false;
+    }
+    const size_t sub_bytes = (slot_bytes / static_cast<size_t>(num_local_ranks)) & ~size_t(15);
+    if (sub_bytes < 256ull) {
+        return false;
+    }
+    const char* env = std::getenv("PACE_AG_MULTIMEM");
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_local_ranks >= 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
+        || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    return false;
+}
+
+std::string build_multimem_source(
+    int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
+    bool single_tensor, int nvl_ring, int rdma_ring, size_t slot_bytes)
+{
+    return std::format(
+        "#include <cstddef>\n"
+        "constexpr int kNumLocalRanks = {};\n"
+        "constexpr int kNumRanks = {};\n"
+        "constexpr int kNumNodes = {};\n"
+        "constexpr bool kSingleNode = {};\n"
+        "constexpr bool kSingleTensor = {};\n"
+        "constexpr int kNvlRing = {};\n"
+        "constexpr int kRdmaRing = {};\n"
+        "constexpr size_t kSlotBytes = {}ull;\n"
+        "#include <pace_jit/ag/ag_multimem_kernel.cuh>\n",
+        num_local_ranks,
+        num_ranks,
+        num_nodes,
+        single_node ? "true" : "false",
+        single_tensor ? "true" : "false",
+        nvl_ring,
+        rdma_ring,
+        slot_bytes);
+}
+
 bool resolve_ag_hypernode_direct(int num_local_ranks) {
     if (num_local_ranks < 2) {
         return false;
@@ -151,7 +195,8 @@ void allgather_ring_func(
     ncclDevComm dev_comm,
     int num_sms, cudaStream_t stream,
     int arrival_sig_base, int cuda_device_id,
-    int kernel_backend)
+    int kernel_backend,
+    void* multimem_ptr, size_t buffer_bytes)
 {
     HOST_ASSERT(num_local_ranks >= 1);
     HOST_ASSERT(num_ranks >= 1 && (num_ranks % num_local_ranks) == 0);
@@ -220,6 +265,64 @@ void allgather_ring_func(
     const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
     const auto [arch_major, arch_minor] = pace::jit::get_device_arch();
     (void)arch_minor;
+
+    constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
+    constexpr int kAgMultimemThreads = 256;
+    const size_t mm_per_sm_sig_bytes = align_up<size_t>(
+        static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint32_t) + sizeof(uint64_t), 128ull);
+    const bool mm_sig_fits =
+        (kAgMultimemSigOffset + static_cast<size_t>(num_blocks) * mm_per_sm_sig_bytes)
+        <= (4ull * 1024ull * 1024ull);
+
+    const bool use_multimem =
+        resolve_ag_multimem(multimem_ptr, num_local_ranks, slot_bytes, nvl_ring) &&
+        mm_sig_fits &&
+        (backend == pace::jit::KernelBackend::TMA) &&
+        (arch_major >= 9) &&
+        (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE) &&
+        all_aligned16 &&
+        (total_aligned_bytes > 0) &&
+        (buffer_bytes > 0);
+
+    if (use_multimem) {
+        if (!single_tensor) {
+            CUDACHECK(cudaMemcpyAsync(args_gpu, args_cpu,
+                                      sizeof(uint64_t) * static_cast<size_t>(num_tensors) * 4,
+                                      cudaMemcpyHostToDevice, stream));
+        }
+        const std::string tag = std::format(
+            "pace_ag_multimem_nl{}_nr{}_st{}_r{}_{}_sb{}",
+            num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes);
+        const std::string src = build_multimem_source(
+            num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
+            nvl_ring, rdma_ring, slot_bytes);
+        const auto kernel = rt.compile(tag, src);
+        rt.launch(
+            kernel,
+            deep_jit::cuda::LaunchOptions{
+                .stream = static_cast<CUstream>(stream),
+                .num_smem_bytes = 0,
+                .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
+                .block_dim = dim3(static_cast<unsigned int>(kAgMultimemThreads), 1, 1),
+                .cooperative = false,
+            },
+            single_in_ptr,
+            single_out_ptr,
+            single_tensor_bytes,
+            args_gpu,
+            num_tensors,
+            gin_win,
+            gin_buffer,
+            signal_buffer,
+            multimem_ptr,
+            buffer_bytes,
+            rank,
+            dev_comm,
+            arrival_sig_base,
+            capture_round_n,
+            cuda_device_id);
+        return;
+    }
 
     const bool use_tma = (backend == pace::jit::KernelBackend::TMA)
         && (arch_major >= 9)

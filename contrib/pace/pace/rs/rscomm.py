@@ -37,44 +37,28 @@ class RSComm(BaseComm):
         """
         Get recommended RSComm config.
         """
+        def _default_sms() -> int:
+            try:
+                props = torch.cuda.get_device_properties(0)
+                sm_count = getattr(props, "multi_processor_count", 0)
+                return 64 if (props.major >= 9 and props.major != 12 and sm_count >= 96) else 32
+            except Exception:
+                return 32
+
         if num_local_ranks == 1:
-            if num_sms is None:
-                try:
-                    props = torch.cuda.get_device_properties(0)
-                    sm_count = getattr(props, "multi_processor_count", 0)
-                    sms = 64 if (props.major >= 9 and props.major != 12 and sm_count >= 96) else 32
-                except Exception:
-                    sms = 32
-            else:
-                sms = num_sms
             if num_local_ranks != num_ranks:
-                return CommConfig(slot_unroll=8, nvl_ring_size=0, rdma_ring_size=8, num_sms=sms, use_wg=True)
+                sms = 16 if num_sms is None else num_sms
+                return CommConfig(slot_unroll=16, nvl_ring_size=0, rdma_ring_size=8, num_sms=sms, use_wg=True)
             else:
+                sms = _default_sms() if num_sms is None else num_sms
                 return CommConfig(slot_unroll=32, nvl_ring_size=4, rdma_ring_size=0, num_sms=sms, use_wg=True)
         else:
+            sms = _default_sms() if num_sms is None else num_sms
             if num_local_ranks != num_ranks:
-                if num_sms is None:
-                    try:
-                        props = torch.cuda.get_device_properties(0)
-                        sm_count = getattr(props, "multi_processor_count", 0)
-                        sms = 64 if (props.major >= 9 and props.major != 12 and sm_count >= 96) else 32
-                    except Exception:
-                        sms = 32
-                else:
-                    sms = num_sms
-                unroll = 8 if sms >= 64 else 16
+                unroll = 16 if num_local_ranks >= 8 else (8 if sms >= 64 else 16)
                 return CommConfig(slot_unroll=unroll, nvl_ring_size=4, rdma_ring_size=4, num_sms=sms, use_wg=True)
             else:
-                if num_sms is None:
-                    try:
-                        props = torch.cuda.get_device_properties(0)
-                        sm_count = getattr(props, "multi_processor_count", 0)
-                        sms = 64 if (props.major >= 9 and props.major != 12 and sm_count >= 96) else 32
-                    except Exception:
-                        sms = 32
-                else:
-                    sms = num_sms
-                unroll = 16 if sms >= 64 else 32
+                unroll = 32 if (num_local_ranks >= 8 or sms < 64) else 16
                 return CommConfig(slot_unroll=unroll, nvl_ring_size=4, rdma_ring_size=0, num_sms=sms, use_wg=True)
 
     def out_numel_alignment(self) -> int:

@@ -17,6 +17,25 @@ namespace pace {
 
 namespace {
 
+bool resolve_rs_multimem(void* multimem_ptr, int num_local_ranks, size_t full_slot_bytes, int nvl_ring) {
+    if (multimem_ptr == nullptr || num_local_ranks < 2 || nvl_ring < 1) {
+        return false;
+    }
+    const size_t sub_bytes = (full_slot_bytes / static_cast<size_t>(num_local_ranks)) & ~size_t(15);
+    if (sub_bytes < 256ULL) {
+        return false;
+    }
+    const char* env = std::getenv("PACE_RS_MULTIMEM");
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_local_ranks >= 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
+        || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    return false;
+}
+
 bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_ring, bool in_is_bf16, bool out_is_bf16) {
     if (num_local_ranks < 2) {
         return false;
@@ -120,7 +139,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
     int round_n, bool use_wg, int rank, int num_local_ranks, int num_ranks,
     ncclDevComm devComm, const int num_sms, cudaStream_t stream,
     int arrival_sig_base, int cuda_device_id,
-    int kernel_backend)
+    int kernel_backend,
+    void* multimem_ptr, size_t buffer_bytes)
 {
     if (nargs == 0) {
         return;
@@ -221,6 +241,71 @@ void reduce_scatter_func(const int& type, const int& red_op,
     const auto backend = pace::jit::resolve_kernel_backend(kernel_backend);
     const auto [arch_major, arch_minor] = pace::jit::get_device_arch();
     (void)arch_minor;
+
+    constexpr size_t kRsMultimemSigOffset = 2ULL * 1024ULL * 1024ULL;
+    constexpr int kRsMultimemThreads = 256;
+    const size_t full_slot_bytes = (use_wg ? static_cast<size_t>(kRSRingWarpGroups) : 1ULL) * slot_bytes;
+    const size_t mm_per_sm_sig_bytes =
+        (((static_cast<size_t>(std::max(0, nvl_ring)) * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t)) + 127ULL) / 128ULL) * 128ULL;
+    const bool mm_sig_fits =
+        (kRsMultimemSigOffset + static_cast<size_t>(num_sms) * mm_per_sm_sig_bytes)
+        <= (4ULL * 1024ULL * 1024ULL);
+
+    const bool use_multimem =
+        resolve_rs_multimem(multimem_ptr, num_local_ranks, full_slot_bytes, nvl_ring) &&
+        mm_sig_fits &&
+        (backend == pace::jit::KernelBackend::TMA) &&
+        (arch_major >= 9) &&
+        all_tma_aligned &&
+        (total_tma_per_rank_elems > 0) &&
+        ((out_addr % 16ULL) == 0) &&
+        (buffer_bytes > 0);
+
+    if (use_multimem) {
+        const std::string tag = std::format(
+            "pace_rs_mm_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}",
+            in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
+            single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0,
+            nvl_ring, rdma_ring, slot_bytes);
+
+        std::string source = build_rs_cfg_preamble(
+            in_is_bf16, wire_bf16, use_mul, out_mode,
+            /*aligned=*/true, single_tensor,
+            num_local_ranks, num_ranks, num_nodes,
+            use_wg, kRSRingWarpGroups, /*tma_wg=*/1, nvl_ring, rdma_ring,
+            slot_bytes, kChunkBytes, /*stages=*/0,
+            /*use_f8=*/false, /*direct16=*/false, /*use_hypernode_direct=*/false);
+        source += "#include <pace_jit/rs/rs_multimem_kernel.cuh>\n";
+
+        const auto kernel = rt.compile(tag, source);
+        const void* in_ptr_arg = reinterpret_cast<const void*>(single_in_addr);
+        rt.launch(
+            kernel,
+            deep_jit::cuda::LaunchOptions{
+                .stream = static_cast<CUstream>(stream),
+                .num_smem_bytes = 0,
+                .grid_dim = dim3(static_cast<unsigned int>(num_sms), 1, 1),
+                .block_dim = dim3(static_cast<unsigned int>(kRsMultimemThreads), 1, 1),
+            },
+            extra_mul,
+            extra_post_mul,
+            in_ptr_arg,
+            single_per_rank_elems,
+            args,
+            nargs,
+            out_ptr,
+            gin_win,
+            gin_win_ptr,
+            gmem_barrier,
+            multimem_ptr,
+            buffer_bytes,
+            round_n,
+            rank,
+            devComm,
+            arrival_sig_base,
+            cuda_device_id);
+        return;
+    }
 
     const bool tma_eligible =
         (backend == pace::jit::KernelBackend::TMA) &&

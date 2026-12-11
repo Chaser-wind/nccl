@@ -591,6 +591,7 @@ pace_reduce_scatter_tma_ring(
                               bool need_sys_fence) {
         const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
         if (lane_id == 0) {
+            constexpr uint32_t kStoreWait = (kStages >= 4) ? 2u : 1u;
             const size_t dst_unit_bytes = is_final_out ? (kUnitElems * kOutElemBytes) : kWireUnitBytes;
             for (uint32_t c = 0; c < num_chunks; ++c) {
                 const uint32_t iter = store_iter + c;
@@ -603,9 +604,9 @@ pace_reduce_scatter_tma_ring(
                 mbarrier_wait_parity(&mbar->computed[stage], cphase);
                 const uint8_t* smem_peer_slot = smem_peer_base + static_cast<size_t>(stage) * kWireChunkStride;
                 tma_store_1d<true>(smem_peer_slot, dst_seg + c_u_off * dst_unit_bytes, store_bytes, true);
-                tma_store_wait<1>();
-                if (c >= 1u) {
-                    const uint32_t done_stage = (iter - 1u) % static_cast<uint32_t>(kStages);
+                tma_store_wait<static_cast<int>(kStoreWait)>();
+                if (c >= kStoreWait) {
+                    const uint32_t done_stage = (iter - kStoreWait) % static_cast<uint32_t>(kStages);
                     mbarrier_arrive(&mbar->empty[done_stage]);
                 }
             }
@@ -614,9 +615,10 @@ pace_reduce_scatter_tma_ring(
             } else {
                 rs_tma_drain_and_fence<false>();
             }
-            if (num_chunks > 0u) {
-                const uint32_t last_stage = (store_iter + num_chunks - 1u) % static_cast<uint32_t>(kStages);
-                mbarrier_arrive(&mbar->empty[last_stage]);
+            const uint32_t tail_drain = (num_chunks < kStoreWait) ? num_chunks : kStoreWait;
+            for (uint32_t t = 0; t < tail_drain; ++t) {
+                const uint32_t done_stage = (store_iter + num_chunks - tail_drain + t) % static_cast<uint32_t>(kStages);
+                mbarrier_arrive(&mbar->empty[done_stage]);
             }
         }
         store_iter += num_chunks;
@@ -892,8 +894,18 @@ pace_reduce_scatter_tma_ring(
         const uint32_t data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
         const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
 
-        const size_t my_segs = (static_cast<size_t>(wg) < seg_batch)
-                                   ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kTmaWG) - 1) /
+        constexpr size_t kMinSlotUnits = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        size_t eff_slot_units = kSlotUnits;
+        constexpr size_t kTargetSegs = static_cast<size_t>(kTmaWG) * 4ULL;
+        if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
+            eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
+            if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
+            if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
+        }
+        const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
+
+        const size_t my_segs = (static_cast<size_t>(wg) < mode3_seg_batch)
+                                   ? ((mode3_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kTmaWG) - 1) /
                                       static_cast<size_t>(kTmaWG))
                                    : 0ULL;
 
@@ -901,8 +913,8 @@ pace_reduce_scatter_tma_ring(
             gstart, my_segs,
             [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
                 const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
-                const size_t seg_u_off = sm_u_start + s * kSlotUnits;
-                const size_t seg_units = (sm_u_end - seg_u_off) < kSlotUnits ? (sm_u_end - seg_u_off) : kSlotUnits;
+                const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
                 const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
                 uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 

@@ -40,7 +40,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
     int round_n, bool use_wg, int rank, int num_local_ranks, int num_ranks,
     ncclDevComm devComm, const int num_sms, cudaStream_t stream,
     int arrival_sig_base = 0, int cuda_device_id = 0,
-    int kernel_backend = 0);
+    int kernel_backend = 0,
+    void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
 
 }
 

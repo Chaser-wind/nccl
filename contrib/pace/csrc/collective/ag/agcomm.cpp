@@ -49,6 +49,7 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     nvl_ring = R;
     rdma_ring = R;
     comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
+    comm.transport.request_multimem = (num_sms > 0);
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which
@@ -250,7 +251,8 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
                             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm,
                             comm.launch.num_sms, launch_stream,
                             comm.launch.arrival_sig_base, comm.topo.cuda_device_id,
-                            comm.launch.kernel_backend);
+                            comm.launch.kernel_backend,
+                            comm.buffer.multimem_ptr, comm.buffer.buffer_bytes);
     }
     if (comm.launch.num_sms == 0) {
         stream_wait(launch_stream, comm.launch.c1_stream);

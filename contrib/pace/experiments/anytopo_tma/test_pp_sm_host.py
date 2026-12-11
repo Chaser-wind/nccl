@@ -152,16 +152,26 @@ def test_static_and_deepjit_rules():
         assert len(extern_c_global_pat.findall(src)) == 1, f"{fname}: expected 1 extern \"C\" __global__ void"
         assert sym in src, f"{fname}: missing kernel symbol {sym}"
 
-    # Verify key TMA and ThreadCopy invariants
+    # Verify key TMA, ThreadCopy, and GIN RDMA invariants
     tma_raw = (PP_JIT_DIR / "pp_tma_kernel.cuh").read_text(encoding="utf-8")
     assert "tma_ring_load_chunk" in tma_raw
     assert "tma_ring_store_chunk" in tma_raw
     assert "tma_ring_drain_and_fence" in tma_raw
+    assert "kStoreDepth" in tma_raw
     assert "evict_first=*/true" in tma_raw
     assert "evict_first=*/false" not in tma_raw
+    assert "gin.put(" in tma_raw
+    assert "gin.signal(" in tma_raw
+    assert "gin.flush(" in tma_raw
+    assert "pp_gin_lock" in tma_raw
+    assert "pp_gin_unlock" in tma_raw
     common_raw = (PP_JIT_DIR / "pp_common.cuh").read_text(encoding="utf-8")
     assert "pp_signal_complete" in tma_raw
     assert "st_release_sys_global" in common_raw
+    assert "compute_inter_sm_slice" in common_raw
+    assert "gin.readSignal(" in common_raw
+    assert "kTaskGinSend" in common_raw
+    assert "kTaskGinRecv" in common_raw
 
     thread_raw = (PP_JIT_DIR / "pp_thread_kernel.cuh").read_text(encoding="utf-8")
     assert "bar.sync" in thread_raw
@@ -169,6 +179,9 @@ def test_static_and_deepjit_rules():
     assert "int4" in thread_raw
     assert "__threadfence_system();" in thread_raw
     assert "kTaskSysScope" in thread_raw
+    assert "gin.put(" in thread_raw
+    assert "gin.signal(" in thread_raw
+    assert "gin.flush(" in thread_raw
 
     # Verify zero ncclSend / ncclRecv calls in pp/
     call_pat = re.compile(r"\bnccl(?:Send|Recv)\s*\(")
@@ -190,14 +203,21 @@ def test_static_and_deepjit_rules():
     ppcomm_cpp = (PP_CSRC_DIR / "ppcomm.cpp").read_text(encoding="utf-8")
     assert "comm.transport.gin_sigs = 0;" in ppcomm_cpp
     assert "comm.transport.gin_qps = 0;" in ppcomm_cpp
+    assert "PACE_PP_SM_INTER_BACKEND" in ppcomm_cpp
+    assert "PACE_PP_GIN_SMS" in ppcomm_cpp
+    assert "comm.transport.gin_connection_full = true;" in ppcomm_cpp
+    assert "comm.transport.gin_optional" in ppcomm_cpp
+    assert "comm.transport.gin_active" in ppcomm_cpp
+    assert '"gin_onesided"' in ppcomm_cpp
+    assert '"ib_verbs_onesided"' in ppcomm_cpp
     assert '"0sm"' in ppcomm_cpp
     assert "resolve_kernel_backend" in ppcomm_cpp
 
-    print("[PASS] Static & DeepJIT rules: angle-bracket includes, single __global__ per TU, TMA/ThreadCopy & API plumbing verified")
+    print("[PASS] Static & DeepJIT rules: angle-bracket includes, single __global__ per TU, TMA/ThreadCopy/GIN & API plumbing verified")
 
 
 def _write_cpp_stubs(stub: Path):
-    for sub in ("ATen/cuda", "c10/cuda", "torch", "pybind11"):
+    for sub in ("ATen/cuda", "c10/cuda", "torch", "pybind11", "nccl_device"):
         (stub / sub).mkdir(parents=True, exist_ok=True)
 
     (stub / "vector_types.h").write_text(
@@ -358,7 +378,7 @@ def _write_cpp_stubs(stub: Path):
         "#pragma once\n"
         "#include <cstdint>\n"
         "#include <nccl.h>\n"
-        "enum { NCCL_GIN_CONNECTION_RAIL = 1 };\n"
+        "enum { NCCL_GIN_CONNECTION_RAIL = 1, NCCL_GIN_CONNECTION_FULL = 2 };\n"
         "struct ncclDevComm { int ginSignalCount; unsigned int ginContextCount; };\n"
         "struct ncclDevCommRequirements {\n"
         "  size_t ginSignalCount; int ginContextCount; bool ginExclusiveContexts;\n"
@@ -367,6 +387,35 @@ def _write_cpp_stubs(stub: Path):
         "#define NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {0, 0, false, 0, 0}\n"
         "ncclResult_t ncclDevCommCreate(ncclComm_t, const ncclDevCommRequirements*, ncclDevComm*);\n"
         "ncclResult_t ncclDevCommDestroy(ncclComm_t, const ncclDevComm*);\n"
+    )
+    (stub / "nccl_device" / "coop.h").write_text(
+        "#pragma once\n"
+        "struct ncclCoopThread {};\n"
+    )
+    (stub / "nccl_device" / "core.h").write_text(
+        "#pragma once\n"
+        "#include <nccl_device.h>\n"
+        "struct ncclTeam {};\n"
+        "inline ncclTeam ncclTeamWorld(const ncclDevComm&) { return {}; }\n"
+    )
+    (stub / "nccl_device" / "gin.h").write_text(
+        "#pragma once\n"
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "#include <nccl_device/coop.h>\n"
+        "#include <nccl_device/core.h>\n"
+        "typedef uint32_t ncclGinSignal_t;\n"
+        "struct ncclGin_SignalInc { ncclGinSignal_t signal; };\n"
+        "struct ncclGin {\n"
+        "  ncclGin(const ncclDevComm&, int) {}\n"
+        "  template <typename RemoteAction>\n"
+        "  void put(ncclTeam, int, ncclWindow_t, size_t, ncclWindow_t, size_t, size_t, RemoteAction) const {}\n"
+        "  template <typename RemoteAction>\n"
+        "  void signal(ncclTeam, int, RemoteAction) const {}\n"
+        "  template <typename Coop>\n"
+        "  void flush(Coop) const {}\n"
+        "  uint64_t readSignal(ncclGinSignal_t) const { return 0ull; }\n"
+        "};\n"
     )
     (stub / "ATen" / "cuda" / "CUDADataType.h").write_text("#pragma once\n")
     (stub / "c10" / "cuda" / "CUDAGuard.h").write_text(
@@ -530,6 +579,8 @@ def test_cpp20_syntax():
             "inline void __syncwarp() {}\n"
             "inline void __threadfence_block() {}\n"
             "inline void __threadfence_system() {}\n"
+            "inline int atomicCAS_block(int* p, int cmp, int val) { int old = *p; if (old == cmp) *p = val; return old; }\n"
+            "inline int atomicExch_block(int* p, int val) { int old = *p; *p = val; return old; }\n"
             "template <typename T> inline T __shfl_xor_sync(uint32_t, T v, int) { return v; }\n"
             "inline size_t __cvta_generic_to_shared(const void* p) { return reinterpret_cast<size_t>(p); }\n"
         )
@@ -588,7 +639,8 @@ def test_cpp20_syntax():
                 "constexpr int kChunkBytes = 16384;\n"
                 "constexpr int kStages = 6;\n"
                 "constexpr bool kHasSend = true;\n"
-                "constexpr bool kHasRecv = true;\n",
+                "constexpr bool kHasRecv = true;\n"
+                "constexpr bool kUseGinInter = false;\n",
             ),
             (
                 "pp_tma_kernel.cuh",
@@ -597,7 +649,18 @@ def test_cpp20_syntax():
                 "constexpr int kChunkBytes = 16384;\n"
                 "constexpr int kStages = 10;\n"
                 "constexpr bool kHasSend = true;\n"
-                "constexpr bool kHasRecv = false;\n",
+                "constexpr bool kHasRecv = false;\n"
+                "constexpr bool kUseGinInter = true;\n",
+            ),
+            (
+                "pp_tma_kernel.cuh",
+                "constexpr int kNumLocalRanks = 8;\n"
+                "constexpr int kIntraRing = 4;\n"
+                "constexpr int kChunkBytes = 16384;\n"
+                "constexpr int kStages = 6;\n"
+                "constexpr bool kHasSend = true;\n"
+                "constexpr bool kHasRecv = true;\n"
+                "constexpr bool kUseGinInter = true;\n",
             ),
             (
                 "pp_thread_kernel.cuh",
@@ -606,7 +669,8 @@ def test_cpp20_syntax():
                 "constexpr bool kHasSend = true;\n"
                 "constexpr bool kHasRecv = true;\n"
                 "constexpr bool kAligned16 = true;\n"
-                "constexpr bool kUseF8 = true;\n",
+                "constexpr bool kUseF8 = true;\n"
+                "constexpr bool kUseGinInter = false;\n",
             ),
             (
                 "pp_thread_kernel.cuh",
@@ -615,7 +679,18 @@ def test_cpp20_syntax():
                 "constexpr bool kHasSend = false;\n"
                 "constexpr bool kHasRecv = true;\n"
                 "constexpr bool kAligned16 = false;\n"
-                "constexpr bool kUseF8 = false;\n",
+                "constexpr bool kUseF8 = false;\n"
+                "constexpr bool kUseGinInter = true;\n",
+            ),
+            (
+                "pp_thread_kernel.cuh",
+                "constexpr int kNumLocalRanks = 1;\n"
+                "constexpr int kIntraRing = 4;\n"
+                "constexpr bool kHasSend = true;\n"
+                "constexpr bool kHasRecv = true;\n"
+                "constexpr bool kAligned16 = false;\n"
+                "constexpr bool kUseF8 = false;\n"
+                "constexpr bool kUseGinInter = true;\n",
             ),
         ):
             src_txt = (PP_JIT_DIR / kernel_name).read_text(encoding="utf-8")
@@ -646,7 +721,44 @@ def test_cpp20_syntax():
                     f"Kernel header syntax check failed for {kernel_name}:\n{res.stderr}"
                 )
 
-    print(f"[PASS] C++20 syntax check ({Path(cxx).name}) passed for pp_sm.cpp, ppcomm.cpp, pp_ib_backend.cpp, bindings.cpp, and all PP .cuh kernels")
+        # Verify byte-for-byte ABI parity between host pp_sm.hpp and device pp_common.cuh
+        abi_tu = stub / "check_abi_parity.cpp"
+        abi_tu.write_text(
+            '#include <cstddef>\n'
+            '#include "cuda_kw_stub.hpp"\n'
+            '#include "collective/pp/pp_sm.hpp"\n'
+            '#include <pace_jit/pp/pp_common.cuh>\n'
+            'static_assert(sizeof(pace::PPBucketState) == sizeof(pace_jit::pp::PPBucketState));\n'
+            'static_assert(sizeof(pace::PPIntraOp) == sizeof(pace_jit::pp::PPIntraOp));\n'
+            'static_assert(sizeof(pace::PPIntraPeerBucket) == sizeof(pace_jit::pp::PPIntraPeerBucket));\n'
+            'static_assert(sizeof(pace::PPGinOp) == sizeof(pace_jit::pp::PPGinOp));\n'
+            'static_assert(sizeof(pace::PPGinPeerBucket) == sizeof(pace_jit::pp::PPGinPeerBucket));\n'
+            'static_assert(sizeof(pace::PPGinInlineOp) == sizeof(pace_jit::pp::PPGinInlineOp));\n'
+            'static_assert(sizeof(pace::PPBatchParams) == sizeof(pace_jit::pp::PPBatchParams));\n'
+            'static_assert(offsetof(pace::PPBatchParams, dev_comm) == offsetof(pace_jit::pp::PPBatchParams, dev_comm));\n'
+            'static_assert(offsetof(pace::PPBatchParams, gin_win) == offsetof(pace_jit::pp::PPBatchParams, gin_win));\n'
+            'static_assert(offsetof(pace::PPBatchParams, gin_seq_buf) == offsetof(pace_jit::pp::PPBatchParams, gin_seq_buf));\n'
+            'static_assert(offsetof(pace::PPBatchParams, inter_gin_sms) == offsetof(pace_jit::pp::PPBatchParams, inter_gin_sms));\n'
+            'static_assert(offsetof(pace::PPBatchParams, inline_gin_send) == offsetof(pace_jit::pp::PPBatchParams, inline_gin_send));\n'
+            'static_assert(offsetof(pace::PPBatchParams, use_inline_gin_recv) == offsetof(pace_jit::pp::PPBatchParams, use_inline_gin_recv));\n'
+        )
+        abi_res = subprocess.run(
+            [
+                cxx,
+                "-std=c++20",
+                "-fsyntax-only",
+                f"-I{stub}",
+                f"-I{stub / 'fake_jit'}",
+                f"-I{PACE_ROOT / 'csrc'}",
+                str(abi_tu),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if abi_res.returncode != 0:
+            raise AssertionError(f"Host/Device ABI parity check failed:\n{abi_res.stderr}")
+
+    print(f"[PASS] C++20 syntax & ABI parity check ({Path(cxx).name}) passed for pp_sm.cpp, ppcomm.cpp, pp_ib_backend.cpp, bindings.cpp, and all PP .cuh kernels (GIN=0 & GIN=1)")
 
 
 def test_python_api_and_configs():
@@ -713,20 +825,44 @@ def test_python_api_and_configs():
 
         # 0-SM defaults preserved
         c0_8 = PPComm.get_recommended_config(8, 16)
-        assert c0_8.num_sms == 0 and c0_8.slot_unroll == 128 and c0_8.nvl_ring_size == 4 and c0_8.kernel_backend == "auto"
+        assert c0_8.num_sms == 0 and c0_8.slot_unroll == 128 and c0_8.nvl_ring_size == 4 and c0_8.rdma_ring_size == 4 and c0_8.kernel_backend == "auto"
 
         c0_72 = PPComm.get_recommended_config(72, 144)
-        assert c0_72.num_sms == 0 and c0_72.slot_unroll == 64 and c0_72.nvl_ring_size == 4
+        assert c0_72.num_sms == 0 and c0_72.slot_unroll == 64 and c0_72.nvl_ring_size == 4 and c0_72.rdma_ring_size == 4
 
-        # SM defaults
+        # SM single-node defaults (NVL8, NVL16, NVL36, NVL72)
+        c_sn8 = PPComm.get_recommended_config(8, 8, num_sms=64, kernel_backend="tma")
+        assert (c_sn8.slot_unroll, c_sn8.nvl_ring_size, c_sn8.rdma_ring_size) == (512, 4, 4)
+
+        c_sn16 = PPComm.get_recommended_config(16, 16, num_sms=64, kernel_backend="tma")
+        assert (c_sn16.slot_unroll, c_sn16.nvl_ring_size, c_sn16.rdma_ring_size) == (512, 4, 4)
+
+        c_sn36 = PPComm.get_recommended_config(36, 36, num_sms=64, kernel_backend="tma")
+        assert (c_sn36.slot_unroll, c_sn36.nvl_ring_size, c_sn36.rdma_ring_size) == (256, 4, 4)
+
+        c_sn72 = PPComm.get_recommended_config(72, 72, num_sms=64, kernel_backend="tma")
+        assert (c_sn72.slot_unroll, c_sn72.nvl_ring_size, c_sn72.rdma_ring_size) == (128, 4, 4)
+
+        # SM multi-node defaults (Pure RDMA, Hybrid 2x4, Hybrid 2x8, Hybrid NVL72)
+        c_rdma = PPComm.get_recommended_config(1, 8, num_sms=64, kernel_backend="tma")
+        assert (c_rdma.slot_unroll, c_rdma.nvl_ring_size, c_rdma.rdma_ring_size) == (128, 4, 8)
+
         c_sm16 = PPComm.get_recommended_config(8, 16, num_sms=16, kernel_backend="tma")
-        assert c_sm16.num_sms == 16 and c_sm16.slot_unroll == 256 and c_sm16.kernel_backend == "tma"
+        assert c_sm16.num_sms == 16 and c_sm16.slot_unroll == 256 and c_sm16.nvl_ring_size == 4 and c_sm16.rdma_ring_size == 8 and c_sm16.kernel_backend == "tma"
 
         c_sm32_72 = PPComm.get_recommended_config(72, 144, num_sms=32, kernel_backend="auto")
-        assert c_sm32_72.num_sms == 32 and c_sm32_72.slot_unroll == 64 and c_sm32_72.nvl_ring_size == 4
+        assert c_sm32_72.num_sms == 32 and c_sm32_72.slot_unroll == 128 and c_sm32_72.nvl_ring_size == 4 and c_sm32_72.rdma_ring_size == 8
 
         c_sm_th = PPComm.get_recommended_config(4, 8, num_sms=8, kernel_backend="thread")
-        assert c_sm_th.num_sms == 8 and c_sm_th.kernel_backend == "thread" and c_sm_th.kernel_backend_code() == 2
+        assert c_sm_th.num_sms == 8 and c_sm_th.slot_unroll == 256 and c_sm_th.rdma_ring_size == 8 and c_sm_th.kernel_backend == "thread" and c_sm_th.kernel_backend_code() == 2
+
+        # min_buffer_bytes override with num_sms > 0
+        slot_unit = 16 * 1024
+        for nlr, nr in ((1, 8), (16, 16), (8, 16)):
+            for req in (1 << 20, 16 << 20, 64 << 20):
+                cfg_mb = PPComm.get_recommended_config(nlr, nr, min_buffer_bytes=req, num_sms=64)
+                assert cfg_mb.nvl_ring_size * cfg_mb.slot_unroll * slot_unit >= req
+                assert cfg_mb.rdma_ring_size * cfg_mb.slot_unroll * slot_unit >= req
 
         # Validation
         for bad in (-1, True, "4"):
@@ -1639,6 +1775,641 @@ def test_sim5_inter_sm_ib_handoff():
         print(run_res.stdout.strip())
 
 
+def dense_inter_peer_idx_py(peer_rank: int, target_rank: int, nvl: int) -> int:
+    target_dom = target_rank // nvl
+    peer_dom = peer_rank // nvl
+    return peer_rank if peer_dom < target_dom else (peer_rank - nvl)
+
+
+def inter_peer_world_rank_py(dense_idx: int, target_rank: int, nvl: int) -> int:
+    target_dom_base = (target_rank // nvl) * nvl
+    return dense_idx if dense_idx < target_dom_base else (dense_idx + nvl)
+
+
+def compute_inter_sm_slice_py(chunk_bytes: int, sm_id: int, inter_gin_sms: int) -> tuple[int, int]:
+    if chunk_bytes == 0 or sm_id < 0 or sm_id >= inter_gin_sms or inter_gin_sms <= 0:
+        return 0, 0
+    if chunk_bytes <= 4096 or inter_gin_sms == 1:
+        return (0, chunk_bytes) if sm_id == 0 else (0, 0)
+    total_u32 = ceil_div(chunk_bytes, 32)
+    u_start, u_end = get_work_range(total_u32, inter_gin_sms, sm_id)
+    out_off = min(u_start * 32, chunk_bytes)
+    byte_end = min(u_end * 32, chunk_bytes)
+    return out_off, byte_end - out_off
+
+
+def compute_pp_gin_layout_py(
+    num_sms: int, requested_gin_sms: int, num_inter_peers: int, slot_bytes: int
+) -> tuple[int, int]:
+    if num_sms <= 0 or num_inter_peers <= 0 or slot_bytes < 16384:
+        return 0, 0
+    cap_sms = min(num_sms, requested_gin_sms, 16) if requested_gin_sms > 0 else min(num_sms, 16)
+    max_by_slot = max(1, slot_bytes // 16384)
+    max_by_sig = 4096 // (2 * num_inter_peers)
+    if max_by_sig <= 0:
+        return 0, 0
+    inter_gin_sms = max(1, min(cap_sms, max_by_slot, max_by_sig))
+    inter_sub_slot = (slot_bytes // inter_gin_sms) & ~31
+    assert inter_sub_slot >= 16384
+    return inter_gin_sms, inter_sub_slot
+
+
+def test_sim6_gin_bijection_slices_and_layout():
+    # 1. dense_inter_peer_idx symmetry & GIN signal index matching
+    for world, nvl in ((4, 1), (8, 1), (8, 4), (16, 4), (16, 8)):
+        num_inter = world - nvl
+        for a in range(world):
+            seen_dense = set()
+            for b in range(world):
+                if (a // nvl) == (b // nvl):
+                    continue
+                dense_b_at_a = dense_inter_peer_idx_py(b, a, nvl)
+                my_dense_at_b = dense_inter_peer_idx_py(a, b, nvl)
+                dense_a_at_b = dense_inter_peer_idx_py(a, b, nvl)
+                my_dense_at_a = dense_inter_peer_idx_py(b, a, nvl)
+                assert 0 <= dense_b_at_a < num_inter
+                assert inter_peer_world_rank_py(dense_b_at_a, a, nvl) == b
+                assert my_dense_at_b == dense_a_at_b
+                assert dense_b_at_a == my_dense_at_a
+                seen_dense.add(dense_b_at_a)
+                for sm in range(16):
+                    a_remote_data_sig = (sm * num_inter + my_dense_at_b) * 2 + 0
+                    b_local_data_sig = (sm * num_inter + dense_a_at_b) * 2 + 0
+                    a_local_ack_sig = (sm * num_inter + dense_b_at_a) * 2 + 1
+                    b_remote_ack_sig = (sm * num_inter + my_dense_at_a) * 2 + 1
+                    assert a_remote_data_sig == b_local_data_sig
+                    assert a_local_ack_sig == b_remote_ack_sig
+            assert seen_dense == set(range(num_inter))
+
+    # 2. compute_inter_sm_slice exact byte coverage across tiny -> 256 MiB & inter_gin_sms in {1, 3, 4, 8, 16}
+    sizes = [1, 137, 4096, 4097, 65536, 2 * 1024 * 1024, 16 * 1024 * 1024, 256 * 1024 * 1024]
+    for inter_gin_sms in (1, 3, 4, 8, 16):
+        slot_bytes = 2 * 1024 * 1024
+        inter_sub_slot = (slot_bytes // inter_gin_sms) & ~31
+        gin_slot_bytes = inter_gin_sms * inter_sub_slot
+        for nbytes in sizes:
+            covered_total = 0
+            pos = 0
+            while pos < nbytes:
+                chunk = min(gin_slot_bytes, nbytes - pos)
+                cursor = 0
+                for sm in range(inter_gin_sms):
+                    off, ln = compute_inter_sm_slice_py(chunk, sm, inter_gin_sms)
+                    assert ln <= inter_sub_slot, f"slice {ln} > sub_slot {inter_sub_slot}"
+                    if ln > 0:
+                        assert off == cursor, f"gap/overlap at nbytes={nbytes}, sm={sm}: {off} != {cursor}"
+                        if chunk > 4096:
+                            assert (off % 32) == 0
+                            if (chunk % 16) == 0:
+                                assert (ln % 16) == 0
+                        cursor += ln
+                assert cursor == chunk
+                covered_total += chunk
+                pos += chunk
+            assert covered_total == nbytes
+
+    # 3. compute_pp_gin_layout bounds & signal-cap scaling / fallback
+    assert compute_pp_gin_layout_py(64, 0, 7, 2 * 1024 * 1024) == (16, 131072)
+    assert compute_pp_gin_layout_py(64, 8, 7, 2 * 1024 * 1024) == (8, 262144)
+    assert compute_pp_gin_layout_py(64, 32, 8, 4 * 1024 * 1024) == (16, 262144)  # capped to 16
+    assert compute_pp_gin_layout_py(64, 0, 56, 4 * 1024 * 1024) == (16, 262144)  # 1792 <= 4096
+    # Large cluster signal budget scaling: num_inter_peers=256 -> max_by_sig=8
+    g_sms, g_sub = compute_pp_gin_layout_py(64, 0, 256, 4 * 1024 * 1024)
+    assert g_sms == 8 and 2 * 256 * g_sms <= 4096 and g_sub >= 16384 and (g_sub % 32) == 0
+    # Huge cluster fallback: num_inter_peers=2049 -> max_by_sig=0 -> fallback to IB verbs
+    assert compute_pp_gin_layout_py(64, 0, 2049, 4 * 1024 * 1024) == (0, 0)
+    # Small slot_bytes capping SMs so sub_slot >= 16 KiB
+    assert compute_pp_gin_layout_py(64, 0, 7, 64 * 1024) == (4, 16384)
+
+    print("[PASS] Sim 6: GIN bijection symmetry, compute_inter_sm_slice coverage (1 B..256 MiB), and compute_pp_gin_layout bounds verified")
+
+
+class SimGinHybridCluster:
+    """Faithful step-level simulator of PPComm SM mixed Intra-NVLink + One-Sided GIN RDMA."""
+
+    def __init__(
+        self,
+        num_ranks: int,
+        nvl: int,
+        intra_ring: int,
+        inter_ring: int,
+        slot_bytes: int,
+        num_sms: int,
+        requested_gin_sms: int = 0,
+    ):
+        self.num_ranks = num_ranks
+        self.nvl = nvl
+        self.num_inter = num_ranks - nvl
+        self.intra_ring = intra_ring
+        self.inter_ring = inter_ring
+        self.send_ring_depth = max(inter_ring * 2, 16)
+        self.slot_bytes = slot_bytes
+        self.num_sms = num_sms
+        self.intra_active_sms, self.sub_slot_bytes, _ = compute_pp_sm_layout_py(num_sms, nvl, slot_bytes)
+        self.inter_gin_sms, self.inter_sub_slot_bytes = compute_pp_gin_layout_py(
+            num_sms, requested_gin_sms, self.num_inter, slot_bytes
+        )
+        self.gin_slot_bytes = self.inter_gin_sms * self.inter_sub_slot_bytes
+
+        # Intra rings & signals (per domain)
+        self.intra_ring_buf = [
+            [
+                [[bytearray(self.sub_slot_bytes) for _ in range(self.intra_active_sms)]
+                 for _ in range(intra_ring)]
+                for _ in range(nvl)
+            ]
+            for _ in range(num_ranks)
+        ]
+        self.intra_data_ready = [[[0] * self.intra_active_sms for _ in range(nvl)] for _ in range(num_ranks)]
+        self.intra_slot_ack = [[[0] * self.intra_active_sms for _ in range(nvl)] for _ in range(num_ranks)]
+        self.intra_send_seq = [[[0] * self.intra_active_sms for _ in range(nvl)] for _ in range(num_ranks)]
+        self.intra_recv_seq = [[[0] * self.intra_active_sms for _ in range(nvl)] for _ in range(num_ranks)]
+
+        # GIN symmetric buffers & signals:
+        #   inter_recv[rank][dense_src][slot][sm]
+        #   inter_send[rank][local_slot][sm]
+        self.inter_recv = [
+            [
+                [[bytearray(self.inter_sub_slot_bytes) for _ in range(self.inter_gin_sms)]
+                 for _ in range(inter_ring)]
+                for _ in range(self.num_inter)
+            ]
+            for _ in range(num_ranks)
+        ]
+        self.inter_send = [
+            [[bytearray(self.inter_sub_slot_bytes) for _ in range(self.inter_gin_sms)]
+             for _ in range(self.send_ring_depth)]
+            for _ in range(num_ranks)
+        ]
+        # Track in-flight NIC reads per (rank, sm, local_slot) to verify flush safety!
+        self.send_slot_in_flight = [
+            [[False] * self.send_ring_depth for _ in range(self.inter_gin_sms)]
+            for _ in range(num_ranks)
+        ]
+        self.flush_count = [[0] * self.inter_gin_sms for _ in range(num_ranks)]
+
+        # GIN signals: gin_sigs[rank][sig_id]
+        n_sigs = 2 * self.num_inter * self.inter_gin_sms
+        self.gin_sigs = [[0] * n_sigs for _ in range(num_ranks)]
+        # Persisted per-(sm, dense_peer) seqs in gin_seq_buf
+        self.gin_send_seq = [[[0] * self.num_inter for _ in range(self.inter_gin_sms)] for _ in range(num_ranks)]
+        self.gin_recv_seq = [[[0] * self.num_inter for _ in range(self.inter_gin_sms)] for _ in range(num_ranks)]
+
+    def _is_p2p(self, a: int, b: int) -> bool:
+        return (a // self.nvl) == (b // self.nvl)
+
+    def _gin_data_sig(self, sm: int, dense_peer: int) -> int:
+        return (sm * self.num_inter + dense_peer) * 2 + 0
+
+    def _gin_ack_sig(self, sm: int, dense_peer: int) -> int:
+        return (sm * self.num_inter + dense_peer) * 2 + 1
+
+    def _find_next_gin_slot(self, op_list, start_op: int, start_slot: int, sm: int) -> tuple[int, int]:
+        op_idx = start_op
+        slot_idx = start_slot
+        while op_idx < len(op_list):
+            nbytes = len(op_list[op_idx])
+            slot_off = slot_idx * self.gin_slot_bytes
+            if slot_off >= nbytes:
+                op_idx += 1
+                slot_idx = 0
+                continue
+            chunk = min(self.gin_slot_bytes, nbytes - slot_off)
+            _, ln = compute_inter_sm_slice_py(chunk, sm, self.inter_gin_sms)
+            if ln > 0:
+                return op_idx, slot_idx
+            op_idx += 1
+            slot_idx = 0
+        return len(op_list), 0
+
+    def _make_send_gen(self, rank: int, sm: int, send_ops):
+        my_local = rank % self.nvl
+        dom_base = (rank // self.nvl) * self.nvl
+
+        intra_by_peer = collections.defaultdict(list)
+        gin_by_peer = collections.defaultdict(list)
+        for peer, buf in send_ops:
+            if len(buf) == 0:
+                continue
+            if self._is_p2p(rank, peer):
+                intra_by_peer[peer % self.nvl].append(buf)
+            else:
+                gin_by_peer[dense_inter_peer_idx_py(peer, rank, self.nvl)].append((peer, buf))
+
+        intra_buckets = [(p, intra_by_peer[p]) for p in sorted(intra_by_peer)] if sm < self.intra_active_sms else []
+        gin_buckets = [
+            (dp, gin_by_peer[dp][0][0], [b for _, b in gin_by_peer[dp]])
+            for dp in sorted(gin_by_peer)
+        ] if sm < self.inter_gin_sms else []
+
+        intra_state = []
+        intra_active = 0
+        for p, ops in intra_buckets:
+            fo = 0
+            while fo < len(ops) and compute_sm_byte_range(len(ops[fo]), self.intra_active_sms, sm)[1] == 0:
+                fo += 1
+            intra_state.append([self.intra_send_seq[rank][p][sm], fo, 0])
+            if fo < len(ops):
+                intra_active += 1
+
+        gin_state = []
+        gin_active = 0
+        for dp, _pw, ops in gin_buckets:
+            fo, fs = self._find_next_gin_slot(ops, 0, 0, sm)
+            gin_state.append([self.gin_send_seq[rank][sm][dp], fo, fs])
+            if fo < len(ops):
+                gin_active += 1
+
+        intra_cursor = sm % len(intra_buckets) if intra_buckets else 0
+        gin_cursor = sm % len(gin_buckets) if gin_buckets else 0
+        prefer_inter = gin_active > 0
+        local_ticket = 0
+        gin_unflushed = 0
+
+        while intra_active > 0 or gin_active > 0:
+            did = False
+            if intra_active > 0 and (not prefer_inter or gin_active == 0):
+                for step in range(len(intra_buckets)):
+                    b = (intra_cursor + step) % len(intra_buckets)
+                    p, ops = intra_buckets[b]
+                    seq, oi, ci = intra_state[b]
+                    if oi >= len(ops):
+                        continue
+                    nxt_seq = seq + 1
+                    if nxt_seq > self.intra_ring and self.intra_slot_ack[rank][p][sm] < nxt_seq - self.intra_ring:
+                        continue
+                    buf = ops[oi]
+                    bs, sb = compute_sm_byte_range(len(buf), self.intra_active_sms, sm)
+                    coff = ci * self.sub_slot_bytes
+                    clen = min(self.sub_slot_bytes, sb - coff)
+                    slot = (nxt_seq - 1) % self.intra_ring
+                    peer_world = dom_base + p
+                    self.intra_ring_buf[peer_world][my_local][slot][sm][:clen] = buf[bs + coff : bs + coff + clen]
+                    self.intra_data_ready[peer_world][my_local][sm] = nxt_seq
+                    intra_state[b][0] = nxt_seq
+                    if coff + clen < sb:
+                        intra_state[b][2] = ci + 1
+                    else:
+                        no = oi + 1
+                        while no < len(ops) and compute_sm_byte_range(len(ops[no]), self.intra_active_sms, sm)[1] == 0:
+                            no += 1
+                        intra_state[b][1] = no
+                        intra_state[b][2] = 0
+                        if no >= len(ops):
+                            self.intra_send_seq[rank][p][sm] = nxt_seq
+                            intra_active -= 1
+                    intra_cursor = (b + 1) % len(intra_buckets)
+                    prefer_inter = gin_active > 0
+                    did = True
+                    yield True
+                    break
+
+            if not did and gin_active > 0:
+                for step in range(len(gin_buckets)):
+                    b = (gin_cursor + step) % len(gin_buckets)
+                    dp, peer_world, ops = gin_buckets[b]
+                    seq, oi, si = gin_state[b]
+                    if oi >= len(ops):
+                        continue
+                    nxt_seq = seq + 1
+                    ack_sig = self._gin_ack_sig(sm, dp)
+                    if nxt_seq > self.inter_ring and self.gin_sigs[rank][ack_sig] < nxt_seq - self.inter_ring:
+                        continue
+                    if gin_unflushed >= self.send_ring_depth:
+                        for s_idx in range(self.send_ring_depth):
+                            self.send_slot_in_flight[rank][sm][s_idx] = False
+                        self.flush_count[rank][sm] += 1
+                        gin_unflushed = 0
+                    buf = ops[oi]
+                    slot_off = si * self.gin_slot_bytes
+                    chunk = min(self.gin_slot_bytes, len(buf) - slot_off)
+                    s_off, s_len = compute_inter_sm_slice_py(chunk, sm, self.inter_gin_sms)
+                    local_slot = local_ticket % self.send_ring_depth
+                    local_ticket += 1
+                    assert not self.send_slot_in_flight[rank][sm][local_slot], (
+                        f"Overwriting unflushed local_slot={local_slot} on rank={rank} sm={sm}!"
+                    )
+                    # Stage into local inter_send, then gin.put into peer's inter_recv + inc remote data_sig
+                    self.inter_send[rank][local_slot][sm][:s_len] = buf[slot_off + s_off : slot_off + s_off + s_len]
+                    self.send_slot_in_flight[rank][sm][local_slot] = True
+                    remote_slot = (nxt_seq - 1) % self.inter_ring
+                    my_dense_at_peer = dense_inter_peer_idx_py(rank, peer_world, self.nvl)
+                    self.inter_recv[peer_world][my_dense_at_peer][remote_slot][sm][:s_len] = (
+                        self.inter_send[rank][local_slot][sm][:s_len]
+                    )
+                    data_sig = self._gin_data_sig(sm, my_dense_at_peer)
+                    self.gin_sigs[peer_world][data_sig] += 1
+                    gin_unflushed += 1
+
+                    gin_state[b][0] = nxt_seq
+                    no = oi
+                    ns = si + 1
+                    if slot_off + chunk >= len(buf):
+                        no = oi + 1
+                        ns = 0
+                    no, ns = self._find_next_gin_slot(ops, no, ns, sm)
+                    gin_state[b][1] = no
+                    gin_state[b][2] = ns
+                    if no >= len(ops):
+                        self.gin_send_seq[rank][sm][dp] = nxt_seq
+                        gin_active -= 1
+                    gin_cursor = (b + 1) % len(gin_buckets)
+                    prefer_inter = False
+                    did = True
+                    yield True
+                    break
+
+            if not did:
+                prefer_inter = not prefer_inter
+                yield False
+
+        # Kernel exit flush
+        if gin_unflushed > 0:
+            for s_idx in range(self.send_ring_depth):
+                self.send_slot_in_flight[rank][sm][s_idx] = False
+            self.flush_count[rank][sm] += 1
+
+    def _make_recv_gen(self, rank: int, sm: int, recv_ops):
+        my_local = rank % self.nvl
+        dom_base = (rank // self.nvl) * self.nvl
+
+        intra_by_peer = collections.defaultdict(list)
+        gin_by_peer = collections.defaultdict(list)
+        for peer, buf in recv_ops:
+            if len(buf) == 0:
+                continue
+            if self._is_p2p(rank, peer):
+                intra_by_peer[peer % self.nvl].append(buf)
+            else:
+                gin_by_peer[dense_inter_peer_idx_py(peer, rank, self.nvl)].append((peer, buf))
+
+        intra_buckets = [(p, intra_by_peer[p]) for p in sorted(intra_by_peer)] if sm < self.intra_active_sms else []
+        gin_buckets = [
+            (dp, gin_by_peer[dp][0][0], [b for _, b in gin_by_peer[dp]])
+            for dp in sorted(gin_by_peer)
+        ] if sm < self.inter_gin_sms else []
+
+        intra_state = []
+        intra_active = 0
+        for p, ops in intra_buckets:
+            fo = 0
+            while fo < len(ops) and compute_sm_byte_range(len(ops[fo]), self.intra_active_sms, sm)[1] == 0:
+                fo += 1
+            intra_state.append([self.intra_recv_seq[rank][p][sm], fo, 0])
+            if fo < len(ops):
+                intra_active += 1
+
+        gin_state = []
+        gin_active = 0
+        for dp, _pw, ops in gin_buckets:
+            fo, fs = self._find_next_gin_slot(ops, 0, 0, sm)
+            gin_state.append([self.gin_recv_seq[rank][sm][dp], fo, fs])
+            if fo < len(ops):
+                gin_active += 1
+
+        intra_cursor = sm % len(intra_buckets) if intra_buckets else 0
+        gin_cursor = sm % len(gin_buckets) if gin_buckets else 0
+        prefer_inter = gin_active > 0
+
+        while intra_active > 0 or gin_active > 0:
+            did = False
+            if intra_active > 0 and (not prefer_inter or gin_active == 0):
+                for step in range(len(intra_buckets)):
+                    b = (intra_cursor + step) % len(intra_buckets)
+                    p, ops = intra_buckets[b]
+                    seq, oi, ci = intra_state[b]
+                    if oi >= len(ops):
+                        continue
+                    nxt_seq = seq + 1
+                    if self.intra_data_ready[rank][p][sm] < nxt_seq:
+                        continue
+                    buf = ops[oi]
+                    bs, sb = compute_sm_byte_range(len(buf), self.intra_active_sms, sm)
+                    coff = ci * self.sub_slot_bytes
+                    clen = min(self.sub_slot_bytes, sb - coff)
+                    slot = (nxt_seq - 1) % self.intra_ring
+                    buf[bs + coff : bs + coff + clen] = self.intra_ring_buf[rank][p][slot][sm][:clen]
+                    peer_world = dom_base + p
+                    self.intra_slot_ack[peer_world][my_local][sm] = nxt_seq
+                    intra_state[b][0] = nxt_seq
+                    if coff + clen < sb:
+                        intra_state[b][2] = ci + 1
+                    else:
+                        no = oi + 1
+                        while no < len(ops) and compute_sm_byte_range(len(ops[no]), self.intra_active_sms, sm)[1] == 0:
+                            no += 1
+                        intra_state[b][1] = no
+                        intra_state[b][2] = 0
+                        if no >= len(ops):
+                            self.intra_recv_seq[rank][p][sm] = nxt_seq
+                            intra_active -= 1
+                    intra_cursor = (b + 1) % len(intra_buckets)
+                    prefer_inter = gin_active > 0
+                    did = True
+                    yield True
+                    break
+
+            if not did and gin_active > 0:
+                for step in range(len(gin_buckets)):
+                    b = (gin_cursor + step) % len(gin_buckets)
+                    dp, peer_world, ops = gin_buckets[b]
+                    seq, oi, si = gin_state[b]
+                    if oi >= len(ops):
+                        continue
+                    nxt_seq = seq + 1
+                    data_sig = self._gin_data_sig(sm, dp)
+                    if self.gin_sigs[rank][data_sig] < nxt_seq:
+                        continue
+                    buf = ops[oi]
+                    slot_off = si * self.gin_slot_bytes
+                    chunk = min(self.gin_slot_bytes, len(buf) - slot_off)
+                    s_off, s_len = compute_inter_sm_slice_py(chunk, sm, self.inter_gin_sms)
+                    remote_slot = (nxt_seq - 1) % self.inter_ring
+                    buf[slot_off + s_off : slot_off + s_off + s_len] = (
+                        self.inter_recv[rank][dp][remote_slot][sm][:s_len]
+                    )
+                    my_dense_at_peer = dense_inter_peer_idx_py(rank, peer_world, self.nvl)
+                    ack_sig = self._gin_ack_sig(sm, my_dense_at_peer)
+                    self.gin_sigs[peer_world][ack_sig] += 1
+
+                    gin_state[b][0] = nxt_seq
+                    no = oi
+                    ns = si + 1
+                    if slot_off + chunk >= len(buf):
+                        no = oi + 1
+                        ns = 0
+                    no, ns = self._find_next_gin_slot(ops, no, ns, sm)
+                    gin_state[b][1] = no
+                    gin_state[b][2] = ns
+                    if no >= len(ops):
+                        self.gin_recv_seq[rank][sm][dp] = nxt_seq
+                        gin_active -= 1
+                    gin_cursor = (b + 1) % len(gin_buckets)
+                    prefer_inter = False
+                    did = True
+                    yield True
+                    break
+
+            if not did:
+                prefer_inter = not prefer_inter
+                yield False
+
+    def run_batch(self, per_rank_sends: dict[int, list], per_rank_recvs: dict[int, list], seed: int = 0):
+        rng = random.Random(seed)
+        gens = []
+        active_ranks = sorted(set(per_rank_sends) | set(per_rank_recvs))
+        for r in active_ranks:
+            s_ops = per_rank_sends.get(r, [])
+            r_ops = per_rank_recvs.get(r, [])
+            grid_sms = max(self.intra_active_sms, self.inter_gin_sms)
+            for sm in range(grid_sms):
+                if s_ops:
+                    gens.append(self._make_send_gen(r, sm, s_ops))
+                if r_ops:
+                    gens.append(self._make_recv_gen(r, sm, r_ops))
+        stalled = 0
+        while gens:
+            rng.shuffle(gens)
+            progressed_any = False
+            next_gens = []
+            for g in gens:
+                try:
+                    progressed = next(g)
+                    if progressed:
+                        progressed_any = True
+                    next_gens.append(g)
+                except StopIteration:
+                    progressed_any = True
+            gens = next_gens
+            if gens and not progressed_any:
+                stalled += 1
+                if stalled > 8:
+                    raise AssertionError("Deadlock detected in SimGinHybridCluster!")
+            else:
+                stalled = 0
+
+
+def test_sim7_gin_onesided_seq_and_flush():
+    for num_ranks, nvl, inter_ring, gin_sms in ((8, 1, 4, 8), (8, 4, 4, 4), (16, 8, 8, 16)):
+        slot_bytes = 256 * 1024  # 256 KiB slot (>= 16 KiB * 16 SMs)
+        sim = SimGinHybridCluster(
+            num_ranks=num_ranks,
+            nvl=nvl,
+            intra_ring=4,
+            inter_ring=inter_ring,
+            slot_bytes=slot_bytes,
+            num_sms=16,
+            requested_gin_sms=gin_sms,
+        )
+        dst = nvl  # cross-domain peer of rank 0
+
+        # 1. True one-sided send up to full inter_ring capacity completes & zeroes src BEFORE recv!
+        os_bytes = inter_ring * sim.gin_slot_bytes
+        os_src = bytearray((i * 37 + 11) & 0xFF for i in range(os_bytes))
+        os_expected = bytes(os_src)
+        sim.run_batch({0: [(dst, os_src)]}, {}, seed=10)
+        # All local send slots must be flushed upon kernel exit
+        for sm in range(sim.inter_gin_sms):
+            assert not any(sim.send_slot_in_flight[0][sm])
+            assert sim.flush_count[0][sm] >= 1
+        # Zero src buffer before receiver starts
+        for i in range(len(os_src)):
+            os_src[i] = 0
+        os_dst = bytearray(os_bytes)
+        sim.run_batch({}, {dst: [(0, os_dst)]}, seed=11)
+        assert bytes(os_dst) == os_expected
+
+        # 2. Sequence continuity across mixed tiny (SM0-only) + large + oversized (> send_ring_depth) ops
+        mixed_sizes = [
+            1,
+            137,
+            4096,
+            4097,
+            sim.gin_slot_bytes * 2 + 137,  # all SMs on slots 0..1, SM0-only on 137 B tail!
+            sim.gin_slot_bytes * (sim.send_ring_depth + 5) + 4112,  # forces mid-loop gin.flush()!
+        ]
+        for idx, sz in enumerate(mixed_sizes):
+            src_buf = bytearray((i * 19 + idx * 7 + 3) & 0xFF for i in range(sz))
+            dst_buf = bytearray(sz)
+            flushes_before = sim.flush_count[0][0]
+            sim.run_batch({0: [(dst, src_buf)]}, {dst: [(0, dst_buf)]}, seed=100 + idx)
+            assert dst_buf == src_buf, f"Mismatch for sz={sz} on (nr={num_ranks}, nvl={nvl})"
+            assert not any(sim.send_slot_in_flight[0][0])
+            if sz > sim.send_ring_depth * sim.gin_slot_bytes:
+                # Must have triggered at least 1 mid-loop flush + 1 exit flush
+                assert sim.flush_count[0][0] - flushes_before >= 2
+
+    print("[PASS] Sim 7: GIN one-sided send, mixed tiny/large sequence lockstep, and send_ring_depth flush cadence verified")
+
+
+def test_sim8_gin_multipeer_mixed_deadlock_free():
+    # 1. Pure RDMA (8 ranks, Nlr=1) bidirectional 1F1B oversized streaming (12 slots > inter_ring=4)
+    sim_rdma = SimGinHybridCluster(
+        num_ranks=8, nvl=1, intra_ring=4, inter_ring=4, slot_bytes=128 * 1024, num_sms=8, requested_gin_sms=8
+    )
+    nbytes = sim_rdma.gin_slot_bytes * 12 + 333
+    sends, recvs, expected = {}, {}, {}
+    for r in range(8):
+        nxt = (r + 1) % 8
+        prv = (r - 1) % 8
+        sf = bytearray((r * 13 + i * 7 + 1) & 0xFF for i in range(nbytes))
+        sb = bytearray((r * 29 + i * 5 + 3) & 0xFF for i in range(nbytes))
+        rf = bytearray(nbytes)
+        rb = bytearray(nbytes)
+        sends[r] = [(nxt, sf), (prv, sb)]
+        recvs[r] = [(prv, rf), (nxt, rb)]
+        expected[(nxt, r, "f")] = (rf, sf)
+        expected[(prv, r, "b")] = (rb, sb)
+    sim_rdma.run_batch(sends, recvs, seed=2026)
+    for r in range(8):
+        nxt = (r + 1) % 8
+        prv = (r - 1) % 8
+        assert recvs[r][0][1] == sends[prv][0][1]
+        assert recvs[r][1][1] == sends[nxt][1][1]
+
+    # 2. Mixed Intra NVLink + Cross-Rail Inter GIN RDMA on 2x4 IB (world=8, Nlr=4)
+    #    1F1B crosses domains at rank 3 <-> rank 4 and rank 7 <-> rank 0 while running intra NVLink!
+    sim_2x4 = SimGinHybridCluster(
+        num_ranks=8, nvl=4, intra_ring=2, inter_ring=3, slot_bytes=128 * 1024, num_sms=8, requested_gin_sms=4
+    )
+    nbytes_2x4 = sim_2x4.gin_slot_bytes * 7 + 137
+    sends2, recvs2 = {}, {}
+    for r in range(8):
+        nxt = (r + 1) % 8
+        prv = (r - 1) % 8
+        sf = bytearray((r * 41 + i * 3 + 9) & 0xFF for i in range(nbytes_2x4))
+        sb = bytearray((r * 59 + i * 11 + 2) & 0xFF for i in range(nbytes_2x4))
+        rf = bytearray(nbytes_2x4)
+        rb = bytearray(nbytes_2x4)
+        sends2[r] = [(nxt, sf), (prv, sb)]
+        recvs2[r] = [(prv, rf), (nxt, rb)]
+    sim_2x4.run_batch(sends2, recvs2, seed=3033)
+    for r in range(8):
+        nxt = (r + 1) % 8
+        prv = (r - 1) % 8
+        assert recvs2[r][0][1] == sends2[prv][0][1]
+        assert recvs2[r][1][1] == sends2[nxt][1][1]
+
+    # 3. Full All-to-All mixed intra + inter (4x4 2x8 MNNVL+IB subset: world=8, Nlr=4 -> every rank sends & recvs all 7 peers!)
+    sends3, recvs3 = {}, {}
+    a2a_bytes = sim_2x4.gin_slot_bytes * 4 + 65
+    for r in range(8):
+        sends3[r] = []
+        recvs3[r] = []
+        for p in range(8):
+            if p == r:
+                continue
+            sends3[r].append((p, bytearray((r * 73 + p * 17 + i) & 0xFF for i in range(a2a_bytes))))
+            recvs3[r].append((p, bytearray(a2a_bytes)))
+    sim_2x4.run_batch(sends3, recvs3, seed=4044)
+    send_map = {(r, p): buf for r in range(8) for p, buf in sends3[r]}
+    for r in range(8):
+        for p, buf in recvs3[r]:
+            assert buf == send_map[(p, r)]
+
+    print("[PASS] Sim 8: Multi-peer GIN 1F1B (p2p=1), cross-rail mixed intra+inter (2x4), and full all-to-all deadlock-freedom verified")
+
+
 def main():
     test_static_and_deepjit_rules()
     test_cpp20_syntax()
@@ -1648,7 +2419,10 @@ def main():
     test_sim3_adversarial_cycle_and_nvl72_reshard()
     test_sim4_layout_and_signal_bounds()
     test_sim5_inter_sm_ib_handoff()
-    print("\nALL PPCOMM SM (TMA & THREADCOPY) HOST TESTS PASSED!")
+    test_sim6_gin_bijection_slices_and_layout()
+    test_sim7_gin_onesided_seq_and_flush()
+    test_sim8_gin_multipeer_mixed_deadlock_free()
+    print("\nALL PPCOMM SM (TMA, THREADCOPY & GIN RDMA) HOST TESTS PASSED!")
 
 
 if __name__ == "__main__":

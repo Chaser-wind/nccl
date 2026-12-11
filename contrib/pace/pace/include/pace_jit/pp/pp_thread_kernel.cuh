@@ -144,20 +144,34 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                                     : static_cast<int>(threadIdx.x % kThreadGroupSize);
 
     __shared__ void* s_p2p[kNumLocalRanks];
-    __shared__ IntraBucketState s_send_state[kHasSend ? kNumLocalRanks : 1];
-    __shared__ IntraBucketState s_recv_state[kHasRecv ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_send_state[kHasSend ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_recv_state[kHasRecv ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_gin_send_state[(kUseGinInter && kHasSend) ? kMaxSmemGinBuckets : 1];
+    __shared__ PPBucketState s_gin_recv_state[(kUseGinInter && kHasRecv) ? kMaxSmemGinBuckets : 1];
+    __shared__ int s_gin_lock;
     __shared__ PPWorkItem s_cur[kNumDirs];
 
     for (int i = static_cast<int>(threadIdx.x); i < kNumLocalRanks; i += static_cast<int>(blockDim.x)) {
         s_p2p[i] = reinterpret_cast<void**>(params.signal_buffer)[i];
     }
+    if (threadIdx.x == 0) {
+        s_gin_lock = 0;
+    }
     __syncthreads();
 
     if constexpr (kHasSend) {
         if (dir == kSendDir) {
-            PPSendScheduler<kNumLocalRanks, kIntraRing> sched;
+            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
+            uint32_t gin_unflushed = 0u;
             if (wg_tid == 0) {
-                sched.init(params, s_p2p, s_send_state, my_local, sm_id);
+                PPBucketState* gin_send_state = s_gin_send_state;
+                if constexpr (kUseGinInter) {
+                    if (params.num_gin_send_buckets > kMaxSmemGinBuckets && sm_id < params.inter_gin_sms) {
+                        gin_send_state = params.gin_send_state_gmem +
+                            static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_send_buckets);
+                    }
+                }
+                sched.init(params, s_p2p, s_send_state, gin_send_state, my_local, sm_id);
             }
             while (true) {
                 if (wg_tid == 0) {
@@ -165,11 +179,29 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                     if (!sched.next_task(item)) {
                         item.flags = kTaskSentinel;
                     }
+                    if constexpr (kUseGinInter) {
+                        if ((item.flags & kTaskGinSend) != 0u &&
+                            gin_unflushed >= static_cast<uint32_t>(params.send_ring_depth)) {
+                            ncclGin gin{params.dev_comm, sm_id};
+                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
+                            gin.flush(ncclCoopThread());
+                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
+                            gin_unflushed = 0u;
+                        }
+                    }
                     s_cur[kSendDir] = item;
                 }
                 pp_wg_sync<1, kSingleGroup>();
                 const PPWorkItem task = s_cur[kSendDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
+                    if constexpr (kUseGinInter) {
+                        if (wg_tid == 0 && gin_unflushed > 0u) {
+                            ncclGin gin{params.dev_comm, sm_id};
+                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
+                            gin.flush(ncclCoopThread());
+                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
+                        }
+                    }
                     break;
                 }
                 pp_group_copy<kAligned16, kUseF8>(
@@ -178,11 +210,28 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                     task.nbytes, wg_tid, kThreadGroupSize);
                 // Always fence peer/HBM writes at system scope before wg_tid 0
                 // signals data_ready (required for multi-tray MNNVL NVSwitch
-                // ordering as well as mapped-host IB flags).
+                // ordering, GIN RDMA puts, and mapped-host IB flags).
                 __threadfence_system();
                 pp_wg_sync<1, kSingleGroup>();
                 if (wg_tid == 0) {
-                    pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                    if constexpr (kUseGinInter) {
+                        if ((task.flags & kTaskGinSend) != 0u) {
+                            ncclGin gin{params.dev_comm, sm_id};
+                            ncclTeam world = ncclTeamWorld(params.dev_comm);
+                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
+                            gin.put(world, static_cast<int>(task.num_stripes),
+                                    params.gin_win, static_cast<size_t>(task.sig_addr),
+                                    params.gin_win, static_cast<size_t>(task.sig_val),
+                                    static_cast<size_t>(task.nbytes),
+                                    ncclGin_SignalInc{task.gin_sig_idx});
+                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
+                            ++gin_unflushed;
+                        } else {
+                            pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                        }
+                    } else {
+                        pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                    }
                 }
             }
             return;
@@ -191,9 +240,16 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
 
     if constexpr (kHasRecv) {
         if (dir == kRecvDir) {
-            PPRecvScheduler<kNumLocalRanks, kIntraRing> sched;
+            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
             if (wg_tid == 0) {
-                sched.init(params, s_p2p, s_recv_state, my_local, sm_id);
+                PPBucketState* gin_recv_state = s_gin_recv_state;
+                if constexpr (kUseGinInter) {
+                    if (params.num_gin_recv_buckets > kMaxSmemGinBuckets && sm_id < params.inter_gin_sms) {
+                        gin_recv_state = params.gin_recv_state_gmem +
+                            static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_recv_buckets);
+                    }
+                }
+                sched.init(params, s_p2p, s_recv_state, gin_recv_state, my_local, sm_id);
             }
             while (true) {
                 if (wg_tid == 0) {
@@ -217,7 +273,20 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 }
                 pp_wg_sync<2, kSingleGroup>();
                 if (wg_tid == 0) {
-                    pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                    if constexpr (kUseGinInter) {
+                        if ((task.flags & kTaskGinRecv) != 0u) {
+                            ncclGin gin{params.dev_comm, sm_id};
+                            ncclTeam world = ncclTeamWorld(params.dev_comm);
+                            if constexpr (kHasSend) pp_gin_lock(&s_gin_lock);
+                            gin.signal(world, static_cast<int>(task.num_stripes),
+                                       ncclGin_SignalInc{task.gin_sig_idx});
+                            if constexpr (kHasSend) pp_gin_unlock(&s_gin_lock);
+                        } else {
+                            pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                        }
+                    } else {
+                        pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+                    }
                 }
             }
             return;

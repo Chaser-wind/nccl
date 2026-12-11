@@ -40,7 +40,7 @@ struct alignas(16) PPTmaStoreTask {
     uint32_t nbytes;
     uint32_t flags;
     uint32_t num_stripes;
-    uint32_t _pad;
+    uint32_t gin_sig_idx;
 };
 
 struct alignas(16) PPTmaTaskQueue {
@@ -72,18 +72,33 @@ __device__ __forceinline__ PPTmaStoreTask tma_queue_pop(
     return task;
 }
 
-template <int kStages, int kChunkBytes, bool kIsRecv>
+template <int kStages, int kChunkBytes, bool kIsRecv, bool kUseGinInter, bool kHasOtherDir>
 __device__ __forceinline__ void run_tma_store_loop(
     PPTmaTaskQueue& q,
     pace_jit::TmaRingMeta<kStages>& meta,
-    const uint8_t* ring_buf)
+    const uint8_t* ring_buf,
+    const PPBatchParams& params,
+    int sm_id,
+    int* s_gin_lock)
 {
+    constexpr int kStoreDepth = (kStages >= 4) ? ((kStages - 1 < 4) ? (kStages - 1) : 4) : 1;
     uint32_t local_tail = 0u;
     uint32_t store_iter = 0u;
+    uint32_t gin_unflushed = 0u;
     while (true) {
         const PPTmaStoreTask task = tma_queue_pop(q, local_tail);
         if ((task.flags & kTaskSentinel) != 0u) {
             break;
+        }
+        if constexpr (!kIsRecv && kUseGinInter) {
+            if ((task.flags & kTaskGinSend) != 0u &&
+                gin_unflushed >= static_cast<uint32_t>(params.send_ring_depth)) {
+                ncclGin gin{params.dev_comm, sm_id};
+                if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
+                gin.flush(ncclCoopThread());
+                if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
+                gin_unflushed = 0u;
+            }
         }
         uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(task.dst_addr);
         const uint32_t num_chunks = ceil_div<uint32_t>(task.nbytes, static_cast<uint32_t>(kChunkBytes));
@@ -95,17 +110,28 @@ __device__ __forceinline__ void run_tma_store_loop(
                 const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
                 const int bytes = static_cast<int>(
                     pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
-                pace_jit::tma_ring_store_chunk<kStages, 1>(
+                pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
                     meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, store_iter, /*evict_first=*/true);
                 ++store_iter;
             }
             // Order async-proxy TMA Loads from staging slot before generic-proxy
-            // ACK signal release so the peer / IB host thread cannot overwrite
+            // ACK signal release so the peer / NIC / IB host thread cannot overwrite
             // the staging slot while TMA reads are still unordered in the proxy.
             if ((task.flags & kTaskSysScope) != 0u) {
                 tma_store_gmem_fence<2>();
             } else {
                 tma_store_gmem_fence<1>();
+            }
+            if constexpr (kUseGinInter) {
+                if ((task.flags & kTaskGinRecv) != 0u) {
+                    ncclGin gin{params.dev_comm, sm_id};
+                    ncclTeam world = ncclTeamWorld(params.dev_comm);
+                    if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
+                    gin.signal(world, static_cast<int>(task.num_stripes),
+                               ncclGin_SignalInc{task.gin_sig_idx});
+                    if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
+                    continue;
+                }
             }
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         } else {
@@ -114,16 +140,39 @@ __device__ __forceinline__ void run_tma_store_loop(
                 const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
                 const int bytes = static_cast<int>(
                     pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
-                pace_jit::tma_ring_store_chunk<kStages, 1>(
+                pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
                     meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, c, /*evict_first=*/true);
                 ++store_iter;
             }
             if ((task.flags & kTaskSysScope) != 0u) {
-                pace_jit::tma_ring_drain_and_fence<true, kStages, 1>(meta, base_iter, num_chunks);
+                pace_jit::tma_ring_drain_and_fence<true, kStages, kStoreDepth>(meta, base_iter, num_chunks);
             } else {
-                pace_jit::tma_ring_drain_and_fence<false, kStages, 1>(meta, base_iter, num_chunks);
+                pace_jit::tma_ring_drain_and_fence<false, kStages, kStoreDepth>(meta, base_iter, num_chunks);
+            }
+            if constexpr (kUseGinInter) {
+                if ((task.flags & kTaskGinSend) != 0u) {
+                    ncclGin gin{params.dev_comm, sm_id};
+                    ncclTeam world = ncclTeamWorld(params.dev_comm);
+                    if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
+                    gin.put(world, static_cast<int>(task.num_stripes),
+                            params.gin_win, static_cast<size_t>(task.sig_addr),
+                            params.gin_win, static_cast<size_t>(task.sig_val),
+                            static_cast<size_t>(task.nbytes),
+                            ncclGin_SignalInc{task.gin_sig_idx});
+                    if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
+                    ++gin_unflushed;
+                    continue;
+                }
             }
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
+        }
+    }
+    if constexpr (!kIsRecv && kUseGinInter) {
+        if (gin_unflushed > 0u) {
+            ncclGin gin{params.dev_comm, sm_id};
+            if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
+            gin.flush(ncclCoopThread());
+            if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
         }
     }
     if constexpr (kIsRecv) {
@@ -161,13 +210,17 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
     __shared__ pace_jit::TmaRingMeta<kStages> s_meta[kNumDirs];
     __shared__ PPTmaTaskQueue s_q[kNumDirs];
     __shared__ void* s_p2p[kNumLocalRanks];
-    __shared__ IntraBucketState s_send_state[kHasSend ? kNumLocalRanks : 1];
-    __shared__ IntraBucketState s_recv_state[kHasRecv ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_send_state[kHasSend ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_recv_state[kHasRecv ? kNumLocalRanks : 1];
+    __shared__ PPBucketState s_gin_send_state[(kUseGinInter && kHasSend) ? kMaxSmemGinBuckets : 1];
+    __shared__ PPBucketState s_gin_recv_state[(kUseGinInter && kHasRecv) ? kMaxSmemGinBuckets : 1];
+    __shared__ int s_gin_lock;
 
     for (int i = static_cast<int>(threadIdx.x); i < kNumLocalRanks; i += static_cast<int>(blockDim.x)) {
         s_p2p[i] = reinterpret_cast<void**>(params.signal_buffer)[i];
     }
     if (threadIdx.x == 0) {
+        s_gin_lock = 0;
         #pragma unroll
         for (int d = 0; d < kNumDirs; ++d) {
             pace_jit::tma_ring_init<kStages>(s_meta[d]);
@@ -186,15 +239,22 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
         if (dir == kSendDir) {
             if (!is_store_warp) {
                 if (elect_one_sync()) {
-                    PPSendScheduler<kNumLocalRanks, kIntraRing> sched;
-                    sched.init(params, s_p2p, s_send_state, my_local, sm_id);
+                    PPBucketState* gin_send_state = s_gin_send_state;
+                    if constexpr (kUseGinInter) {
+                        if (params.num_gin_send_buckets > kMaxSmemGinBuckets && sm_id < params.inter_gin_sms) {
+                            gin_send_state = params.gin_send_state_gmem +
+                                static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_send_buckets);
+                        }
+                    }
+                    PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
+                    sched.init(params, s_p2p, s_send_state, gin_send_state, my_local, sm_id);
                     uint32_t local_head = 0u;
                     uint32_t load_iter = 0u;
                     PPWorkItem item;
                     while (sched.next_task(item)) {
                         PPTmaStoreTask task{
                             item.dst_addr, item.sig_addr, item.sig_val, item.done_counter_addr,
-                            item.nbytes, item.flags, item.num_stripes, 0u};
+                            item.nbytes, item.flags, item.num_stripes, item.gin_sig_idx};
                         tma_queue_push(s_q[kSendDir], local_head, task);
                         const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(item.src_addr);
                         const uint32_t num_chunks =
@@ -213,7 +273,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                 }
             } else {
                 if (elect_one_sync()) {
-                    run_tma_store_loop<kStages, kChunkBytes, false>(s_q[kSendDir], s_meta[kSendDir], dir_ring_buf);
+                    run_tma_store_loop<kStages, kChunkBytes, false, kUseGinInter, kHasRecv>(
+                        s_q[kSendDir], s_meta[kSendDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }
             return;
@@ -224,15 +285,22 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
         if (dir == kRecvDir) {
             if (!is_store_warp) {
                 if (elect_one_sync()) {
-                    PPRecvScheduler<kNumLocalRanks, kIntraRing> sched;
-                    sched.init(params, s_p2p, s_recv_state, my_local, sm_id);
+                    PPBucketState* gin_recv_state = s_gin_recv_state;
+                    if constexpr (kUseGinInter) {
+                        if (params.num_gin_recv_buckets > kMaxSmemGinBuckets && sm_id < params.inter_gin_sms) {
+                            gin_recv_state = params.gin_recv_state_gmem +
+                                static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_recv_buckets);
+                        }
+                    }
+                    PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
+                    sched.init(params, s_p2p, s_recv_state, gin_recv_state, my_local, sm_id);
                     uint32_t local_head = 0u;
                     uint32_t load_iter = 0u;
                     PPWorkItem item;
                     while (sched.next_task(item)) {
                         PPTmaStoreTask task{
                             item.dst_addr, item.sig_addr, item.sig_val, item.done_counter_addr,
-                            item.nbytes, item.flags, item.num_stripes, 0u};
+                            item.nbytes, item.flags, item.num_stripes, item.gin_sig_idx};
                         tma_queue_push(s_q[kRecvDir], local_head, task);
                         const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(item.src_addr);
                         const uint32_t num_chunks =
@@ -251,7 +319,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                 }
             } else {
                 if (elect_one_sync()) {
-                    run_tma_store_loop<kStages, kChunkBytes, true>(s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf);
+                    run_tma_store_loop<kStages, kChunkBytes, true, kUseGinInter, kHasSend>(
+                        s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }
             return;

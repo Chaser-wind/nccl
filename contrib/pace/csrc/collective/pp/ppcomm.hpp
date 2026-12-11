@@ -67,7 +67,12 @@ public:
     int inter_ring_size() const { return inter_ring_; }
     size_t intra_buffer_bytes() const;
     size_t inter_buffer_bytes() const {
-        return (num_inter_peers_ > 0) ? (static_cast<size_t>(inter_ring_) * slot_bytes_) : 0;
+        if (num_inter_peers_ <= 0) return 0;
+        if (use_gin_inter_) {
+            return static_cast<size_t>(inter_ring_) *
+                   static_cast<size_t>(inter_gin_sms_) * inter_sub_slot_bytes_;
+        }
+        return static_cast<size_t>(inter_ring_) * slot_bytes_;
     }
     std::string inter_backend_name() const;
 
@@ -105,16 +110,20 @@ private:
     std::mutex lock_;
     int num_sms_ = 0;
     int intra_active_sms_ = 0;
+    int inter_gin_sms_ = 0;
     int intra_ring_ = 4;
     int inter_ring_ = 4;
     int num_inter_peers_ = 0;
     int send_ring_depth_ = 0;
     size_t slot_bytes_ = 0;
     size_t sub_slot_bytes_ = 0;
+    size_t inter_sub_slot_bytes_ = 0;
     size_t inter_recv_base_ = 0;
     size_t inter_send_base_ = 0;
     size_t sig_base_offset_ = 0;
     bool allow_nccl_comm_ = true;
+    bool use_gin_inter_ = false;
+    uint64_t* gin_seq_buf_ = nullptr;
 
     std::vector<uint64_t> send_seq_;
     std::vector<uint64_t> recv_seq_;

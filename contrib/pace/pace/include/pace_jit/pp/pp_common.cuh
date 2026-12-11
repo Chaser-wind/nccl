@@ -39,6 +39,7 @@ constexpr uint32_t kTaskSysScope = 1u << 0;
 constexpr uint32_t kTaskSentinel = 1u << 1;
 constexpr uint32_t kTaskGinSend = 1u << 2;
 constexpr uint32_t kTaskGinRecv = 1u << 3;
+constexpr uint32_t kTaskGinFlushBefore = 1u << 4;
 
 // Must match host POD definitions in csrc/collective/pp/pp_sm.hpp byte-for-byte.
 struct alignas(8) PPBucketState {
@@ -517,6 +518,12 @@ struct PPSendScheduler {
         if constexpr (kUseGinInter) {
             gin_slot_bytes = static_cast<uint64_t>(params->inter_gin_sms) * params->inter_sub_slot_bytes;
             const int n_gin = (sm_id < params->inter_gin_sms) ? params->num_gin_send_buckets : 0;
+            if (n_gin > 0) {
+                const size_t ticket_idx =
+                    static_cast<size_t>(params->inter_gin_sms) * static_cast<size_t>(params->num_inter_peers) * 2u +
+                    static_cast<size_t>(sm_id);
+                gin_local_ticket = params->gin_seq_buf[ticket_idx];
+            }
             for (int b = 0; b < n_gin; ++b) {
                 const PPGinPeerBucket bkt = get_gin_bucket(b);
                 const size_t seq_idx =
@@ -656,6 +663,9 @@ struct PPSendScheduler {
 
                         const uint64_t remote_slot = (next_seq - 1ull) % static_cast<uint64_t>(params->inter_ring);
                         const uint64_t local_slot = gin_local_ticket % static_cast<uint64_t>(params->send_ring_depth);
+                        const bool need_flush_before =
+                            (gin_local_ticket >= static_cast<uint64_t>(params->send_ring_depth)) &&
+                            (local_slot == 0ull);
                         ++gin_local_ticket;
 
                         const uint64_t remote_recv_off =
@@ -676,7 +686,7 @@ struct PPSendScheduler {
                         out.sig_val = local_send_off;
                         out.done_counter_addr = 0ull;
                         out.nbytes = static_cast<uint32_t>(slice_len);
-                        out.flags = kTaskSysScope | kTaskGinSend;
+                        out.flags = kTaskSysScope | kTaskGinSend | (need_flush_before ? kTaskGinFlushBefore : 0u);
                         out.num_stripes = static_cast<uint32_t>(bkt.peer_world);
                         out.gin_sig_idx = remote_data_sig;
 
@@ -696,6 +706,12 @@ struct PPSendScheduler {
                                  static_cast<size_t>(bkt.dense_peer)) * 2u + 0u;
                             params->gin_seq_buf[seq_idx] = next_seq;
                             --inter_active;
+                            if (inter_active == 0) {
+                                const size_t ticket_idx =
+                                    static_cast<size_t>(params->inter_gin_sms) * static_cast<size_t>(params->num_inter_peers) * 2u +
+                                    static_cast<size_t>(sm_id);
+                                params->gin_seq_buf[ticket_idx] = gin_local_ticket;
+                            }
                         }
 
                         inter_cursor = (b + 1) % n_gin;

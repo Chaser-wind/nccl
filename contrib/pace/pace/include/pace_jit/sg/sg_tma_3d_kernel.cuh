@@ -129,14 +129,14 @@ __device__ __forceinline__ int select_signal_batch(int seg_batch, size_t nt) {
     if constexpr (kNlr <= 4) {
         return (seg_batch <= 1) ? 1 : kMaxPeers;
     } else {
-        const int b = (nt >= 8) ? 1 : ((nt >= 3) ? 2 : 4);
+        const int b = (nt >= 8) ? 1 : ((nt >= 3) ? 4 : 8);
         return (b < kMaxPeers) ? b : kMaxPeers;
     }
 }
 
 __device__ __forceinline__ size_t select_rdma_eff_tiles_per_slot(
     size_t sm_tiles, size_t tiles_per_slot, size_t tile_bytes) {
-    constexpr size_t kMinSubSlotBytes = 65536;
+    constexpr size_t kMinSubSlotBytes = 131072;
     const size_t min_sub_tiles = ceil_div(kMinSubSlotBytes, tile_bytes);
     size_t eff = tiles_per_slot;
     if (sm_tiles >= 2 * min_sub_tiles && tiles_per_slot > min_sub_tiles) {

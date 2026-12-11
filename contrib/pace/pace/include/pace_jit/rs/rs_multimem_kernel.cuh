@@ -32,10 +32,18 @@
 namespace pace_rs {
 
 constexpr size_t kRsMultimemSigOffset = 2ULL * 1024ULL * 1024ULL;
+constexpr int kRsMultimemWgThreads = 256;
+constexpr int kRsMultimemProdThreads = 256;
+constexpr int kRsMultimemConsThreads = 256;
 constexpr int kRsMultimemThreads = 256;
 constexpr int kRsMultimemUnroll = 4;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+
+template <int kThreads>
+__device__ __forceinline__ void rs_mm_wg_sync(int bar_id) {
+    asm volatile("bar.sync %0, %1;" :: "r"(bar_id), "n"(kThreads) : "memory");
+}
 
 __device__ __forceinline__ int4 rs_mm_ld_reduce_bf16x8(const void* mm_ptr) {
     uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
@@ -124,53 +132,50 @@ __device__ __forceinline__ void rs_mm_wait_sig_ge(
     }
 }
 
-template <bool kInIsBF16, bool kWireBF16, bool kOutIsBF16, bool kMul>
+template <bool kInIsBF16, bool kWireBF16, bool kOutIsBF16, bool kMul, int kGroupThreads = kRsMultimemWgThreads>
 __device__ __forceinline__ void rs_mm_stage_contiguous(
     const uint8_t* src_in,
     uint8_t* dst_wire,
     size_t n_units,
-    float extra_mul) {
-    constexpr size_t kStride = static_cast<size_t>(kRsMultimemThreads) * static_cast<size_t>(kRsMultimemUnroll);
+    float extra_mul,
+    size_t wg_tid) {
+    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kRsMultimemUnroll);
     if constexpr (kWireBF16) {
         // BF16 -> BF16 wire (1 int4 = 8 BF16 per unit)
         const auto* src = reinterpret_cast<const int4*>(src_in);
         auto* dst = reinterpret_cast<int4*>(dst_wire);
         const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
+        for (size_t i = wg_tid; i < main_n; i += kStride) {
             int4 v[kRsMultimemUnroll];
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kRsMultimemThreads);
+                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
             }
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
                 if constexpr (kMul) {
                     v[u] = rs_bf16x8_scale(v[u], extra_mul);
                 }
-                rs_mm_st_cs_i4(dst + i + static_cast<size_t>(u) * kRsMultimemThreads, v[u]);
+                rs_mm_st_cs_i4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_units) {
-                int4 v = ld_nc_global(src + idx);
-                if constexpr (kMul) {
-                    v = rs_bf16x8_scale(v, extra_mul);
-                }
-                rs_mm_st_cs_i4(dst + idx, v);
+        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+            int4 v = ld_nc_global(src + idx);
+            if constexpr (kMul) {
+                v = rs_bf16x8_scale(v, extra_mul);
             }
+            rs_mm_st_cs_i4(dst + idx, v);
         }
     } else if constexpr (kInIsBF16) {
         // BF16 -> FP32 wire (1 int4 = 8 BF16 in -> 2 float4 = 8 FP32 wire per unit)
         const auto* src = reinterpret_cast<const int4*>(src_in);
         auto* dst = reinterpret_cast<float4*>(dst_wire);
         const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
+        for (size_t i = wg_tid; i < main_n; i += kStride) {
             int4 v[kRsMultimemUnroll];
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kRsMultimemThreads);
+                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
             }
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
@@ -178,22 +183,18 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
                 if constexpr (kMul) {
                     f = rs_f8_scale(f, extra_mul);
                 }
-                const size_t idx = i + static_cast<size_t>(u) * kRsMultimemThreads;
+                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
                 rs_mm_st_cs_f4(dst + idx * 2ULL + 0ULL, f.low);
                 rs_mm_st_cs_f4(dst + idx * 2ULL + 1ULL, f.high);
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_units) {
-                float8 f = rs_bf16x8_to_f8(ld_nc_global(src + idx));
-                if constexpr (kMul) {
-                    f = rs_f8_scale(f, extra_mul);
-                }
-                rs_mm_st_cs_f4(dst + idx * 2ULL + 0ULL, f.low);
-                rs_mm_st_cs_f4(dst + idx * 2ULL + 1ULL, f.high);
+        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+            float8 f = rs_bf16x8_to_f8(ld_nc_global(src + idx));
+            if constexpr (kMul) {
+                f = rs_f8_scale(f, extra_mul);
             }
+            rs_mm_st_cs_f4(dst + idx * 2ULL + 0ULL, f.low);
+            rs_mm_st_cs_f4(dst + idx * 2ULL + 1ULL, f.high);
         }
     } else {
         // FP32 -> FP32 wire (1 float4 per unit if !kOutIsBF16, else 2 float4 per unit)
@@ -201,61 +202,59 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
         const auto* src = reinterpret_cast<const float4*>(src_in);
         auto* dst = reinterpret_cast<float4*>(dst_wire);
         const size_t main_n = (n_f4 / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
+        for (size_t i = wg_tid; i < main_n; i += kStride) {
             float4 v[kRsMultimemUnroll];
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kRsMultimemThreads);
+                v[u] = ld_nc_global(src + i + static_cast<size_t>(u) * kGroupThreads);
             }
             #pragma unroll
             for (int u = 0; u < kRsMultimemUnroll; ++u) {
                 if constexpr (kMul) {
                     v[u] = rs_f4_scale(v[u], extra_mul);
                 }
-                rs_mm_st_cs_f4(dst + i + static_cast<size_t>(u) * kRsMultimemThreads, v[u]);
+                rs_mm_st_cs_f4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_f4) {
-                float4 v = ld_nc_global(src + idx);
-                if constexpr (kMul) {
-                    v = rs_f4_scale(v, extra_mul);
-                }
-                rs_mm_st_cs_f4(dst + idx, v);
+        for (size_t idx = main_n + wg_tid; idx < n_f4; idx += static_cast<size_t>(kGroupThreads)) {
+            float4 v = ld_nc_global(src + idx);
+            if constexpr (kMul) {
+                v = rs_f4_scale(v, extra_mul);
             }
+            rs_mm_st_cs_f4(dst + idx, v);
         }
     }
 }
 
-template <bool kWireBF16, bool kOutIsBF16, bool kNeedFinalScale, bool kHasRdmaIn, bool kIsFinalOut>
+template <bool kWireBF16, bool kOutIsBF16, bool kNeedFinalScale, bool kHasRdmaIn, bool kIsFinalOut, int kGroupThreads = kRsMultimemWgThreads>
 __device__ __forceinline__ void rs_mm_reduce_store(
     const uint8_t* mm_src,
     const uint8_t* rdma_recv_src,
     uint8_t* dst_buf,
     size_t n_units,
     size_t wire_bytes,
-    float post_scale) {
-    constexpr size_t kStride = static_cast<size_t>(kRsMultimemThreads) * static_cast<size_t>(kRsMultimemUnroll);
+    float post_scale,
+    size_t wg_tid) {
+    constexpr int kUnroll = 8;
+    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
     if constexpr (kWireBF16) {
         const auto* mm_v = reinterpret_cast<const int4*>(mm_src);
         const auto* r_v = reinterpret_cast<const int4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<int4*>(dst_buf);
         const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
-            int4 v[kRsMultimemUnroll];
-            int4 rv[kRsMultimemUnroll];
+        for (size_t i = wg_tid; i < main_n; i += kStride) {
+            int4 v[kUnroll];
+            int4 rv[kUnroll];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kRsMultimemThreads;
+            for (int u = 0; u < kUnroll; ++u) {
+                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
                 v[u] = rs_mm_ld_reduce_bf16x8(mm_v + idx);
                 if constexpr (kHasRdmaIn) {
                     rv[u] = ld_nc_global(r_v + idx);
                 }
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kUnroll; ++u) {
                 int4 out_v = v[u];
                 if constexpr (kHasRdmaIn) {
                     out_v = rs_bf16x8_reduce<false, (kIsFinalOut && kNeedFinalScale)>(
@@ -263,23 +262,19 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 } else if constexpr (kIsFinalOut && kNeedFinalScale) {
                     out_v = rs_bf16x8_scale(out_v, post_scale);
                 }
-                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kRsMultimemThreads, out_v);
+                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kGroupThreads, out_v);
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_units) {
-                int4 out_v = rs_mm_ld_reduce_bf16x8(mm_v + idx);
-                if constexpr (kHasRdmaIn) {
-                    const int4 rv = ld_nc_global(r_v + idx);
-                    out_v = rs_bf16x8_reduce<false, (kIsFinalOut && kNeedFinalScale)>(
-                        out_v, rv, 1.0f, post_scale);
-                } else if constexpr (kIsFinalOut && kNeedFinalScale) {
-                    out_v = rs_bf16x8_scale(out_v, post_scale);
-                }
-                rs_mm_st_cs_i4(dst_v + idx, out_v);
+        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+            int4 out_v = rs_mm_ld_reduce_bf16x8(mm_v + idx);
+            if constexpr (kHasRdmaIn) {
+                const int4 rv = ld_nc_global(r_v + idx);
+                out_v = rs_bf16x8_reduce<false, (kIsFinalOut && kNeedFinalScale)>(
+                    out_v, rv, 1.0f, post_scale);
+            } else if constexpr (kIsFinalOut && kNeedFinalScale) {
+                out_v = rs_bf16x8_scale(out_v, post_scale);
             }
+            rs_mm_st_cs_i4(dst_v + idx, out_v);
         }
     } else if constexpr (!kOutIsBF16 || !kIsFinalOut) {
         // FP32 wire -> FP32 dst (final FP32 out OR intermediate FP32 rdma_send)
@@ -288,19 +283,19 @@ __device__ __forceinline__ void rs_mm_reduce_store(
         const auto* r_v = reinterpret_cast<const float4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<float4*>(dst_buf);
         const size_t main_n = (n_f4 / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
-            float4 v[kRsMultimemUnroll];
-            float4 rv[kRsMultimemUnroll];
+        for (size_t i = wg_tid; i < main_n; i += kStride) {
+            float4 v[kUnroll];
+            float4 rv[kUnroll];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kRsMultimemThreads;
+            for (int u = 0; u < kUnroll; ++u) {
+                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
                 v[u] = rs_mm_ld_reduce_f4(mm_v + idx);
                 if constexpr (kHasRdmaIn) {
                     rv[u] = ld_nc_global(r_v + idx);
                 }
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kUnroll; ++u) {
                 float4 out_v = v[u];
                 if constexpr (kHasRdmaIn) {
                     f4_add(out_v, rv[u]);
@@ -308,35 +303,33 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 if constexpr (kIsFinalOut && kNeedFinalScale) {
                     out_v = rs_f4_scale(out_v, post_scale);
                 }
-                rs_mm_st_cs_f4(dst_v + i + static_cast<size_t>(u) * kRsMultimemThreads, out_v);
+                rs_mm_st_cs_f4(dst_v + i + static_cast<size_t>(u) * kGroupThreads, out_v);
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_f4) {
-                float4 out_v = rs_mm_ld_reduce_f4(mm_v + idx);
-                if constexpr (kHasRdmaIn) {
-                    f4_add(out_v, ld_nc_global(r_v + idx));
-                }
-                if constexpr (kIsFinalOut && kNeedFinalScale) {
-                    out_v = rs_f4_scale(out_v, post_scale);
-                }
-                rs_mm_st_cs_f4(dst_v + idx, out_v);
+        for (size_t idx = main_n + wg_tid; idx < n_f4; idx += static_cast<size_t>(kGroupThreads)) {
+            float4 out_v = rs_mm_ld_reduce_f4(mm_v + idx);
+            if constexpr (kHasRdmaIn) {
+                f4_add(out_v, ld_nc_global(r_v + idx));
             }
+            if constexpr (kIsFinalOut && kNeedFinalScale) {
+                out_v = rs_f4_scale(out_v, post_scale);
+            }
+            rs_mm_st_cs_f4(dst_v + idx, out_v);
         }
     } else {
         // FP32 wire -> final BF16 out (2 float4 wire -> 1 int4 = 8 BF16 out per unit)
+        constexpr int kCastUnroll = 4;
+        constexpr size_t kCastStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kCastUnroll);
         const auto* mm_v = reinterpret_cast<const float4*>(mm_src);
         const auto* r_v = reinterpret_cast<const float4*>(rdma_recv_src);
         auto* dst_v = reinterpret_cast<int4*>(dst_buf);
-        const size_t main_n = (n_units / kStride) * kStride;
-        for (size_t i = static_cast<size_t>(threadIdx.x); i < main_n; i += kStride) {
-            float8 acc[kRsMultimemUnroll];
-            float8 rv[kRsMultimemUnroll];
+        const size_t main_n = (n_units / kCastStride) * kCastStride;
+        for (size_t i = wg_tid; i < main_n; i += kCastStride) {
+            float8 acc[kCastUnroll];
+            float8 rv[kCastUnroll];
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
-                const size_t idx = i + static_cast<size_t>(u) * kRsMultimemThreads;
+            for (int u = 0; u < kCastUnroll; ++u) {
+                const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
                 acc[u].low = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 0ULL);
                 acc[u].high = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 1ULL);
                 if constexpr (kHasRdmaIn) {
@@ -345,7 +338,7 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 }
             }
             #pragma unroll
-            for (int u = 0; u < kRsMultimemUnroll; ++u) {
+            for (int u = 0; u < kCastUnroll; ++u) {
                 if constexpr (kHasRdmaIn) {
                     f4_add(acc[u].low, rv[u].low);
                     f4_add(acc[u].high, rv[u].high);
@@ -353,26 +346,22 @@ __device__ __forceinline__ void rs_mm_reduce_store(
                 if constexpr (kNeedFinalScale) {
                     acc[u] = rs_f8_scale(acc[u], post_scale);
                 }
-                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kRsMultimemThreads,
+                rs_mm_st_cs_i4(dst_v + i + static_cast<size_t>(u) * kGroupThreads,
                                rs_f8_to_bf16x8(acc[u]));
             }
         }
-        #pragma unroll
-        for (int u = 0; u < kRsMultimemUnroll; ++u) {
-            const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kRsMultimemThreads;
-            if (idx < n_units) {
-                float8 acc;
-                acc.low = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 0ULL);
-                acc.high = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 1ULL);
-                if constexpr (kHasRdmaIn) {
-                    f4_add(acc.low, ld_nc_global(r_v + idx * 2ULL + 0ULL));
-                    f4_add(acc.high, ld_nc_global(r_v + idx * 2ULL + 1ULL));
-                }
-                if constexpr (kNeedFinalScale) {
-                    acc = rs_f8_scale(acc, post_scale);
-                }
-                rs_mm_st_cs_i4(dst_v + idx, rs_f8_to_bf16x8(acc));
+        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+            float8 acc;
+            acc.low = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 0ULL);
+            acc.high = rs_mm_ld_reduce_f4(mm_v + idx * 2ULL + 1ULL);
+            if constexpr (kHasRdmaIn) {
+                f4_add(acc.low, ld_nc_global(r_v + idx * 2ULL + 0ULL));
+                f4_add(acc.high, ld_nc_global(r_v + idx * 2ULL + 1ULL));
             }
+            if constexpr (kNeedFinalScale) {
+                acc = rs_f8_scale(acc, post_scale);
+            }
+            rs_mm_st_cs_i4(dst_v + idx, rs_f8_to_bf16x8(acc));
         }
     }
 }
@@ -381,7 +370,7 @@ __device__ __forceinline__ void rs_mm_reduce_store(
 
 }  // namespace pace_rs
 
-extern "C" __global__ void __launch_bounds__(pace_rs::kRsMultimemThreads, 1)
+extern "C" __global__ void __launch_bounds__((pace_rs_cfg::kNumNodes == 1 && pace_rs_cfg::kNvlRing >= 2) ? 512 : 256, 1)
 pace_reduce_scatter_multimem(
     const float extra_mul,
     const float extra_post_mul,
@@ -423,7 +412,13 @@ pace_reduce_scatter_multimem(
 
     constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
     constexpr size_t kFullSlotBytes = kWgStride * kSlotBytes;
-    constexpr size_t kSubBytes = (kFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
+    constexpr size_t kRawSubBytes = (kFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
+    constexpr bool kUseProducerConsumer = (kNumNodes == 1) && (kNvlRing >= 2);
+    // Cap per-slot sub-chunk to 32 KiB in single-node Producer/Consumer mode so 256 MiB
+    // pipelines 8 slots (87.5% steady-state overlap of local HBM staging + NVSwitch ld_reduce).
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 32768ULL)
+        ? 32768ULL
+        : kRawSubBytes;
     constexpr size_t kSubUnits = kSubBytes / kWireUnitBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0 && kSubUnits >= 1,
                   "RS multimem kSubBytes must be >= 256 and hold at least 1 work unit");
@@ -533,13 +528,21 @@ pace_reduce_scatter_multimem(
         return lo;
     };
 
+    constexpr int kProdT = kUseProducerConsumer ? kRsMultimemProdThreads : kRsMultimemWgThreads;
+    constexpr int kConsT = kUseProducerConsumer ? kRsMultimemConsThreads : kRsMultimemWgThreads;
+    const bool is_prod = (!kUseProducerConsumer) || (static_cast<int>(threadIdx.x) < kRsMultimemProdThreads);
+    const size_t prod_tid = static_cast<size_t>(threadIdx.x);
+    const size_t cons_tid = kUseProducerConsumer
+        ? static_cast<size_t>(static_cast<int>(threadIdx.x) - kRsMultimemProdThreads)
+        : static_cast<size_t>(threadIdx.x);
+
     auto stage_shard = [&](int target_rank, size_t seg_u_off, size_t seg_units, uint8_t* dst_sub, int t_hint) {
         if constexpr (kSingleTensor) {
             const uint8_t* src_in = in_base
                 + static_cast<size_t>(target_rank) * in_rank_stride_bytes
                 + seg_u_off * kInUnitBytes;
-            rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul>(
-                src_in, dst_sub, seg_units, extra_mul);
+            rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kProdT>(
+                src_in, dst_sub, seg_units, extra_mul, prod_tid);
         } else {
             int t = t_hint;
             const size_t t_lb0 = (t == 0) ? 0ULL : s_prefix_units[t - 1];
@@ -547,8 +550,8 @@ pace_reduce_scatter_multimem(
                 const uint8_t* src_in = reinterpret_cast<const uint8_t*>(s_in_ptrs[t])
                     + static_cast<size_t>(target_rank) * s_rank_stride_bytes[t]
                     + (seg_u_off - t_lb0) * kInUnitBytes;
-                rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul>(
-                    src_in, dst_sub, seg_units, extra_mul);
+                rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kProdT>(
+                    src_in, dst_sub, seg_units, extra_mul, prod_tid);
             } else {
                 size_t cur = seg_u_off;
                 size_t dst_off = 0;
@@ -562,8 +565,8 @@ pace_reduce_scatter_multimem(
                     const uint8_t* src_in = reinterpret_cast<const uint8_t*>(s_in_ptrs[t])
                         + static_cast<size_t>(target_rank) * s_rank_stride_bytes[t]
                         + (cur - t_lb) * kInUnitBytes;
-                    rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul>(
-                        src_in, dst_sub + dst_off, sub_u, extra_mul);
+                    rs_mm_stage_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kProdT>(
+                        src_in, dst_sub + dst_off, sub_u, extra_mul, prod_tid);
                     cur += sub_u;
                     dst_off += sub_u * kWireUnitBytes;
                     rem -= sub_u;
@@ -571,6 +574,76 @@ pace_reduce_scatter_multimem(
             }
         }
     };
+
+    if constexpr (kUseProducerConsumer) {
+        // Asymmetric full-duplex single-node NVLS Multimem ReduceScatter:
+        //   Producer (384 threads): stages all Nlr shards into local HBM (8 TB/s)
+        //   Consumer (128 threads): runs 8x-unrolled NVSwitch multimem.ld_reduce -> out
+        if (is_prod) {
+            for (size_t s = 0; s < sm_segs; ++s) {
+                const uint64_t cur_step = init_nvl_step + static_cast<uint64_t>(s);
+                const size_t seg_u_off = sm_u_start + s * kSubUnits;
+                const size_t seg_units = (sm_u_end - seg_u_off) < kSubUnits ? (sm_u_end - seg_u_off) : kSubUnits;
+                const uint32_t m = static_cast<uint32_t>(cur_step % static_cast<uint64_t>(kNvlRing));
+                const uint64_t ep = cur_step / static_cast<uint64_t>(kNvlRing) + 1ULL;
+
+                if (prod_tid == 0 && ep > 1ULL) {
+                    const uint32_t ack_target = static_cast<uint32_t>((ep - 1ULL) * static_cast<uint64_t>(kNumLocalRanks));
+                    rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                        local_ack_sig + m, ack_target, "mm_ack",
+                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                }
+                rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+
+                const size_t slot_off = sm_nvl_base_off + static_cast<size_t>(m) * kFullSlotBytes;
+                uint8_t* local_slot_base = local_data_base + slot_off;
+                const int t_start = kSingleTensor ? 0 : find_rs_tensor(seg_u_off);
+                for (int off = 0; off < kNumLocalRanks; ++off) {
+                    const int r = (local_rank + off) % kNumLocalRanks;
+                    uint8_t* dst_sub = local_slot_base + static_cast<size_t>(r) * kSubBytes;
+                    stage_shard(r, seg_u_off, seg_units, dst_sub, t_start);
+                }
+
+                rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+                if (prod_tid == 0) {
+                    rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                }
+            }
+        } else {
+            for (size_t s = 0; s < sm_segs; ++s) {
+                const uint64_t cur_step = init_nvl_step + static_cast<uint64_t>(s);
+                const size_t seg_u_off = sm_u_start + s * kSubUnits;
+                const size_t seg_units = (sm_u_end - seg_u_off) < kSubUnits ? (sm_u_end - seg_u_off) : kSubUnits;
+                const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+                const uint32_t m = static_cast<uint32_t>(cur_step % static_cast<uint64_t>(kNvlRing));
+                const uint64_t ep = cur_step / static_cast<uint64_t>(kNvlRing) + 1ULL;
+
+                if (cons_tid == 0) {
+                    const uint32_t data_target = static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                    rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                        local_data_sig + m, data_target, "mm_data",
+                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                }
+                rs_mm_wg_sync<kRsMultimemConsThreads>(2);
+
+                const size_t slot_off = sm_nvl_base_off + static_cast<size_t>(m) * kFullSlotBytes;
+                const uint8_t* mm_src = mm_data_base + slot_off + static_cast<size_t>(local_rank) * kSubBytes;
+                uint8_t* dst_buf = out_base + seg_u_off * kOutUnitBytes;
+                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, false, true, kConsT>(
+                    mm_src, nullptr, dst_buf, seg_units, seg_wire_bytes, post_scale, cons_tid);
+
+                rs_mm_wg_sync<kRsMultimemConsThreads>(2);
+                if (cons_tid == 0) {
+                    rs_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            st_na_global(local_state_ptr + 0, init_nvl_step + static_cast<uint64_t>(sm_segs));
+        }
+        return;
+    }
 
     uint64_t nvl_step = init_nvl_step;
     uint64_t last_nvl_step = init_nvl_step;
@@ -656,18 +729,18 @@ pace_reduce_scatter_multimem(
             : (out_base + seg_u_off * kOutUnitBytes);
 
         if constexpr (kNumNodes == 1) {
-            rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, false, true>(
-                mm_src, nullptr, dst_buf, seg_units, seg_wire_bytes, post_scale);
+            rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, false, true, kConsT>(
+                mm_src, nullptr, dst_buf, seg_units, seg_wire_bytes, post_scale, cons_tid);
         } else {
             if (!has_rdma_in && has_rdma_out) {
-                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, false, false>(
-                    mm_src, nullptr, dst_buf, seg_units, seg_wire_bytes, post_scale);
+                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, false, false, kConsT>(
+                    mm_src, nullptr, dst_buf, seg_units, seg_wire_bytes, post_scale, cons_tid);
             } else if (has_rdma_in && has_rdma_out) {
-                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, true, false>(
-                    mm_src, rdma_recv_p, dst_buf, seg_units, seg_wire_bytes, post_scale);
+                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, true, false, kConsT>(
+                    mm_src, rdma_recv_p, dst_buf, seg_units, seg_wire_bytes, post_scale, cons_tid);
             } else {
-                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, true, true>(
-                    mm_src, rdma_recv_p, dst_buf, seg_units, seg_wire_bytes, post_scale);
+                rs_mm_reduce_store<kWireBF16, kOutIsBF16, kNeedFinalScale, true, true, kConsT>(
+                    mm_src, rdma_recv_p, dst_buf, seg_units, seg_wire_bytes, post_scale, cons_tid);
             }
         }
 

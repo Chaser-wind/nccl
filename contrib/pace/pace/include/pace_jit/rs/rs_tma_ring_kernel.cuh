@@ -894,9 +894,9 @@ pace_reduce_scatter_tma_ring(
         const uint32_t data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
         const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
 
-        constexpr size_t kMinSlotUnits = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        constexpr size_t kMinSlotUnits = ceil_div<size_t>(65536ULL, kWireUnitBytes);
         size_t eff_slot_units = kSlotUnits;
-        constexpr size_t kTargetSegs = static_cast<size_t>(kTmaWG) * 4ULL;
+        constexpr size_t kTargetSegs = static_cast<size_t>(kTmaWG);
         if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
             eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
             if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
@@ -959,11 +959,6 @@ pace_reduce_scatter_tma_ring(
                     }
                     tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
                     if (lane_id == 0) {
-                        if (has_peer_in) {
-                            if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
-                            gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
-                            if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
-                        }
                         if (!is_final_out) {
                             const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                 num_sms, sm_id, wg, write_slot);
@@ -972,6 +967,11 @@ pace_reduce_scatter_tma_ring(
                             if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
                             gin.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
                                     seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
+                            if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                        }
+                        if (has_peer_in) {
+                            if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                            gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
                             if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
                         }
                     }

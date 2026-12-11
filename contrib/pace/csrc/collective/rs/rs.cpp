@@ -263,7 +263,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
 
     if (use_multimem) {
         const std::string tag = std::format(
-            "pace_rs_mm_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}",
+            "pace_rs_mm_v2_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0,
             nvl_ring, rdma_ring, slot_bytes);
@@ -279,13 +279,14 @@ void reduce_scatter_func(const int& type, const int& red_op,
 
         const auto kernel = rt.compile(tag, source);
         const void* in_ptr_arg = reinterpret_cast<const void*>(single_in_addr);
+        const unsigned int rs_mm_threads = (num_nodes == 1 && nvl_ring >= 2) ? 512u : static_cast<unsigned int>(kRsMultimemThreads);
         rt.launch(
             kernel,
             deep_jit::cuda::LaunchOptions{
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = 0,
                 .grid_dim = dim3(static_cast<unsigned int>(num_sms), 1, 1),
-                .block_dim = dim3(static_cast<unsigned int>(kRsMultimemThreads), 1, 1),
+                .block_dim = dim3(rs_mm_threads, 1, 1),
             },
             extra_mul,
             extra_post_mul,

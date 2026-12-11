@@ -36,10 +36,18 @@
 namespace pace_jit::ag {
 
 constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
+constexpr int kAgMultimemWgThreads = 256;
+constexpr int kAgMultimemProdThreads = 256;
+constexpr int kAgMultimemConsThreads = 256;
 constexpr int kAgMultimemThreads = 256;
 constexpr int kAgMultimemUnroll = 4;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+
+template <int kThreads>
+__device__ __forceinline__ void ag_mm_wg_sync(int bar_id) {
+    asm volatile("bar.sync %0, %1;" :: "r"(bar_id), "n"(kThreads) : "memory");
+}
 
 __device__ __forceinline__ uint4 ag_mm_ld_nc_u4(const uint4* ptr) {
     uint4 v;
@@ -114,25 +122,27 @@ __device__ __forceinline__ void ag_mm_wait_sig_ge(
     }
 }
 
-template <bool kWriteRdma, bool kWriteOut>
+template <bool kWriteRdma, bool kWriteOut, int kGroupThreads = kAgMultimemWgThreads>
 __device__ __forceinline__ void ag_mm_bcast_contiguous(
     const uint4* src,
     uint4* mm_dst,
     uint4* out_dst,
     uint4* rdma_dst,
-    size_t n_v4) {
-    constexpr size_t kStride = static_cast<size_t>(kAgMultimemThreads) * static_cast<size_t>(kAgMultimemUnroll);
+    size_t n_v4,
+    size_t wg_tid) {
+    constexpr int kUnroll = 8;
+    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
     const size_t main_n = (n_v4 / kStride) * kStride;
-    size_t i = static_cast<size_t>(threadIdx.x);
+    size_t i = wg_tid;
     for (; i < main_n; i += kStride) {
-        uint4 v[kAgMultimemUnroll];
+        uint4 v[kUnroll];
         #pragma unroll
-        for (int u = 0; u < kAgMultimemUnroll; ++u) {
-            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kAgMultimemThreads);
+        for (int u = 0; u < kUnroll; ++u) {
+            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kGroupThreads);
         }
         #pragma unroll
-        for (int u = 0; u < kAgMultimemUnroll; ++u) {
-            const size_t idx = i + static_cast<size_t>(u) * kAgMultimemThreads;
+        for (int u = 0; u < kUnroll; ++u) {
+            const size_t idx = i + static_cast<size_t>(u) * kGroupThreads;
             ag_mm_st_v4(mm_dst + idx, v[u]);
             if constexpr (kWriteOut) {
                 ag_mm_st_cs_u4(out_dst + idx, v[u]);
@@ -142,46 +152,41 @@ __device__ __forceinline__ void ag_mm_bcast_contiguous(
             }
         }
     }
-    #pragma unroll
-    for (int u = 0; u < kAgMultimemUnroll; ++u) {
-        const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kAgMultimemThreads;
-        if (idx < n_v4) {
-            const uint4 v = ag_mm_ld_nc_u4(src + idx);
-            ag_mm_st_v4(mm_dst + idx, v);
-            if constexpr (kWriteOut) {
-                ag_mm_st_cs_u4(out_dst + idx, v);
-            }
-            if constexpr (kWriteRdma) {
-                ag_mm_st_cs_u4(rdma_dst + idx, v);
-            }
+    for (size_t idx = main_n + wg_tid; idx < n_v4; idx += static_cast<size_t>(kGroupThreads)) {
+        const uint4 v = ag_mm_ld_nc_u4(src + idx);
+        ag_mm_st_v4(mm_dst + idx, v);
+        if constexpr (kWriteOut) {
+            ag_mm_st_cs_u4(out_dst + idx, v);
+        }
+        if constexpr (kWriteRdma) {
+            ag_mm_st_cs_u4(rdma_dst + idx, v);
         }
     }
 }
 
+template <int kGroupThreads = kAgMultimemWgThreads>
 __device__ __forceinline__ void ag_mm_copy_local_contiguous(
     const uint4* src,
     uint4* dst,
-    size_t n_v4) {
-    constexpr size_t kStride = static_cast<size_t>(kAgMultimemThreads) * static_cast<size_t>(kAgMultimemUnroll);
+    size_t n_v4,
+    size_t wg_tid) {
+    constexpr int kUnroll = 4;
+    constexpr size_t kStride = static_cast<size_t>(kGroupThreads) * static_cast<size_t>(kUnroll);
     const size_t main_n = (n_v4 / kStride) * kStride;
-    size_t i = static_cast<size_t>(threadIdx.x);
+    size_t i = wg_tid;
     for (; i < main_n; i += kStride) {
-        uint4 v[kAgMultimemUnroll];
+        uint4 v[kUnroll];
         #pragma unroll
-        for (int u = 0; u < kAgMultimemUnroll; ++u) {
-            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kAgMultimemThreads);
+        for (int u = 0; u < kUnroll; ++u) {
+            v[u] = ag_mm_ld_nc_u4(src + i + static_cast<size_t>(u) * kGroupThreads);
         }
         #pragma unroll
-        for (int u = 0; u < kAgMultimemUnroll; ++u) {
-            ag_mm_st_cs_u4(dst + i + static_cast<size_t>(u) * kAgMultimemThreads, v[u]);
+        for (int u = 0; u < kUnroll; ++u) {
+            ag_mm_st_cs_u4(dst + i + static_cast<size_t>(u) * kGroupThreads, v[u]);
         }
     }
-    #pragma unroll
-    for (int u = 0; u < kAgMultimemUnroll; ++u) {
-        const size_t idx = main_n + static_cast<size_t>(threadIdx.x) + static_cast<size_t>(u) * kAgMultimemThreads;
-        if (idx < n_v4) {
-            ag_mm_st_cs_u4(dst + idx, ag_mm_ld_nc_u4(src + idx));
-        }
+    for (size_t idx = main_n + wg_tid; idx < n_v4; idx += static_cast<size_t>(kGroupThreads)) {
+        ag_mm_st_cs_u4(dst + idx, ag_mm_ld_nc_u4(src + idx));
     }
 }
 
@@ -189,7 +194,7 @@ __device__ __forceinline__ void ag_mm_copy_local_contiguous(
 
 }  // namespace pace_jit::ag
 
-extern "C" __global__ void __launch_bounds__(pace_jit::ag::kAgMultimemThreads, 1)
+extern "C" __global__ void __launch_bounds__((kSingleNode && kNvlRing >= 2) ? 512 : 256, 1)
 pace_ag_multimem_kernel(
     uint64_t input_ptr,
     uint64_t output_ptr,
@@ -215,7 +220,13 @@ pace_ag_multimem_kernel(
     static_assert(kNvlRing >= 1, "kNvlRing must be >= 1");
     static_assert(kSingleNode || kRdmaRing >= 1, "kRdmaRing must be >= 1 for multi-node");
 
-    constexpr size_t kSubBytes = (kSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
+    constexpr size_t kRawSubBytes = (kSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
+    constexpr bool kUseProducerConsumer = kSingleNode && (kNvlRing >= 2);
+    // Cap per-slot sub-chunk to 32 KiB in single-node Producer/Consumer mode so 256 MiB
+    // pipelines 8 slots instead of 4 (87.5% steady-state NVLink TX + local HBM drain overlap).
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 32768ull)
+        ? 32768ull
+        : kRawSubBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0, "kSubBytes must be >= 256 and 16B-aligned");
 
     constexpr size_t kPerSmSigBytes = align_up<size_t>(
@@ -316,13 +327,21 @@ pace_ag_multimem_kernel(
         return lo;
     };
 
+    constexpr int kProdT = kUseProducerConsumer ? kAgMultimemProdThreads : kAgMultimemWgThreads;
+    constexpr int kConsT = kUseProducerConsumer ? kAgMultimemConsThreads : kAgMultimemWgThreads;
+    const bool is_prod = (!kUseProducerConsumer) || (static_cast<int>(threadIdx.x) < kAgMultimemProdThreads);
+    const size_t prod_tid = static_cast<size_t>(threadIdx.x);
+    const size_t cons_tid = kUseProducerConsumer
+        ? static_cast<size_t>(static_cast<int>(threadIdx.x) - kAgMultimemProdThreads)
+        : static_cast<size_t>(threadIdx.x);
+
     auto store_local_to_output = [&](const uint8_t* src_buf, int src_rank, uint64_t v_off, size_t nbytes, int t_hint) {
         if constexpr (kSingleTensor) {
             uint8_t* out_p = output_u8 + static_cast<uint64_t>(src_rank) * tensor_bytes + v_off;
-            ag_mm_copy_local_contiguous(
+            ag_mm_copy_local_contiguous<kConsT>(
                 reinterpret_cast<const uint4*>(src_buf),
                 reinterpret_cast<uint4*>(out_p),
-                nbytes >> 4);
+                nbytes >> 4, cons_tid);
         } else {
             int t = t_hint;
             const uint64_t t_lb0 = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
@@ -330,10 +349,10 @@ pace_ag_multimem_kernel(
                 uint8_t* out_p = reinterpret_cast<uint8_t*>(s_output_ptrs[t])
                     + static_cast<uint64_t>(src_rank) * s_tensor_bytes[t]
                     + (v_off - t_lb0);
-                ag_mm_copy_local_contiguous(
+                ag_mm_copy_local_contiguous<kConsT>(
                     reinterpret_cast<const uint4*>(src_buf),
                     reinterpret_cast<uint4*>(out_p),
-                    nbytes >> 4);
+                    nbytes >> 4, cons_tid);
             } else {
                 uint64_t cur = v_off;
                 size_t buf_off = 0;
@@ -347,10 +366,10 @@ pace_ag_multimem_kernel(
                     uint8_t* out_p = reinterpret_cast<uint8_t*>(s_output_ptrs[t])
                         + static_cast<uint64_t>(src_rank) * s_tensor_bytes[t]
                         + (cur - t_lb);
-                    ag_mm_copy_local_contiguous(
+                    ag_mm_copy_local_contiguous<kConsT>(
                         reinterpret_cast<const uint4*>(src_buf + buf_off),
                         reinterpret_cast<uint4*>(out_p),
-                        sub >> 4);
+                        sub >> 4, cons_tid);
                     cur += sub;
                     buf_off += sub;
                     rem -= sub;
@@ -358,6 +377,144 @@ pace_ag_multimem_kernel(
             }
         }
     };
+
+    auto emit_bcast_input = [&](uint8_t* mm_slot_dst, uint8_t* rdma_send_p, bool do_rdma,
+                                int my_src_rank, uint64_t v_off, size_t bytes_local, int t_start) {
+        const size_t n_v4 = bytes_local >> 4;
+        if constexpr (kSingleTensor) {
+            const uint4* in_v4 = reinterpret_cast<const uint4*>(input_u8 + v_off);
+            uint4* out_v4 = reinterpret_cast<uint4*>(
+                output_u8 + static_cast<uint64_t>(my_src_rank) * tensor_bytes + v_off);
+            if (!kSingleNode && do_rdma) {
+                ag_mm_bcast_contiguous<true, true, kProdT>(
+                    in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
+                    out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4, prod_tid);
+            } else {
+                ag_mm_bcast_contiguous<false, true, kProdT>(
+                    in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
+                    out_v4, nullptr, n_v4, prod_tid);
+            }
+        } else {
+            int t = t_start;
+            const uint64_t t_lb0 = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
+            if (v_off + static_cast<uint64_t>(bytes_local) <= s_prefix_bytes[t]) {
+                const uint4* in_v4 = reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const uint8_t*>(s_input_ptrs[t]) + (v_off - t_lb0));
+                uint4* out_v4 = reinterpret_cast<uint4*>(
+                    reinterpret_cast<uint8_t*>(s_output_ptrs[t])
+                    + static_cast<uint64_t>(my_src_rank) * s_tensor_bytes[t]
+                    + (v_off - t_lb0));
+                if (!kSingleNode && do_rdma) {
+                    ag_mm_bcast_contiguous<true, true, kProdT>(
+                        in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
+                        out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4, prod_tid);
+                } else {
+                    ag_mm_bcast_contiguous<false, true, kProdT>(
+                        in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
+                        out_v4, nullptr, n_v4, prod_tid);
+                }
+            } else {
+                uint64_t cur = v_off;
+                size_t buf_off = 0;
+                size_t rem = bytes_local;
+                while (rem > 0) {
+                    while (t < num_tensors && cur >= s_prefix_bytes[t]) {
+                        ++t;
+                    }
+                    const uint64_t t_lb = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
+                    const size_t sub = ag_min<size_t>(rem, static_cast<size_t>(s_prefix_bytes[t] - cur));
+                    const uint4* in_v4 = reinterpret_cast<const uint4*>(
+                        reinterpret_cast<const uint8_t*>(s_input_ptrs[t]) + (cur - t_lb));
+                    uint4* out_v4 = reinterpret_cast<uint4*>(
+                        reinterpret_cast<uint8_t*>(s_output_ptrs[t])
+                        + static_cast<uint64_t>(my_src_rank) * s_tensor_bytes[t]
+                        + (cur - t_lb));
+                    if (!kSingleNode && do_rdma) {
+                        ag_mm_bcast_contiguous<true, true, kProdT>(
+                            in_v4, reinterpret_cast<uint4*>(mm_slot_dst + buf_off),
+                            out_v4, reinterpret_cast<uint4*>(rdma_send_p + buf_off), sub >> 4, prod_tid);
+                    } else {
+                        ag_mm_bcast_contiguous<false, true, kProdT>(
+                            in_v4, reinterpret_cast<uint4*>(mm_slot_dst + buf_off),
+                            out_v4, nullptr, sub >> 4, prod_tid);
+                    }
+                    cur += sub;
+                    buf_off += sub;
+                    rem -= sub;
+                }
+            }
+        }
+    };
+
+    if constexpr (kUseProducerConsumer) {
+        // Asymmetric full-duplex single-node NVLS Multimem:
+        //   Producer (128 threads): 1-shard multimem.st NVLink broadcast (+ own output)
+        //   Consumer (384 threads): (Nlr-1)-shard local HBM drain -> output
+        if (is_prod) {
+            for (uint64_t s = 0; s < sm_slots; ++s) {
+                const uint64_t nvl_step = mm_base_slot + s;
+                const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(kSubBytes);
+                const size_t bytes_local = static_cast<size_t>(
+                    ag_min<uint64_t>(static_cast<uint64_t>(kSubBytes), sm_byte_end - v_off));
+                const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kNvlRing));
+                const uint64_t ep = nvl_step / static_cast<uint64_t>(kNvlRing) + 1ull;
+
+                if (prod_tid == 0 && ep > 1ull) {
+                    const uint32_t ack_target = static_cast<uint32_t>((ep - 1ull) * static_cast<uint64_t>(kNumLocalRanks));
+                    ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                        local_ack_sig + m, ack_target, "mm_ack",
+                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                }
+                ag_mm_wg_sync<kAgMultimemProdThreads>(1);
+
+                uint8_t* mm_slot_dst = mm_nvl_recv
+                    + static_cast<size_t>(m) * kSlotBytes
+                    + static_cast<size_t>(local_rank) * kSubBytes;
+                const int t_start = kSingleTensor ? 0 : find_tensor_byte(v_off);
+                emit_bcast_input(mm_slot_dst, nullptr, false, local_rank, v_off, bytes_local, t_start);
+
+                ag_mm_wg_sync<kAgMultimemProdThreads>(1);
+                if (prod_tid == 0) {
+                    ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                }
+            }
+        } else {
+            for (uint64_t s = 0; s < sm_slots; ++s) {
+                const uint64_t nvl_step = mm_base_slot + s;
+                const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(kSubBytes);
+                const size_t bytes_local = static_cast<size_t>(
+                    ag_min<uint64_t>(static_cast<uint64_t>(kSubBytes), sm_byte_end - v_off));
+                const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kNvlRing));
+                const uint64_t ep = nvl_step / static_cast<uint64_t>(kNvlRing) + 1ull;
+
+                if (cons_tid == 0) {
+                    const uint32_t data_target = static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                    ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                        local_data_sig + m, data_target, "mm_data",
+                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                }
+                ag_mm_wg_sync<kAgMultimemConsThreads>(2);
+
+                const uint8_t* local_slot_base = buf.nvl_recv_slot(m);
+                const int t_start = kSingleTensor ? 0 : find_tensor_byte(v_off);
+                for (int off = 1; off < kNumLocalRanks; ++off) {
+                    const int r = (local_rank + off) % kNumLocalRanks;
+                    const uint8_t* peer_src = local_slot_base + static_cast<size_t>(r) * kSubBytes;
+                    store_local_to_output(peer_src, r, v_off, bytes_local, t_start);
+                }
+
+                ag_mm_wg_sync<kAgMultimemConsThreads>(2);
+                if (cons_tid == 0) {
+                    ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            st_na_global(local_base_slot_ptr, mm_base_slot + sm_slots);
+        }
+        return;
+    }
 
     uint64_t last_nvl_step = 0;
     for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
@@ -413,96 +570,34 @@ pace_ag_multimem_kernel(
 
             // Phase B: 1-hop hardware multicast broadcast (+ own output shard + optional RDMA send staging)
             if (n == 0) {
-                if constexpr (kSingleTensor) {
-                    const uint4* in_v4 = reinterpret_cast<const uint4*>(input_u8 + v_off);
-                    uint4* out_v4 = reinterpret_cast<uint4*>(
-                        output_u8 + static_cast<uint64_t>(my_src_rank) * tensor_bytes + v_off);
-                    if (!kSingleNode && do_rdma) {
-                        ag_mm_bcast_contiguous<true, true>(
-                            in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
-                            out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4);
-                    } else {
-                        ag_mm_bcast_contiguous<false, true>(
-                            in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
-                            out_v4, nullptr, n_v4);
-                    }
-                } else {
-                    int t = t_start;
-                    const uint64_t t_lb0 = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
-                    if (v_off + static_cast<uint64_t>(bytes_local) <= s_prefix_bytes[t]) {
-                        const uint4* in_v4 = reinterpret_cast<const uint4*>(
-                            reinterpret_cast<const uint8_t*>(s_input_ptrs[t]) + (v_off - t_lb0));
-                        uint4* out_v4 = reinterpret_cast<uint4*>(
-                            reinterpret_cast<uint8_t*>(s_output_ptrs[t])
-                            + static_cast<uint64_t>(my_src_rank) * s_tensor_bytes[t]
-                            + (v_off - t_lb0));
-                        if (!kSingleNode && do_rdma) {
-                            ag_mm_bcast_contiguous<true, true>(
-                                in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
-                                out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4);
-                        } else {
-                            ag_mm_bcast_contiguous<false, true>(
-                                in_v4, reinterpret_cast<uint4*>(mm_slot_dst),
-                                out_v4, nullptr, n_v4);
-                        }
-                    } else {
-                        uint64_t cur = v_off;
-                        size_t buf_off = 0;
-                        size_t rem = bytes_local;
-                        while (rem > 0) {
-                            while (t < num_tensors && cur >= s_prefix_bytes[t]) {
-                                ++t;
-                            }
-                            const uint64_t t_lb = (t == 0) ? 0ull : s_prefix_bytes[t - 1];
-                            const size_t sub = ag_min<size_t>(rem, static_cast<size_t>(s_prefix_bytes[t] - cur));
-                            const uint4* in_v4 = reinterpret_cast<const uint4*>(
-                                reinterpret_cast<const uint8_t*>(s_input_ptrs[t]) + (cur - t_lb));
-                            uint4* out_v4 = reinterpret_cast<uint4*>(
-                                reinterpret_cast<uint8_t*>(s_output_ptrs[t])
-                                + static_cast<uint64_t>(my_src_rank) * s_tensor_bytes[t]
-                                + (cur - t_lb));
-                            if (!kSingleNode && do_rdma) {
-                                ag_mm_bcast_contiguous<true, true>(
-                                    in_v4, reinterpret_cast<uint4*>(mm_slot_dst + buf_off),
-                                    out_v4, reinterpret_cast<uint4*>(rdma_send_p + buf_off), sub >> 4);
-                            } else {
-                                ag_mm_bcast_contiguous<false, true>(
-                                    in_v4, reinterpret_cast<uint4*>(mm_slot_dst + buf_off),
-                                    out_v4, nullptr, sub >> 4);
-                            }
-                            cur += sub;
-                            buf_off += sub;
-                            rem -= sub;
-                        }
-                    }
-                }
+                emit_bcast_input(mm_slot_dst, rdma_send_p, do_rdma, my_src_rank, v_off, bytes_local, t_start);
             } else {
                 const uint8_t* rdma_recv_p = buf.rdma_recv_slot(rdma_recv_slot_idx);
                 if constexpr (kSingleTensor) {
                     uint4* out_v4 = reinterpret_cast<uint4*>(
                         output_u8 + static_cast<uint64_t>(my_src_rank) * tensor_bytes + v_off);
                     if (do_rdma) {
-                        ag_mm_bcast_contiguous<true, true>(
+                        ag_mm_bcast_contiguous<true, true, kProdT>(
                             reinterpret_cast<const uint4*>(rdma_recv_p),
                             reinterpret_cast<uint4*>(mm_slot_dst),
-                            out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4);
+                            out_v4, reinterpret_cast<uint4*>(rdma_send_p), n_v4, prod_tid);
                     } else {
-                        ag_mm_bcast_contiguous<false, true>(
+                        ag_mm_bcast_contiguous<false, true, kProdT>(
                             reinterpret_cast<const uint4*>(rdma_recv_p),
                             reinterpret_cast<uint4*>(mm_slot_dst),
-                            out_v4, nullptr, n_v4);
+                            out_v4, nullptr, n_v4, prod_tid);
                     }
                 } else {
                     if (do_rdma) {
-                        ag_mm_bcast_contiguous<true, false>(
+                        ag_mm_bcast_contiguous<true, false, kProdT>(
                             reinterpret_cast<const uint4*>(rdma_recv_p),
                             reinterpret_cast<uint4*>(mm_slot_dst),
-                            nullptr, reinterpret_cast<uint4*>(rdma_send_p), n_v4);
+                            nullptr, reinterpret_cast<uint4*>(rdma_send_p), n_v4, prod_tid);
                     } else {
-                        ag_mm_bcast_contiguous<false, false>(
+                        ag_mm_bcast_contiguous<false, false, kProdT>(
                             reinterpret_cast<const uint4*>(rdma_recv_p),
                             reinterpret_cast<uint4*>(mm_slot_dst),
-                            nullptr, nullptr, n_v4);
+                            nullptr, nullptr, n_v4, prod_tid);
                     }
                     store_local_to_output(rdma_recv_p, my_src_rank, v_off, bytes_local, t_start);
                 }

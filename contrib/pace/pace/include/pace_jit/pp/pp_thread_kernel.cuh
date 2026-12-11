@@ -180,8 +180,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                         item.flags = kTaskSentinel;
                     }
                     if constexpr (kUseGinInter) {
-                        if ((item.flags & kTaskGinSend) != 0u &&
-                            gin_unflushed >= static_cast<uint32_t>(params.send_ring_depth)) {
+                        if ((item.flags & kTaskGinFlushBefore) != 0u) {
                             ncclGin gin{params.dev_comm, sm_id};
                             if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
                             gin.flush(ncclCoopThread());
@@ -194,14 +193,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 pp_wg_sync<1, kSingleGroup>();
                 const PPWorkItem task = s_cur[kSendDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
-                    if constexpr (kUseGinInter) {
-                        if (wg_tid == 0 && gin_unflushed > 0u) {
-                            ncclGin gin{params.dev_comm, sm_id};
-                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
-                            gin.flush(ncclCoopThread());
-                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
-                        }
-                    }
+                    (void)gin_unflushed;
                     break;
                 }
                 pp_group_copy<kAligned16, kUseF8>(

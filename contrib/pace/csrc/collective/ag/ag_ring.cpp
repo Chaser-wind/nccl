@@ -291,19 +291,20 @@ void allgather_ring_func(
                                       cudaMemcpyHostToDevice, stream));
         }
         const std::string tag = std::format(
-            "pace_ag_multimem_nl{}_nr{}_st{}_r{}_{}_sb{}",
+            "pace_ag_multimem_v2_nl{}_nr{}_st{}_r{}_{}_sb{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes);
         const std::string src = build_multimem_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
             nvl_ring, rdma_ring, slot_bytes);
         const auto kernel = rt.compile(tag, src);
+        const unsigned int mm_threads = (single_node && nvl_ring >= 2) ? 512u : static_cast<unsigned int>(kAgMultimemThreads);
         rt.launch(
             kernel,
             deep_jit::cuda::LaunchOptions{
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = 0,
                 .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
-                .block_dim = dim3(static_cast<unsigned int>(kAgMultimemThreads), 1, 1),
+                .block_dim = dim3(mm_threads, 1, 1),
                 .cooperative = false,
             },
             single_in_ptr,

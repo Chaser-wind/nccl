@@ -110,13 +110,18 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
     HOST_ASSERT(num_tensors <= kMaxArgs);
     constexpr int64_t numel_align = 8; // float4 alignment for kernel output
     auto compute_stream = at::cuda::getCurrentCUDAStream();
-    auto launch_stream = comm.launch.kstream;
+    const bool use_kernel = (comm.launch.num_sms > 0);
+    auto launch_stream = (use_kernel && !async && !previous_event.has_value())
+        ? compute_stream
+        : comm.launch.kstream;
     int capture_round_n = comm.buffer.round_n;
     comm.buffer.round_n += 1;
-    if (previous_event.has_value()) {
-        stream_wait(launch_stream, previous_event.value());
-    } else {
-        stream_wait(launch_stream, compute_stream);
+    if (launch_stream != compute_stream) {
+        if (previous_event.has_value()) {
+            stream_wait(launch_stream, previous_event.value());
+        } else {
+            stream_wait(launch_stream, compute_stream);
+        }
     }
     std::vector<torch::Tensor> results(num_tensors);
     size_t total_chunk_bytes = 0;
@@ -221,7 +226,6 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         comm.FillArgs(u64s);
         CUCHECK(cuStreamBatchMemOp(launch_stream, u64s, comm.launch.mparam, 0));
     }
-    const bool use_kernel = (comm.launch.num_sms > 0);
     if (use_kernel) {
         scattergather_kernel_func(
             args_host, args_dev, num_tensors,
@@ -262,7 +266,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
     }
     if (async) {
         event = EventHandle(launch_stream);
-    } else {
+    } else if (launch_stream != compute_stream) {
         stream_wait(compute_stream, launch_stream);
     }
     // Return args_cpu to keep reference (prevents early release of pinned memory)

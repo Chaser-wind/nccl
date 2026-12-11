@@ -290,9 +290,10 @@ int PPComm::Connect(pybind11::bytearray head_info) {
     if (num_inter_peers_ > 0) {
         if (num_sms_ > 0 && inter_gin_sms_ > 0 && comm.transport.gin_active) {
             use_gin_inter_ = true;
-            const size_t seq_bytes =
-                static_cast<size_t>(inter_gin_sms_) *
-                static_cast<size_t>(num_inter_peers_) * 2 * sizeof(uint64_t);
+            const size_t seq_entries =
+                static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(num_inter_peers_) * 2 +
+                static_cast<size_t>(inter_gin_sms_);
+            const size_t seq_bytes = seq_entries * sizeof(uint64_t);
             try {
                 CUDACHECK(cudaMalloc(&gin_seq_buf_, seq_bytes));
                 CUDACHECK(cudaMemsetAsync(gin_seq_buf_, 0, seq_bytes, comm.launch.kstream.stream()));

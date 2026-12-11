@@ -91,8 +91,7 @@ __device__ __forceinline__ void run_tma_store_loop(
             break;
         }
         if constexpr (!kIsRecv && kUseGinInter) {
-            if ((task.flags & kTaskGinSend) != 0u &&
-                gin_unflushed >= static_cast<uint32_t>(params.send_ring_depth)) {
+            if ((task.flags & kTaskGinFlushBefore) != 0u) {
                 ncclGin gin{params.dev_comm, sm_id};
                 if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
                 gin.flush(ncclCoopThread());
@@ -114,16 +113,9 @@ __device__ __forceinline__ void run_tma_store_loop(
                     meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, store_iter, /*evict_first=*/true);
                 ++store_iter;
             }
-            // Order async-proxy TMA Loads from staging slot before generic-proxy
-            // ACK signal release so the peer / NIC / IB host thread cannot overwrite
-            // the staging slot while TMA reads are still unordered in the proxy.
-            if ((task.flags & kTaskSysScope) != 0u) {
-                tma_store_gmem_fence<2>();
-            } else {
-                tma_store_gmem_fence<1>();
-            }
             if constexpr (kUseGinInter) {
                 if ((task.flags & kTaskGinRecv) != 0u) {
+                    // TMA Load from inter_recv -> SMEM already completed via mbarrier_wait_parity(&full).
                     ncclGin gin{params.dev_comm, sm_id};
                     ncclTeam world = ncclTeamWorld(params.dev_comm);
                     if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
@@ -132,6 +124,13 @@ __device__ __forceinline__ void run_tma_store_loop(
                     if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
                     continue;
                 }
+            }
+            // Order async-proxy TMA Loads from staging slot before generic-proxy
+            // ACK signal release for intra-NVLink / mapped-host IB flags.
+            if ((task.flags & kTaskSysScope) != 0u) {
+                tma_store_gmem_fence<2>();
+            } else {
+                tma_store_gmem_fence<1>();
             }
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         } else {
@@ -167,14 +166,7 @@ __device__ __forceinline__ void run_tma_store_loop(
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         }
     }
-    if constexpr (!kIsRecv && kUseGinInter) {
-        if (gin_unflushed > 0u) {
-            ncclGin gin{params.dev_comm, sm_id};
-            if constexpr (kHasOtherDir) pp_gin_lock(s_gin_lock);
-            gin.flush(ncclCoopThread());
-            if constexpr (kHasOtherDir) pp_gin_unlock(s_gin_lock);
-        }
-    }
+    (void)gin_unflushed;
     if constexpr (kIsRecv) {
         if (store_iter > 0u) {
             pace_jit::tma_ring_drain_and_fence<false>();

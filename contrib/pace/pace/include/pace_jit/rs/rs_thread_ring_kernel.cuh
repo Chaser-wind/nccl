@@ -1043,9 +1043,9 @@ pace_reduce_scatter_thread_ring(
         }
         __syncthreads();
 
-        constexpr size_t kMinSlotUnits = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        constexpr size_t kMinSlotUnits = ceil_div<size_t>(65536ULL, kWireUnitBytes);
         size_t eff_slot_units = kSlotUnits;
-        constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kWG >= 2) ? kWG : 1) * 4ULL;
+        constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kWG >= 2) ? kWG : 1);
         if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
             eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
             if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;

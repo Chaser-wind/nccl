@@ -31,6 +31,8 @@ constexpr int kThreadGroupSize = 256;
 constexpr size_t kMinSubSlotBytes = 16384;  // 16 KiB minimum per-SM intra sub-slot
 constexpr size_t kSigBlockBytes = 64;       // 8 * uint64_t (1 cache line per peer x SM)
 constexpr size_t kDescAlignBytes = 64;
+constexpr int kMaxPPGinSms = 16;
+constexpr int kMaxPPGinSignals = 4096;
 
 struct InterPeerOpState {
     uint8_t* ptr = nullptr;
@@ -56,7 +58,8 @@ std::string build_pp_tma_source(
     int chunk_bytes,
     int stages,
     bool has_send,
-    bool has_recv)
+    bool has_recv,
+    bool use_gin_inter)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -66,13 +69,15 @@ std::string build_pp_tma_source(
         "constexpr int kStages = {};\n"
         "constexpr bool kHasSend = {};\n"
         "constexpr bool kHasRecv = {};\n"
+        "constexpr bool kUseGinInter = {};\n"
         "#include <pace_jit/pp/pp_tma_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
         chunk_bytes,
         stages,
         has_send ? "true" : "false",
-        has_recv ? "true" : "false");
+        has_recv ? "true" : "false",
+        use_gin_inter ? "true" : "false");
 }
 
 std::string build_pp_thread_source(
@@ -81,7 +86,8 @@ std::string build_pp_thread_source(
     bool has_send,
     bool has_recv,
     bool aligned16,
-    bool use_f8)
+    bool use_f8,
+    bool use_gin_inter)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -91,13 +97,15 @@ std::string build_pp_thread_source(
         "constexpr bool kHasRecv = {};\n"
         "constexpr bool kAligned16 = {};\n"
         "constexpr bool kUseF8 = {};\n"
+        "constexpr bool kUseGinInter = {};\n"
         "#include <pace_jit/pp/pp_thread_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
         has_send ? "true" : "false",
         has_recv ? "true" : "false",
         aligned16 ? "true" : "false",
-        use_f8 ? "true" : "false");
+        use_f8 ? "true" : "false",
+        use_gin_inter ? "true" : "false");
 }
 
 void group_intra_ops(
@@ -128,6 +136,71 @@ void group_intra_ops(
         });
         out_ops.insert(out_ops.end(), vec.begin(), vec.end());
     }
+}
+
+void group_gin_ops(
+    const std::vector<P2POpDesc>& ops,
+    int my_rank,
+    int nvl,
+    int num_inter_peers,
+    std::vector<PPGinPeerBucket>& out_buckets,
+    std::vector<PPGinOp>& out_ops)
+{
+    std::vector<std::vector<PPGinOp>> by_peer(static_cast<size_t>(num_inter_peers));
+    for (const auto& op : ops) {
+        if (op.nbytes == 0) continue;
+        const int dense_peer = dense_inter_peer_idx(op.peer, my_rank, nvl);
+        by_peer[static_cast<size_t>(dense_peer)].push_back(PPGinOp{
+            reinterpret_cast<uint64_t>(op.ptr),
+            static_cast<uint64_t>(op.nbytes),
+            static_cast<int32_t>(op.peer),
+            static_cast<int32_t>(dense_peer),
+        });
+    }
+    for (int dp = 0; dp < num_inter_peers; ++dp) {
+        const auto& vec = by_peer[static_cast<size_t>(dp)];
+        if (vec.empty()) continue;
+        const int peer_world = vec[0].peer_world;
+        const int my_dense_at_peer = dense_inter_peer_idx(my_rank, peer_world, nvl);
+        out_buckets.push_back(PPGinPeerBucket{
+            static_cast<int32_t>(peer_world),
+            static_cast<int32_t>(dp),
+            static_cast<int32_t>(my_dense_at_peer),
+            static_cast<int32_t>(out_ops.size()),
+            static_cast<int32_t>(vec.size()),
+            0,
+        });
+        out_ops.insert(out_ops.end(), vec.begin(), vec.end());
+    }
+}
+
+int try_fill_inline_gin_ops(
+    const std::vector<P2POpDesc>& ops,
+    int my_rank,
+    int nvl,
+    PPGinInlineOp out_inline[2])
+{
+    int count = 0;
+    for (const auto& op : ops) {
+        if (op.nbytes == 0) continue;
+        if (count >= 2) return 0;
+        const int dense_peer = dense_inter_peer_idx(op.peer, my_rank, nvl);
+        if (count == 1 && out_inline[0].dense_peer == dense_peer) {
+            return 0;
+        }
+        out_inline[count++] = PPGinInlineOp{
+            reinterpret_cast<uint64_t>(op.ptr),
+            static_cast<uint64_t>(op.nbytes),
+            static_cast<int32_t>(op.peer),
+            static_cast<int32_t>(dense_peer),
+            static_cast<int32_t>(dense_inter_peer_idx(my_rank, op.peer, nvl)),
+            0,
+        };
+    }
+    if (count == 2 && out_inline[0].dense_peer > out_inline[1].dense_peer) {
+        std::swap(out_inline[0], out_inline[1]);
+    }
+    return count;
 }
 
 void check_ops_alignment(
@@ -173,6 +246,34 @@ void compute_pp_sm_layout(
     // Align down to 32 bytes so every SM sub-slot is 32B-aligned (float8 & TMA 16B).
     out_sub_slot_bytes = (slot_bytes / static_cast<size_t>(out_intra_active_sms)) & ~size_t(31);
     HOST_ASSERT(out_sub_slot_bytes >= kMinSubSlotBytes);
+}
+
+void compute_pp_gin_layout(
+    int num_sms,
+    int requested_gin_sms,
+    int num_inter_peers,
+    size_t slot_bytes,
+    int& out_inter_gin_sms,
+    size_t& out_inter_sub_slot_bytes)
+{
+    if (num_sms <= 0 || num_inter_peers <= 0 || slot_bytes < kMinSubSlotBytes) {
+        out_inter_gin_sms = 0;
+        out_inter_sub_slot_bytes = 0;
+        return;
+    }
+    const int cap_sms = (requested_gin_sms > 0)
+        ? std::min(num_sms, std::min(requested_gin_sms, kMaxPPGinSms))
+        : std::min(num_sms, kMaxPPGinSms);
+    const int max_by_slot = std::max(1, static_cast<int>(slot_bytes / kMinSubSlotBytes));
+    const int max_by_sig = kMaxPPGinSignals / (2 * num_inter_peers);
+    if (max_by_sig <= 0) {
+        out_inter_gin_sms = 0;
+        out_inter_sub_slot_bytes = 0;
+        return;
+    }
+    out_inter_gin_sms = std::max(1, std::min(cap_sms, std::min(max_by_slot, max_by_sig)));
+    out_inter_sub_slot_bytes = (slot_bytes / static_cast<size_t>(out_inter_gin_sms)) & ~size_t(31);
+    HOST_ASSERT(out_inter_sub_slot_bytes >= kMinSubSlotBytes);
 }
 
 PPSmExecutor::~PPSmExecutor() {
@@ -243,14 +344,26 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         return;
     }
 
-    if ((has_inter_send || has_inter_recv) && in.inter_ib_engine != nullptr &&
-        in.inter_ib_engine->has_error()) {
+    const bool use_gin_inter = in.use_gin_inter && (has_inter_send || has_inter_recv);
+
+    if ((has_inter_send || has_inter_recv) && !use_gin_inter &&
+        in.inter_ib_engine != nullptr && in.inter_ib_engine->has_error()) {
         throw std::runtime_error(
             "[PACE PPComm] Inter-domain IB engine error: " + in.inter_ib_engine->error_message());
     }
 
     const int nvl = in.nvl_local_ranks;
-    const int grid_sms = (has_inter_send || has_inter_recv) ? in.num_sms : in.intra_active_sms;
+    int grid_sms = in.intra_active_sms;
+    if (has_inter_send || has_inter_recv) {
+        if (use_gin_inter) {
+            HOST_ASSERT(in.inter_gin_sms >= 1);
+            grid_sms = (has_intra_send || has_intra_recv)
+                ? std::max(in.intra_active_sms, in.inter_gin_sms)
+                : in.inter_gin_sms;
+        } else {
+            grid_sms = in.num_sms;
+        }
+    }
 
     bool all_aligned16 = true;
     bool all_aligned32 = true;
@@ -307,6 +420,59 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         params.num_intra_recv_buckets = static_cast<int32_t>(intra_recv_buckets.size());
     }
 
+    // Build inter-domain GIN op descriptors (zero-copy inline for 1-2 distinct peers)
+    // or IB Verbs staging chunks when falling back to PPInterDomainIbEngine.
+    std::vector<PPGinPeerBucket> gin_send_buckets;
+    std::vector<PPGinOp> gin_send_ops;
+    std::vector<PPGinPeerBucket> gin_recv_buckets;
+    std::vector<PPGinOp> gin_recv_ops;
+
+    if (use_gin_inter) {
+        HOST_ASSERT(in.gin_win != nullptr);
+        HOST_ASSERT(in.gin_seq_buf != nullptr);
+        HOST_ASSERT(in.inter_gin_sms >= 1);
+        HOST_ASSERT(in.inter_sub_slot_bytes >= kMinSubSlotBytes);
+        HOST_ASSERT(in.send_ring_depth > 0);
+
+        params.dev_comm = in.dev_comm;
+        params.gin_win = in.gin_win;
+        params.gin_seq_buf = in.gin_seq_buf;
+        params.inter_recv_base = static_cast<uint64_t>(in.inter_recv_base);
+        params.inter_send_base = static_cast<uint64_t>(in.inter_send_base);
+        params.inter_sub_slot_bytes = static_cast<uint64_t>(in.inter_sub_slot_bytes);
+        params.inter_gin_sms = static_cast<int32_t>(in.inter_gin_sms);
+        params.num_inter_peers = static_cast<int32_t>(in.num_inter_peers);
+        params.inter_ring = static_cast<int32_t>(in.inter_ring);
+        params.send_ring_depth = static_cast<int32_t>(in.send_ring_depth);
+
+        if (has_inter_send) {
+            const int n_inline = try_fill_inline_gin_ops(
+                *in.inter_sends, in.rank, nvl, params.inline_gin_send);
+            if (n_inline > 0) {
+                params.num_gin_send_buckets = static_cast<int32_t>(n_inline);
+                params.use_inline_gin_send = static_cast<int32_t>(n_inline);
+            } else {
+                group_gin_ops(
+                    *in.inter_sends, in.rank, nvl, in.num_inter_peers,
+                    gin_send_buckets, gin_send_ops);
+                params.num_gin_send_buckets = static_cast<int32_t>(gin_send_buckets.size());
+            }
+        }
+        if (has_inter_recv) {
+            const int n_inline = try_fill_inline_gin_ops(
+                *in.inter_recvs, in.rank, nvl, params.inline_gin_recv);
+            if (n_inline > 0) {
+                params.num_gin_recv_buckets = static_cast<int32_t>(n_inline);
+                params.use_inline_gin_recv = static_cast<int32_t>(n_inline);
+            } else {
+                group_gin_ops(
+                    *in.inter_recvs, in.rank, nvl, in.num_inter_peers,
+                    gin_recv_buckets, gin_recv_ops);
+                params.num_gin_recv_buckets = static_cast<int32_t>(gin_recv_buckets.size());
+            }
+        }
+    }
+
     // Build inter-domain send chunks + PPInterTxDesc batch (round-robin across active peers),
     // striping large chunks across up to kMaxInterStripes SMs so HBM staging saturates
     // >1 TB/s without 64-way atomic contention or starving intra-NVLink SMs.
@@ -316,7 +482,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     std::vector<PPInterSendSlotBucket> inter_send_buckets;
     std::vector<PPInterSendChunk> inter_send_chunks;
     size_t num_inter_counters = 0;
-    if (has_inter_send) {
+    if (has_inter_send && !use_gin_inter) {
         HOST_ASSERT(in.inter_ib_engine != nullptr);
         HOST_ASSERT(in.inter_send_seq != nullptr && in.local_send_cursor != nullptr);
         HOST_ASSERT(in.send_ring_depth > 0);
@@ -442,7 +608,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     // (each SM processes recv_seq in strict monotonic order so causal ordering is preserved).
     std::vector<PPInterRecvPeerBucket> inter_recv_buckets;
     std::vector<PPInterRecvChunk> inter_recv_chunks;
-    if (has_inter_recv) {
+    if (has_inter_recv && !use_gin_inter) {
         HOST_ASSERT(in.inter_ib_engine != nullptr);
         HOST_ASSERT(in.inter_recv_seq != nullptr);
 
@@ -548,9 +714,24 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const size_t sz_xsc = section_bytes(inter_send_chunks.size(), sizeof(PPInterSendChunk));
     const size_t sz_xrb = section_bytes(inter_recv_buckets.size(), sizeof(PPInterRecvPeerBucket));
     const size_t sz_xrc = section_bytes(inter_recv_chunks.size(), sizeof(PPInterRecvChunk));
+    const size_t sz_gsb = section_bytes(gin_send_buckets.size(), sizeof(PPGinPeerBucket));
+    const size_t sz_gso = section_bytes(gin_send_ops.size(), sizeof(PPGinOp));
+    const size_t sz_grb = section_bytes(gin_recv_buckets.size(), sizeof(PPGinPeerBucket));
+    const size_t sz_gro = section_bytes(gin_recv_ops.size(), sizeof(PPGinOp));
+    const size_t gin_send_state_elems =
+        (use_gin_inter && params.num_gin_send_buckets > kMaxSmemGinBuckets)
+            ? static_cast<size_t>(in.inter_gin_sms) * static_cast<size_t>(params.num_gin_send_buckets)
+            : 0;
+    const size_t gin_recv_state_elems =
+        (use_gin_inter && params.num_gin_recv_buckets > kMaxSmemGinBuckets)
+            ? static_cast<size_t>(in.inter_gin_sms) * static_cast<size_t>(params.num_gin_recv_buckets)
+            : 0;
+    const size_t sz_gss = section_bytes(gin_send_state_elems, sizeof(PPBucketState));
+    const size_t sz_grs = section_bytes(gin_recv_state_elems, sizeof(PPBucketState));
     const size_t sz_cnt = section_bytes(num_inter_counters, sizeof(uint32_t));
     const size_t total_desc_bytes =
-        sz_isb + sz_iso + sz_irb + sz_iro + sz_xsb + sz_xsc + sz_xrb + sz_xrc + sz_cnt;
+        sz_isb + sz_iso + sz_irb + sz_iro + sz_xsb + sz_xsc + sz_xrb + sz_xrc +
+        sz_gsb + sz_gso + sz_grb + sz_gro + sz_gss + sz_grs + sz_cnt;
 
     DescSlot* active_slot = nullptr;
     if (total_desc_bytes > 0) {
@@ -584,6 +765,14 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             return dev_ptr;
         };
 
+        auto pack_zero = [&](size_t sec_sz) -> uint8_t* {
+            if (sec_sz == 0) return nullptr;
+            std::memset(active_slot->host_buf + off, 0, sec_sz);
+            uint8_t* dev_ptr = active_slot->dev_buf + off;
+            off += sec_sz;
+            return dev_ptr;
+        };
+
         params.intra_send_buckets = reinterpret_cast<const PPIntraPeerBucket*>(
             pack(intra_send_buckets.data(), intra_send_buckets.size(), sizeof(PPIntraPeerBucket), sz_isb));
         params.intra_send_ops = reinterpret_cast<const PPIntraOp*>(
@@ -600,6 +789,16 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             pack(inter_recv_buckets.data(), inter_recv_buckets.size(), sizeof(PPInterRecvPeerBucket), sz_xrb));
         params.inter_recv_chunks = reinterpret_cast<const PPInterRecvChunk*>(
             pack(inter_recv_chunks.data(), inter_recv_chunks.size(), sizeof(PPInterRecvChunk), sz_xrc));
+        params.gin_send_buckets = reinterpret_cast<const PPGinPeerBucket*>(
+            pack(gin_send_buckets.data(), gin_send_buckets.size(), sizeof(PPGinPeerBucket), sz_gsb));
+        params.gin_send_ops = reinterpret_cast<const PPGinOp*>(
+            pack(gin_send_ops.data(), gin_send_ops.size(), sizeof(PPGinOp), sz_gso));
+        params.gin_recv_buckets = reinterpret_cast<const PPGinPeerBucket*>(
+            pack(gin_recv_buckets.data(), gin_recv_buckets.size(), sizeof(PPGinPeerBucket), sz_grb));
+        params.gin_recv_ops = reinterpret_cast<const PPGinOp*>(
+            pack(gin_recv_ops.data(), gin_recv_ops.size(), sizeof(PPGinOp), sz_gro));
+        params.gin_send_state_gmem = reinterpret_cast<PPBucketState*>(pack_zero(sz_gss));
+        params.gin_recv_state_gmem = reinterpret_cast<PPBucketState*>(pack_zero(sz_grs));
 
         CUDACHECK(cudaMemcpyAsync(
             active_slot->dev_buf, active_slot->host_buf, total_desc_bytes,
@@ -625,10 +824,10 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         const int stages = select_tma_stages(pace::jit::get_device_smem_bytes(), num_dirs);
         const int smem_bytes = num_dirs * stages * kTmaChunkBytes;
         const std::string tag = std::format(
-            "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}",
-            nvl, in.intra_ring, stages, has_send ? 1 : 0, has_recv ? 1 : 0);
+            "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}_gin{}",
+            nvl, in.intra_ring, stages, has_send ? 1 : 0, has_recv ? 1 : 0, use_gin_inter ? 1 : 0);
         const std::string src = build_pp_tma_source(
-            nvl, in.intra_ring, kTmaChunkBytes, stages, has_send, has_recv);
+            nvl, in.intra_ring, kTmaChunkBytes, stages, has_send, has_recv, use_gin_inter);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -643,11 +842,11 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     } else {
         const bool use_f8 = all_aligned32 && (arch_major >= 10);
         const std::string tag = std::format(
-            "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}",
+            "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}",
             nvl, in.intra_ring, has_send ? 1 : 0, has_recv ? 1 : 0,
-            all_aligned16 ? 1 : 0, use_f8 ? 1 : 0);
+            all_aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_gin_inter ? 1 : 0);
         const std::string src = build_pp_thread_source(
-            nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8);
+            nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8, use_gin_inter);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -665,7 +864,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         active_slot->done_evt.emplace(stream);
     }
 
-    if (has_inter_recv && in.inter_ib_engine != nullptr) {
+    if (has_inter_recv && !use_gin_inter && in.inter_ib_engine != nullptr) {
         in.inter_ib_engine->notify_work();
     }
 }

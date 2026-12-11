@@ -207,20 +207,26 @@ class PPComm(BaseComm):
         if num_sms == 0:
             slot_unroll = 64 if num_local_ranks > 8 else 128
             nvl_ring = 4
-            rdma_ring = 8 if is_multinode else 4
+            rdma_ring = 4
         else:
-            # Single-node NVLink favors 8 MiB slots (unroll=512 -> 128 KiB/SM at 64 SMs);
-            # multi-node IB favors 4 MiB slots x 8 inter ring slots for deep RDMA pipelining.
-            if num_local_ranks > 16:
-                slot_unroll = 64
-            elif num_local_ranks > 8:
-                slot_unroll = 128
+            if not is_multinode:
+                if num_local_ranks <= 16:
+                    slot_unroll = 512
+                elif num_local_ranks <= 36:
+                    slot_unroll = 256
+                else:
+                    slot_unroll = 128
+                nvl_ring = 4
+                rdma_ring = 4
             else:
-                slot_unroll = 256 if is_multinode else 512
-            if num_local_ranks <= 8 and num_sms > slot_unroll:
-                slot_unroll = min(512, ((num_sms + 15) // 16) * 16)
-            nvl_ring = 4
-            rdma_ring = 8 if is_multinode else 4
+                if num_local_ranks == 1:
+                    slot_unroll = 128
+                elif num_local_ranks <= 16:
+                    slot_unroll = 256
+                else:
+                    slot_unroll = 128
+                nvl_ring = 4
+                rdma_ring = 8
         if min_buffer_bytes > nvl_ring * slot_unroll * _SLOT_UNIT_BYTES:
             target_slot_bytes = (min_buffer_bytes + 3) // 4
             needed_unroll = (target_slot_bytes + _SLOT_UNIT_BYTES - 1) // _SLOT_UNIT_BYTES

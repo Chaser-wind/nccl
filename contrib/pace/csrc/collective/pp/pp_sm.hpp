@@ -12,6 +12,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
+#include <nccl_device.h>
 
 #include "collective/pp/pp_ib_backend.hpp"
 #include "services/event.hpp"
@@ -20,7 +21,16 @@ namespace pace {
 
 struct P2POpDesc;
 
+constexpr int kMaxSmemGinBuckets = 64;
+
 // Host mirrors of pace_jit::pp POD structs (must match pp_common.cuh byte-for-byte).
+struct alignas(8) PPBucketState {
+    uint64_t seq = 0;
+    int32_t op_idx = 0;
+    int32_t chunk_idx = 0;
+};
+static_assert(sizeof(PPBucketState) == 16, "PPBucketState size mismatch");
+
 struct alignas(16) PPIntraOp {
     uint64_t ptr = 0;
     uint64_t nbytes = 0;
@@ -36,6 +46,34 @@ struct alignas(8) PPIntraPeerBucket {
     int32_t _pad = 0;
 };
 static_assert(sizeof(PPIntraPeerBucket) == 16, "PPIntraPeerBucket size mismatch");
+
+struct alignas(16) PPGinOp {
+    uint64_t ptr = 0;
+    uint64_t nbytes = 0;
+    int32_t peer_world = 0;
+    int32_t dense_peer = 0;
+};
+static_assert(sizeof(PPGinOp) == 32, "PPGinOp size mismatch");
+
+struct alignas(8) PPGinPeerBucket {
+    int32_t peer_world = 0;
+    int32_t dense_peer = 0;
+    int32_t my_dense_at_peer = 0;
+    int32_t op_offset = 0;
+    int32_t op_count = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPGinPeerBucket) == 24, "PPGinPeerBucket size mismatch");
+
+struct alignas(16) PPGinInlineOp {
+    uint64_t ptr = 0;
+    uint64_t nbytes = 0;
+    int32_t peer_world = 0;
+    int32_t dense_peer = 0;
+    int32_t my_dense_at_peer = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(PPGinInlineOp) == 32, "PPGinInlineOp size mismatch");
 
 struct alignas(16) PPInterSendChunk {
     uint64_t user_src = 0;
@@ -114,6 +152,30 @@ struct PPBatchParams {
     int32_t num_inter_recv_buckets = 0;
     int32_t use_inline_send = 0;
     int32_t use_inline_recv = 0;
+
+    ncclDevComm dev_comm{};
+    ncclWindow_t gin_win = nullptr;
+    uint64_t* gin_seq_buf = nullptr;
+    PPBucketState* gin_send_state_gmem = nullptr;
+    PPBucketState* gin_recv_state_gmem = nullptr;
+    uint64_t inter_recv_base = 0;
+    uint64_t inter_send_base = 0;
+    uint64_t inter_sub_slot_bytes = 0;
+    int32_t inter_gin_sms = 0;
+    int32_t num_inter_peers = 0;
+    int32_t inter_ring = 4;
+    int32_t send_ring_depth = 16;
+
+    PPGinInlineOp inline_gin_send[2]{};
+    PPGinInlineOp inline_gin_recv[2]{};
+    const PPGinPeerBucket* gin_send_buckets = nullptr;
+    const PPGinOp* gin_send_ops = nullptr;
+    const PPGinPeerBucket* gin_recv_buckets = nullptr;
+    const PPGinOp* gin_recv_ops = nullptr;
+    int32_t num_gin_send_buckets = 0;
+    int32_t num_gin_recv_buckets = 0;
+    int32_t use_inline_gin_send = 0;
+    int32_t use_inline_gin_recv = 0;
 };
 
 // Compute SM intra-domain sub-slot layout ensuring sub_slot_bytes is 32B-aligned,
@@ -126,6 +188,14 @@ void compute_pp_sm_layout(
     size_t signal_bytes,
     int& out_intra_active_sms,
     size_t& out_sub_slot_bytes);
+
+void compute_pp_gin_layout(
+    int num_sms,
+    int requested_gin_sms,
+    int num_inter_peers,
+    size_t slot_bytes,
+    int& out_inter_gin_sms,
+    size_t& out_inter_sub_slot_bytes);
 
 struct PPSmBatchInput {
     const std::vector<P2POpDesc>* intra_sends = nullptr;
@@ -141,10 +211,13 @@ struct PPSmBatchInput {
     int num_inter_peers = 0;
     int num_sms = 0;
     int intra_active_sms = 1;
+    int inter_gin_sms = 0;
     int kernel_backend = 0;
+    bool use_gin_inter = false;
 
     size_t slot_bytes = 0;
     size_t sub_slot_bytes = 0;
+    size_t inter_sub_slot_bytes = 0;
     size_t buffer_bytes = 0;
     size_t sig_base_offset = 0;
     size_t inter_recv_base = 0;
@@ -152,6 +225,9 @@ struct PPSmBatchInput {
 
     void* data_buffer = nullptr;
     void* signal_buffer = nullptr;
+    ncclDevComm dev_comm{};
+    ncclWindow_t gin_win = nullptr;
+    uint64_t* gin_seq_buf = nullptr;
 
     std::vector<uint64_t>* inter_send_seq = nullptr;
     std::vector<uint64_t>* inter_recv_seq = nullptr;

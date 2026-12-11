@@ -5,9 +5,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -53,7 +58,7 @@ struct PinnedSigRing {
     std::atomic<uint64_t> cursor{0};
 
     PinnedSigRing() {
-        CUDACHECK(cudaHostAlloc(reinterpret_cast<void**>(&buf), kCap * sizeof(uint64_t), cudaHostAllocDefault));
+        CUDACHECK(cudaHostAlloc(reinterpret_cast<void**>(&buf), kCap * sizeof(uint64_t), 0u));
     }
 
     uint64_t* push(uint64_t value) {
@@ -77,7 +82,7 @@ void emit_write_value_64(cudaStream_t stream, CUdeviceptr addr, uint64_t value) 
     param.writeValue.value64 = value;
     param.writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
     const CUresult res = cuStreamBatchMemOp(static_cast<CUstream>(stream), 1, &param, 0);
-    if (res == CUDA_ERROR_INVALID_VALUE) {
+    if (res != CUDA_SUCCESS && static_cast<int>(res) == 1) {
         // Cross-tray MNNVL FABRIC memory (e.g. NVL72 hypernode) does not support
         // cuStreamWriteValue64 / cuStreamBatchMemOp, whereas an 8-byte Copy Engine
         // HtoD transfer from PINNED host memory is 100% asynchronous (never blocks
@@ -105,6 +110,51 @@ void safe_stream_wait(const at::cuda::CUDAStream& dst, const at::cuda::CUDAStrea
     if (dst.id() != src.id()) {
         stream_wait(dst, src);
     }
+}
+
+std::string resolve_pp_sm_inter_backend() {
+    const char* env = std::getenv("PACE_PP_SM_INTER_BACKEND");
+    if (env == nullptr || env[0] == '\0') {
+        return "auto";
+    }
+    std::string val(env);
+    for (char& c : val) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (val == "auto" || val == "gin" || val == "ib_verbs") {
+        return val;
+    }
+    throw std::invalid_argument(
+        "Invalid PACE_PP_SM_INTER_BACKEND='" + std::string(env) +
+        "'; expected 'auto', 'gin', or 'ib_verbs'");
+}
+
+int resolve_pp_gin_sms() {
+    const char* env = std::getenv("PACE_PP_GIN_SMS");
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return 0;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    errno = 0;
+    char* endptr = nullptr;
+    const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val <= 0 || val > INT_MAX) {
+        throw std::invalid_argument(
+            "Invalid PACE_PP_GIN_SMS='" + raw + "'; expected integer > 0");
+    }
+    return static_cast<int>(val);
 }
 
 }  // namespace
@@ -170,10 +220,41 @@ PPComm::PPComm(int rank,
         comm.buffer.buffer_bytes = intra_bytes + inter_recv_bytes + inter_send_bytes;
         comm.buffer.scratch_bytes = 0;
 
-        // PPComm never creates GIN device comms; inter-domain P2P uses PACE's
-        // self-managed ring buffers + one-sided IbVerbsTransport.
+        // 0-SM always uses PPInterDomainIbEngine; SM mode (num_sms > 0) requests
+        // optional all-to-all GIN unless PACE_PP_SM_INTER_BACKEND=ib_verbs.
+        inter_gin_sms_ = 0;
+        inter_sub_slot_bytes_ = 0;
+        use_gin_inter_ = false;
+        comm.transport.gin_connection_full = false;
+        comm.transport.gin_optional = false;
         comm.transport.gin_sigs = 0;
         comm.transport.gin_qps = 0;
+
+        if (num_sms_ > 0 && num_inter_peers_ > 0) {
+            const std::string req_backend = resolve_pp_sm_inter_backend();
+            if (req_backend != "ib_verbs") {
+                const int req_gin_sms = resolve_pp_gin_sms();
+                compute_pp_gin_layout(
+                    num_sms_,
+                    req_gin_sms,
+                    num_inter_peers_,
+                    slot_bytes_,
+                    inter_gin_sms_,
+                    inter_sub_slot_bytes_);
+                if (inter_gin_sms_ > 0) {
+                    comm.transport.gin_connection_full = true;
+                    comm.transport.gin_optional = (req_backend == "auto");
+                    comm.transport.gin_qps = static_cast<uint32_t>(inter_gin_sms_);
+                    comm.transport.gin_sigs = static_cast<uint32_t>(
+                        2 * num_inter_peers_ * inter_gin_sms_);
+                } else if (req_backend == "gin") {
+                    throw std::runtime_error(
+                        "[PACE PPComm] PACE_PP_SM_INTER_BACKEND=gin requested, but "
+                        "num_inter_peers=" + std::to_string(num_inter_peers_) +
+                        " exceeds GIN signal budget");
+                }
+            }
+        }
 
         sig_base_offset_ = align_up<size_t>(
             static_cast<size_t>(nvl) * sizeof(void*), kSignalAlignBytes);
@@ -207,32 +288,52 @@ PPComm::~PPComm() {
 int PPComm::Connect(pybind11::bytearray head_info) {
     const int rc = comm.Connect(std::move(head_info));
     if (num_inter_peers_ > 0) {
-        PPInterConfig cfg;
-        cfg.my_rank = comm.topo.rank;
-        cfg.num_ranks = comm.topo.num_ranks;
-        cfg.nvl_local_ranks = comm.topo.nvl_local_ranks;
-        cfg.inter_ring = inter_ring_;
-        cfg.send_ring_depth = send_ring_depth_;
-        cfg.slot_bytes = slot_bytes_;
-        cfg.inter_recv_base = inter_recv_base_;
-        cfg.inter_send_base = inter_send_base_;
-        try {
-            auto setup = create_pp_ib_engine(comm, cfg);
-            CUDACHECK(cudaStreamCreateWithFlags(&inter_recv_stream_, cudaStreamNonBlocking));
-            inter_ib_transport_ = std::move(setup.transport);
-            inter_ib_engine_ = std::move(setup.engine);
-        } catch (...) {
-            if (inter_recv_stream_ != nullptr) {
-                cudaStreamDestroy(inter_recv_stream_);
-                inter_recv_stream_ = nullptr;
+        if (num_sms_ > 0 && inter_gin_sms_ > 0 && comm.transport.gin_active) {
+            use_gin_inter_ = true;
+            const size_t seq_bytes =
+                static_cast<size_t>(inter_gin_sms_) *
+                static_cast<size_t>(num_inter_peers_) * 2 * sizeof(uint64_t);
+            try {
+                CUDACHECK(cudaMalloc(&gin_seq_buf_, seq_bytes));
+                CUDACHECK(cudaMemsetAsync(gin_seq_buf_, 0, seq_bytes, comm.launch.kstream.stream()));
+            } catch (...) {
+                if (gin_seq_buf_ != nullptr) {
+                    cudaFree(gin_seq_buf_);
+                    gin_seq_buf_ = nullptr;
+                }
+                use_gin_inter_ = false;
+                comm.Destroy();
+                throw;
             }
-            inter_ib_engine_.reset();
-            if (inter_ib_transport_) {
-                inter_ib_transport_->shutdown();
-                inter_ib_transport_.reset();
+        } else {
+            use_gin_inter_ = false;
+            PPInterConfig cfg;
+            cfg.my_rank = comm.topo.rank;
+            cfg.num_ranks = comm.topo.num_ranks;
+            cfg.nvl_local_ranks = comm.topo.nvl_local_ranks;
+            cfg.inter_ring = inter_ring_;
+            cfg.send_ring_depth = send_ring_depth_;
+            cfg.slot_bytes = slot_bytes_;
+            cfg.inter_recv_base = inter_recv_base_;
+            cfg.inter_send_base = inter_send_base_;
+            try {
+                auto setup = create_pp_ib_engine(comm, cfg);
+                CUDACHECK(cudaStreamCreateWithFlags(&inter_recv_stream_, cudaStreamNonBlocking));
+                inter_ib_transport_ = std::move(setup.transport);
+                inter_ib_engine_ = std::move(setup.engine);
+            } catch (...) {
+                if (inter_recv_stream_ != nullptr) {
+                    cudaStreamDestroy(inter_recv_stream_);
+                    inter_recv_stream_ = nullptr;
+                }
+                inter_ib_engine_.reset();
+                if (inter_ib_transport_) {
+                    inter_ib_transport_->shutdown();
+                    inter_ib_transport_.reset();
+                }
+                comm.Destroy();
+                throw;
             }
-            comm.Destroy();
-            throw;
         }
     }
     return rc;
@@ -253,6 +354,14 @@ void PPComm::Destroy() {
         }
         sm_executor_->destroy();
     }
+    if (gin_seq_buf_ != nullptr) {
+        if (comm.transport.active) {
+            CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
+        }
+        CUDACHECK(cudaFree(gin_seq_buf_));
+        gin_seq_buf_ = nullptr;
+    }
+    use_gin_inter_ = false;
     if (inter_ib_engine_ || inter_ib_transport_ || inter_recv_stream_ != nullptr) {
         if (comm.transport.active) {
             CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
@@ -296,6 +405,9 @@ bool PPComm::is_p2p_peer(int peer_rank) const {
 }
 
 std::string PPComm::inter_backend_name() const {
+    if (use_gin_inter_) {
+        return std::string("gin_onesided");
+    }
     return inter_ib_engine_ ? std::string("ib_verbs_onesided") : std::string("none");
 }
 
@@ -721,15 +833,21 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.num_inter_peers = num_inter_peers_;
             sm_in.num_sms = num_sms_;
             sm_in.intra_active_sms = intra_active_sms_;
+            sm_in.inter_gin_sms = inter_gin_sms_;
             sm_in.kernel_backend = comm.launch.kernel_backend;
+            sm_in.use_gin_inter = use_gin_inter_;
             sm_in.slot_bytes = slot_bytes_;
             sm_in.sub_slot_bytes = sub_slot_bytes_;
+            sm_in.inter_sub_slot_bytes = inter_sub_slot_bytes_;
             sm_in.buffer_bytes = comm.buffer.buffer_bytes;
             sm_in.sig_base_offset = sig_base_offset_;
             sm_in.inter_recv_base = inter_recv_base_;
             sm_in.inter_send_base = inter_send_base_;
             sm_in.data_buffer = comm.buffer.data_buffer;
             sm_in.signal_buffer = comm.buffer.signal_buffer;
+            sm_in.dev_comm = comm.transport.dev_comm;
+            sm_in.gin_win = comm.buffer.gin_win;
+            sm_in.gin_seq_buf = gin_seq_buf_;
             sm_in.inter_send_seq = &inter_send_seq_;
             sm_in.inter_recv_seq = &inter_recv_seq_;
             sm_in.local_send_cursor = &local_send_cursor_;

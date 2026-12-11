@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1927,6 +1928,11 @@ void scattergather_kernel_func(
             if (all_tma3d_ok) {
                 const unsigned block_threads = (num_nodes > 1 && num_local_ranks >= 2) ? 256u : 192u;
                 int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
+                int signal_batch_override = 0;
+                if (const char* env_sb = std::getenv("PACE_SG_SIGNAL_BATCH"); env_sb != nullptr && env_sb[0] != '\0') {
+                    const int parsed = std::atoi(env_sb);
+                    if (parsed > 0) signal_batch_override = parsed;
+                }
                 for (int i = 0; i < num_tensors; ++i) {
                     const auto& plan = plans[static_cast<size_t>(i)];
                     if (plan.empty) continue;
@@ -1937,6 +1943,9 @@ void scattergather_kernel_func(
                         << "_sd" << scatter_dim
                         << "_o3d" << (plan.out_use_3d ? 1 : 0)
                         << "_s" << tma3d_stages;
+                    if (signal_batch_override > 0) {
+                        tag << "_sb" << signal_batch_override;
+                    }
                     std::ostringstream src;
                     src << "#define PACE_SG_TMA3D_NLR " << num_local_ranks << "\n"
                         << "#define PACE_SG_TMA3D_NUM_NODES " << num_nodes << "\n"
@@ -1944,6 +1953,7 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_OUT_USE_3D " << (plan.out_use_3d ? 1 : 0) << "\n"
                         << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
                         << "#define PACE_SG_TMA3D_SELF_STAGES " << tma3d_self_stages << "\n"
+                        << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_override << "\n"
                         << "#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n";
 
                     const auto kernel = rt.compile(tag.str(), src.str());

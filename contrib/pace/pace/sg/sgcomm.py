@@ -63,9 +63,10 @@ class SGComm(BaseComm):
             return CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
 
         if is_multinode:
-            sms = 32 if num_sms is None else num_sms
             if num_local_ranks == 1:
-                return CommConfig(8, 1, 4, sms)
+                sms = 16 if num_sms is None else num_sms
+                return CommConfig(16, 1, 8, sms)
+            sms = 32 if num_sms is None else num_sms
             return CommConfig(4, 4, 4, sms)
 
         # Detect GPU type via compute capability (sm_90 = H100, sm_100+ = Blackwell).

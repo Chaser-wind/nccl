@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Host-side (pure-CPU) verification suite for SG Any-Topology 3D TMA, 1D TMA, and ThreadCopy."""
 
+import importlib.util
 import math
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+import types
+from collections import Counter, deque
 from pathlib import Path
 
 PACE_ROOT = Path(__file__).resolve().parents[2]
@@ -71,16 +73,22 @@ def test_static_limits_removed():
     sgcomm_cpp = (PACE_ROOT / "csrc" / "collective" / "sg" / "sgcomm.cpp").read_text(encoding="utf-8")
     assert "HOST_ASSERT(sig_used_bytes <= SIGNAL_BYTES)" in sgcomm_cpp
 
-    # Verify 3D TMA kernel has no <= 8 or 32-bit peer mask cap
+    # Verify 3D TMA kernel has no <= 8 or 32-bit peer mask cap and has kStoreDepth / adaptive batch / sub-slotting
     tma3d = (SG_JIT_DIR / "sg_tma_3d_kernel.cuh").read_text(encoding="utf-8")
     assert "kNlr <= 8" not in tma3d
     assert "kNlr >= 2 && kNlr <= 8" not in tma3d
     assert "uint32_t done_mask" not in tma3d
     assert "SgBitset" in tma3d
     assert "PACE_SG_TMA3D_NUM_NODES" in tma3d
+    assert "PACE_SG_TMA3D_SIGNAL_BATCH" in tma3d
+    assert "kStoreDepth" in tma3d
+    assert "select_signal_batch" in tma3d
+    assert "select_rdma_eff_tiles_per_slot" in tma3d
+    assert "drain_recv_store_ring" in tma3d
     assert "sg_sig_base_offset" in tma3d
     assert "gin.put(" in tma3d
     assert "gin.signal(" in tma3d
+    assert "PACE_SG_SIGNAL_BATCH" in path0 and "PACE_SG_TMA3D_SIGNAL_BATCH" in path0
 
     # Verify 1D TMA kernel has no <= 8 cap
     tma1d = (SG_JIT_DIR / "sg_tma_kernel.cuh").read_text(encoding="utf-8")
@@ -330,6 +338,312 @@ def _get_work_range(works, workers, worker_id):
     return start, end
 
 
+def _select_store_depth(k_stages: int) -> int:
+    if k_stages >= 6:
+        return 4
+    if k_stages >= 5:
+        return 3
+    if k_stages >= 3:
+        return 2
+    return 1
+
+
+def _select_signal_batch(nlr: int, seg_batch: int, nt: int, override: int = 0) -> int:
+    max_peers = max(1, nlr - 1)
+    if override > 0:
+        return min(override, max_peers)
+    if nlr <= 4:
+        return 1 if seg_batch <= 1 else max_peers
+    b = 1 if nt >= 8 else (2 if nt >= 3 else 4)
+    return min(b, max_peers)
+
+
+def _select_rdma_eff_tiles_per_slot(sm_tiles: int, tiles_per_slot: int, tile_bytes: int) -> int:
+    min_sub_tiles = math.ceil(65536 / tile_bytes)
+    eff = tiles_per_slot
+    if sm_tiles >= 2 * min_sub_tiles and tiles_per_slot > min_sub_tiles:
+        target_slots = 4 if sm_tiles >= 4 * min_sub_tiles else 2
+        cand = math.ceil(sm_tiles / target_slots)
+        if cand < eff:
+            eff = cand
+    return eff
+
+
+def test_kstore_depth_ring_invariants():
+    """Verify kStoreDepth ring release invariants (no premature stage reuse, exact tail drain)."""
+    for k_stages in (2, 3, 4, 5, 6):
+        k_depth = _select_store_depth(k_stages)
+        assert 1 <= k_depth < k_stages, f"Invalid kStoreDepth={k_depth} for kStages={k_stages}"
+        if k_stages == 6:
+            assert k_depth == 4
+
+        # 1. Batched send-store ring (tma_ring_store_chunk<kStages, kStoreDepth> + drain_store_ring_and_fence)
+        for nt in (1, 2, 3, 4, 5, 16):
+            for num_batches in (1, 3, 7):
+                # empty_credits[s] = how many times producer may acquire stage s (starts at 1 due to pre-arrive)
+                empty_credits = [1] * k_stages
+                in_flight = deque()  # (iter, stage) currently reading SMEM
+                send_iter = 0
+                for _ in range(num_batches):
+                    batch_base = send_iter
+                    batch_local = 0
+                    for _k in range(nt):
+                        stage = send_iter % k_stages
+                        assert empty_credits[stage] == 1, (
+                            f"Premature stage reuse kStages={k_stages} kDepth={k_depth} nt={nt} iter={send_iter}"
+                        )
+                        empty_credits[stage] -= 1
+                        assert stage not in [st for _, st in in_flight], "Stage overwritten while in-flight!"
+                        in_flight.append((send_iter, stage))
+                        # tma_store_wait<kStoreDepth>(): retires oldest if > k_depth in flight
+                        while len(in_flight) > k_depth:
+                            done_it, done_st = in_flight.popleft()
+                            assert batch_local >= k_depth
+                            expected_st = (send_iter - k_depth) % k_stages
+                            assert done_st == expected_st and done_it == send_iter - k_depth
+                            empty_credits[done_st] += 1
+                            assert empty_credits[done_st] == 1
+                        if batch_local < k_depth:
+                            assert len(in_flight) == batch_local + 1
+                        send_iter += 1
+                        batch_local += 1
+                    # drain_store_ring_and_fence<kStages, kStoreDepth>
+                    tail = min(batch_local, k_depth)
+                    assert len(in_flight) == tail
+                    for t in range(tail):
+                        done_iter = batch_base + batch_local - tail + t
+                        pop_it, pop_st = in_flight.popleft()
+                        assert pop_it == done_iter and pop_st == (done_iter % k_stages)
+                        empty_credits[pop_st] += 1
+                        assert empty_credits[pop_st] == 1
+                    assert len(in_flight) == 0
+                    assert all(c == 1 for c in empty_credits)
+
+        # 2. Continuous recv-store ring (tma_store_wait<kStoreDepth> + drain_recv_store_ring)
+        for total_iters in (1, 2, 3, 4, 5, 16, 47):
+            empty_credits = [1] * k_stages
+            in_flight = deque()
+            for recv_iter in range(total_iters):
+                stage = recv_iter % k_stages
+                assert empty_credits[stage] == 1
+                empty_credits[stage] -= 1
+                assert stage not in [st for _, st in in_flight]
+                in_flight.append((recv_iter, stage))
+                if recv_iter >= k_depth:
+                    pop_it, pop_st = in_flight.popleft()
+                    done_stage = (recv_iter - k_depth) % k_stages
+                    assert pop_it == recv_iter - k_depth and pop_st == done_stage
+                    empty_credits[done_stage] += 1
+                    assert empty_credits[done_stage] == 1
+                assert len(in_flight) <= k_depth
+            # drain_recv_store_ring
+            tail = min(total_iters, k_depth)
+            assert len(in_flight) == tail
+            for t in range(tail):
+                done_stage = (total_iters - tail + t) % k_stages
+                pop_it, pop_st = in_flight.popleft()
+                assert pop_it == total_iters - tail + t and pop_st == done_stage
+                empty_credits[done_stage] += 1
+                assert empty_credits[done_stage] == 1
+            assert len(in_flight) == 0
+            assert all(c == 1 for c in empty_credits)
+
+    print("[PASS] kStoreDepth ring release invariants verified across kStages in {2..6} and nt in {1,2,3,4,5,16}")
+
+
+def test_adaptive_signal_batch():
+    """Verify adaptive batch_sz logic across Nlr in {2,4,8,16,36,72}, nt in {1,2,4,8,16}, and overrides."""
+    for nlr in (2, 4, 8, 16, 36, 72):
+        for seg_batch in (1, 2, 4):
+            for nt in (1, 2, 4, 8, 16):
+                b = _select_signal_batch(nlr, seg_batch, nt, override=0)
+                assert 1 <= b <= nlr - 1, f"Out-of-range batch_sz={b} for nlr={nlr}"
+                if nlr <= 4:
+                    expected = 1 if seg_batch <= 1 else (nlr - 1)
+                    assert b == expected, f"nlr={nlr} seg={seg_batch} nt={nt}: got {b}, want {expected}"
+                else:
+                    if nt >= 8:
+                        assert b == 1
+                    elif nt >= 3:
+                        assert b == 2
+                    else:
+                        assert b == min(4, nlr - 1)
+                # Verify batched peer loop visits every remote peer index [0, nlr - 1) exactly once
+                visited = []
+                for b_start in range(0, nlr - 1, b):
+                    b_end = min(b_start + b, nlr - 1)
+                    visited.extend(range(b_start, b_end))
+                assert visited == list(range(nlr - 1))
+
+        # Verify PACE_SG_SIGNAL_BATCH override clamping
+        for ov in (1, 2, 4, 8, 64):
+            b_ov = _select_signal_batch(nlr, 2, 16, override=ov)
+            assert b_ov == min(ov, nlr - 1)
+
+    print("[PASS] Adaptive signal batch logic verified across Nlr in {2,4,8,16,36,72} and nt in {1,2,4,8,16}")
+
+
+def test_regime_c_dynamic_subslotting():
+    """Verify Regime C eff_tiles_per_slot across 1/16/64/256 MiB and partial-tail S_chunk % box_S != 0."""
+    # Pure RDMA Nlr=1, Nn=8, sms=16, u=16 (slot_bytes=256 KiB), H=16, D=128 bf16 (D_bytes=256)
+    nn = 8
+    sms = 16
+    slot_bytes = 16 * 1024 * 16  # 256 KiB (u=16)
+    H_chunk = 16
+    D_bytes = 256
+
+    size_expectations = [
+        # (total_MiB, expected_eff_tiles, expected_seg_batch)
+        (1, 16, 1),    # sm_tiles=0 or 1 (< 2*min_sub_tiles) -> no split
+        (16, 4, 2),    # sm_tiles=8 -> 2 slots x 4 tiles (64 KiB)
+        (64, 8, 4),    # sm_tiles=32 -> 4 slots x 8 tiles (128 KiB)
+        (256, 16, 8),  # sm_tiles=128 -> 8 slots x 16 tiles (256 KiB)
+    ]
+    for total_mib, want_eff, want_seg in size_expectations:
+        total_bytes = total_mib * 1024 * 1024
+        S_total = total_bytes // (H_chunk * D_bytes)
+        S_chunk = S_total // nn
+        box_H, box_S, tile_row_bytes, tile_bytes, _ = _select_tma3d_box(
+            S_chunk, H_chunk, D_bytes, 0, slot_bytes
+        )
+        assert tile_bytes == 16384
+        tiles_per_slot = slot_bytes // tile_bytes
+        assert tiles_per_slot == 16
+        total_tiles = math.ceil(S_chunk / box_S) * (H_chunk // box_H)
+        covered_tiles = set()
+        for sm_id in range(sms):
+            ts, te = _get_work_range(total_tiles, sms, sm_id)
+            sm_tiles = te - ts
+            eff = _select_rdma_eff_tiles_per_slot(sm_tiles, tiles_per_slot, tile_bytes)
+            assert 1 <= eff <= tiles_per_slot
+            assert eff * tile_bytes <= slot_bytes
+            if sm_tiles > 0:
+                seg_batch = math.ceil(sm_tiles / eff)
+                if sm_id == 0:
+                    assert eff == want_eff, f"{total_mib} MiB: eff={eff} != {want_eff}"
+                    assert seg_batch == want_seg, f"{total_mib} MiB: seg_batch={seg_batch} != {want_seg}"
+                for slot_idx in range(seg_batch):
+                    t0 = ts + slot_idx * eff
+                    nt = min(eff, te - t0)
+                    assert 1 <= nt <= eff
+                    for k in range(nt):
+                        covered_tiles.add(t0 + k)
+        assert covered_tiles == set(range(total_tiles))
+
+    # Tail & non-power-of-2 coverage: S_chunk % box_S != 0 and num_h_tiles > 1
+    for S_chunk, H_chunk_t, D_bytes_t, slot_b in [
+        (37, 16, 256, 256 * 1024),   # box_S=4, 37%4=1, num_h_tiles=1, total_tiles=10
+        (35, 32, 256, 256 * 1024),   # box_H=16 -> num_h_tiles=2, box_S=4, 35%4=3
+        (19, 8, 256, 64 * 1024),     # u=4 (slot_bytes=64 KiB) -> tiles_per_slot==min_sub_tiles
+        (67, 16, 256, 256 * 1024),   # 17 tiles -> non-pow2 sm_tiles
+    ]:
+        box_H, box_S, tile_row_bytes, tile_bytes, _ = _select_tma3d_box(
+            S_chunk, H_chunk_t, D_bytes_t, 0, slot_b
+        )
+        num_h_tiles = H_chunk_t // box_H
+        total_tiles = math.ceil(S_chunk / box_S) * num_h_tiles
+        tiles_per_slot = slot_b // tile_bytes
+        for sm_count in (1, 2, 4):
+            seen = set()
+            for sm_id in range(sm_count):
+                ts, te = _get_work_range(total_tiles, sm_count, sm_id)
+                sm_tiles = te - ts
+                eff = _select_rdma_eff_tiles_per_slot(sm_tiles, tiles_per_slot, tile_bytes)
+                assert 1 <= eff <= tiles_per_slot
+                seg_batch = math.ceil(sm_tiles / eff) if sm_tiles > 0 else 0
+                for slot_idx in range(seg_batch):
+                    t0 = ts + slot_idx * eff
+                    nt = min(eff, te - t0)
+                    last_ti = t0 + nt - 1
+                    last_s_off = (last_ti // num_h_tiles) * box_S
+                    last_valid_s = min(box_S, S_chunk - last_s_off)
+                    valid_slot_bytes = (nt - 1) * tile_bytes + last_valid_s * tile_row_bytes
+                    assert 16 <= valid_slot_bytes <= slot_b
+                    for k in range(nt):
+                        ti = t0 + k
+                        s_off = (ti // num_h_tiles) * box_S
+                        valid_s = min(box_S, S_chunk - s_off)
+                        step = valid_s * tile_row_bytes
+                        assert k * tile_bytes + step <= valid_slot_bytes
+                        seen.add(ti)
+            assert seen == set(range(total_tiles))
+
+    print("[PASS] Regime C dynamic sub-slotting (1/16/64/256 MiB + partial-tail S_chunk % box_S != 0) verified")
+
+
+def test_sgcomm_pure_rdma_recommended_config():
+    """Verify SGComm.get_recommended_config for pure RDMA and non-regression of NVLink / MNNVL+IB."""
+    names = ("torch", "torch.distributed", "pace_cpp", "pace", "pace.utils", "pace.sg", "pace.sg.sgcomm")
+    saved = {k: sys.modules.get(k) for k in names}
+    cur_props = [10, 148]  # GB300-like Blackwell
+    try:
+        torch_mod = types.ModuleType("torch")
+        torch_mod.Tensor = object
+        torch_mod.Stream = object
+        torch_mod.cuda = types.SimpleNamespace(
+            Stream=object,
+            get_device_properties=lambda idx=0: types.SimpleNamespace(
+                major=cur_props[0], multi_processor_count=cur_props[1]
+            ),
+        )
+        torch_dist = types.ModuleType("torch.distributed")
+        torch_dist.ProcessGroup = object
+        torch_mod.distributed = torch_dist
+        pace_cpp_mod = types.ModuleType("pace_cpp")
+        pace_cpp_mod.EventHandle = object
+        pace_cpp_mod.SGComm = object
+
+        sys.modules["torch"] = torch_mod
+        sys.modules["torch.distributed"] = torch_dist
+        sys.modules["pace_cpp"] = pace_cpp_mod
+
+        pace_pkg = types.ModuleType("pace")
+        pace_pkg.__path__ = [str(PACE_ROOT / "pace")]
+        sys.modules["pace"] = pace_pkg
+
+        def _load(mod_name, rel_path):
+            spec = importlib.util.spec_from_file_location(mod_name, PACE_ROOT / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        _load("pace.utils", "pace/utils.py")
+        sg_pkg = types.ModuleType("pace.sg")
+        sg_pkg.__path__ = [str(PACE_ROOT / "pace" / "sg")]
+        sys.modules["pace.sg"] = sg_pkg
+        sg_mod = _load("pace.sg.sgcomm", "pace/sg/sgcomm.py")
+        SGComm = sg_mod.SGComm
+
+        # Pure RDMA (num_local_ranks == 1, num_ranks > 1): default sms=16, u=16, nvl_ring=1, rdma_ring=8
+        c_rdma = SGComm.get_recommended_config(1, 8)
+        assert (c_rdma.slot_unroll, c_rdma.nvl_ring_size, c_rdma.rdma_ring_size, c_rdma.num_sms) == (16, 1, 8, 16)
+        c_rdma32 = SGComm.get_recommended_config(1, 8, num_sms=32)
+        assert (c_rdma32.slot_unroll, c_rdma32.nvl_ring_size, c_rdma32.rdma_ring_size, c_rdma32.num_sms) == (16, 1, 8, 32)
+        c_rdma0 = SGComm.get_recommended_config(1, 8, num_sms=0)
+        assert (c_rdma0.slot_unroll, c_rdma0.nvl_ring_size, c_rdma0.rdma_ring_size, c_rdma0.num_sms) == (256, 4, 4, 0)
+
+        # Multi-node NVLink + IB unchanged (2x4 IB, 2x8 MNNVL+IB)
+        c_2x4 = SGComm.get_recommended_config(4, 8)
+        assert (c_2x4.slot_unroll, c_2x4.nvl_ring_size, c_2x4.rdma_ring_size, c_2x4.num_sms) == (4, 4, 4, 32)
+        c_2x8 = SGComm.get_recommended_config(8, 16)
+        assert (c_2x8.slot_unroll, c_2x8.nvl_ring_size, c_2x8.rdma_ring_size, c_2x8.num_sms) == (4, 4, 4, 32)
+
+        # Single-node Blackwell (1x4 NVLink, 4x4 NVL16) unchanged
+        c_1x4 = SGComm.get_recommended_config(4, 4)
+        assert (c_1x4.slot_unroll, c_1x4.nvl_ring_size, c_1x4.rdma_ring_size, c_1x4.num_sms) == (16, 4, 2, 64)
+        c_nvl16 = SGComm.get_recommended_config(16, 16)
+        assert (c_nvl16.slot_unroll, c_nvl16.nvl_ring_size, c_nvl16.rdma_ring_size, c_nvl16.num_sms) == (16, 4, 2, 64)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    print("[PASS] SGComm.get_recommended_config verified (pure-RDMA sms=16/u=16/rdma_ring=8 + NVL/MNNVL unchanged)")
+
+
 def test_anytopo_3d_tma_simulation():
     """Bit-exact functional simulation of all 4 3D TMA regimes + multi-tensor + hypernode batched drain."""
     # (Nlr, Nn, tensors=[(S, H, D_bytes, layout_kind), ...], sdim, num_sms, slot_bytes, R)
@@ -342,10 +656,11 @@ def test_anytopo_3d_tma_simulation():
         (16, 1, [(8, 32, 128, "transposed")], 1, 4, 32768, 4),
         (72, 1, [(72, 2, 64, "strided_h")], 0, 4, 32768, 2),
         (72, 1, [(2, 72, 64, "contiguous")], 1, 4, 32768, 2),
-        # Regime C: Pure-RDMA p2p_domain_size=1 (Nlr=1, Nn>1)
+        # Regime C: Pure-RDMA p2p_domain_size=1 (Nlr=1, Nn>1) including dynamic sub-slotting & partial tail
         (1, 4, [(20, 6, 128, "contiguous")], 0, 4, 32768, 2),
         (1, 4, [(9, 12, 256, "transposed")], 1, 4, 32768, 2),
         (1, 6, [(18, 4, 256, "strided_h")], 0, 3, 16384, 2),
+        (1, 8, [(296, 16, 256, "contiguous")], 0, 1, 256 * 1024, 8),  # S_chunk=37 (37%4!=0), dynamic sub-slotting!
         # Regime D: Hierarchical multi-node NVLink + RDMA (Nlr>=2, Nn>=2)
         (2, 2, [(12, 6, 128, "strided_s")], 0, 4, 32768, 2),
         (2, 2, [(7, 12, 128, "transposed")], 1, 4, 32768, 2),
@@ -471,7 +786,12 @@ def test_anytopo_3d_tma_simulation():
             for sm_id in range(num_sms):
                 tile_start, tile_end = _get_work_range(total_tiles, num_sms, sm_id)
                 sm_tiles = tile_end - tile_start
-                seg_batch = math.ceil(sm_tiles / tiles_per_slot) if sm_tiles > 0 else 0
+                eff_tiles_per_slot = (
+                    _select_rdma_eff_tiles_per_slot(sm_tiles, tiles_per_slot, tile_bytes)
+                    if (nn > 1 and nlr == 1)
+                    else tiles_per_slot
+                )
+                seg_batch = math.ceil(sm_tiles / eff_tiles_per_slot) if sm_tiles > 0 else 0
                 gstart = gstart_per_sm[sm_id]
 
                 # Self-copy on all ranks (Regimes A, B, C, D)
@@ -487,8 +807,8 @@ def test_anytopo_3d_tma_simulation():
 
                 for slot_idx in range(seg_batch):
                     gslot = gstart + slot_idx
-                    t0 = tile_start + slot_idx * tiles_per_slot
-                    nt = min(tiles_per_slot, tile_end - t0)
+                    t0 = tile_start + slot_idx * eff_tiles_per_slot
+                    nt = min(eff_tiles_per_slot, tile_end - t0)
                     last_s_off = ((t0 + nt - 1) // num_h_tiles) * box_S
                     last_valid_s = min(box_S, S_chunk - last_s_off)
                     valid_sub_bytes = (nt - 1) * tile_bytes + last_valid_s * tile_row_bytes
@@ -664,10 +984,13 @@ def test_cpp20_syntax_all_regimes():
             # 3D TMA: Regime A (Nlr=1, Nn=1)
             ("tma3d_regA_s0g1", "#define __CUDA_ARCH__ 900\n#define PACE_SG_TMA3D_NLR 1\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
             ("tma3d_regA_s1g0", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 1\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 1\n#define PACE_SG_TMA3D_OUT_USE_3D 0\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
-            # 3D TMA: Regime B (NVL4, NVL72, NVL128 hypernodes)
-            ("tma3d_regB_nvl72", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 72\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
-            ("tma3d_regB_nvl128", "#define __CUDA_ARCH__ 900\n#define PACE_SG_TMA3D_NLR 128\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 1\n#define PACE_SG_TMA3D_OUT_USE_3D 0\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
+            # 3D TMA: Regime B (NVL4, NVL16, NVL72, NVL128 hypernodes + kStages=2,4,5,6 + SIGNAL_BATCH override)
+            ("tma3d_regB_nvl16_s6", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 16\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#define PACE_SG_TMA3D_STAGES 6\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
+            ("tma3d_regB_nvl16_sb2", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 16\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#define PACE_SG_TMA3D_STAGES 4\n#define PACE_SG_TMA3D_SIGNAL_BATCH 2\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
+            ("tma3d_regB_nvl72", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 72\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#define PACE_SG_TMA3D_STAGES 6\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
+            ("tma3d_regB_nvl128_s2", "#define __CUDA_ARCH__ 900\n#define PACE_SG_TMA3D_NLR 128\n#define PACE_SG_TMA3D_NUM_NODES 1\n#define PACE_SG_TMA3D_SCATTER_DIM 1\n#define PACE_SG_TMA3D_OUT_USE_3D 0\n#define PACE_SG_TMA3D_STAGES 2\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
             # 3D TMA: Regime C (Pure-RDMA p2p_domain_size=1)
+            ("tma3d_regC_rdma8_s6", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 1\n#define PACE_SG_TMA3D_NUM_NODES 8\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#define PACE_SG_TMA3D_STAGES 6\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
             ("tma3d_regC_rdma4", "#define __CUDA_ARCH__ 900\n#define PACE_SG_TMA3D_NLR 1\n#define PACE_SG_TMA3D_NUM_NODES 4\n#define PACE_SG_TMA3D_SCATTER_DIM 0\n#define PACE_SG_TMA3D_OUT_USE_3D 1\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
             ("tma3d_regC_rdma128", "#define __CUDA_ARCH__ 1000\n#define PACE_SG_TMA3D_NLR 1\n#define PACE_SG_TMA3D_NUM_NODES 128\n#define PACE_SG_TMA3D_SCATTER_DIM 1\n#define PACE_SG_TMA3D_OUT_USE_3D 0\n#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n"),
             # 3D TMA: Regime D (Hierarchical multi-node NVL+RDMA, including NVL72 multi-hypernode & >128 nodes)
@@ -708,6 +1031,10 @@ def main():
     test_cta_rotated_latin_square_schedules()
     test_multiword_bitset_and_wave_logic()
     test_signal_buffer_and_smem_bounds()
+    test_kstore_depth_ring_invariants()
+    test_adaptive_signal_batch()
+    test_regime_c_dynamic_subslotting()
+    test_sgcomm_pure_rdma_recommended_config()
     test_anytopo_3d_tma_simulation()
     test_cpp20_syntax_all_regimes()
     print("\nAll SG Any-Topology TMA & ThreadCopy host-side verification checks PASSED.")

@@ -1758,7 +1758,6 @@ void scattergather_kernel_func(
         (in_D_bytes / 8) <= 256 &&
         rdma_unroll >= 1) {
         constexpr size_t kTma3dChunkBytes = 16384;
-        constexpr int tma3d_self_stages = 2;
         const size_t slot_bytes = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
         const int device_smem = pace::jit::get_device_smem_bytes();
         const int ack_prog_bytes = (num_nodes > 1 && num_local_ranks >= 2)
@@ -1767,10 +1766,12 @@ void scattergather_kernel_func(
         const int meta_pad_bytes = static_cast<int>(
             align_up(static_cast<size_t>(512 + ack_prog_bytes), static_cast<size_t>(1024)));
 
+        // Self copy is folded into Recv Load/Store warps reusing recv_smem (0 extra self stages),
+        // freeing 32 KiB SMEM so Hopper/Blackwell reaches kStages=7 (224 KiB + 1 KiB meta <= 227 KiB).
         int tma3d_stages = 0;
         int smem_bytes = 0;
-        for (int cand : {6, 5, 4, 2}) {
-            const int need = meta_pad_bytes + (2 * cand + tma3d_self_stages) * static_cast<int>(kTma3dChunkBytes);
+        for (int cand : {7, 6, 5, 4, 2}) {
+            const int need = meta_pad_bytes + (2 * cand) * static_cast<int>(kTma3dChunkBytes);
             if (need <= device_smem) {
                 tma3d_stages = cand;
                 smem_bytes = need;
@@ -1926,7 +1927,7 @@ void scattergather_kernel_func(
             }
 
             if (all_tma3d_ok) {
-                const unsigned block_threads = (num_nodes > 1 && num_local_ranks >= 2) ? 256u : 192u;
+                const unsigned block_threads = (num_nodes > 1 && num_local_ranks >= 2) ? 192u : 128u;
                 int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
                 int signal_batch_override = 0;
                 if (const char* env_sb = std::getenv("PACE_SG_SIGNAL_BATCH"); env_sb != nullptr && env_sb[0] != '\0') {
@@ -1938,7 +1939,7 @@ void scattergather_kernel_func(
                     if (plan.empty) continue;
 
                     std::ostringstream tag;
-                    tag << "pace_sg_tma3d_nlr" << num_local_ranks
+                    tag << "pace_sg_tma3d_4w_nlr" << num_local_ranks
                         << "_nn" << num_nodes
                         << "_sd" << scatter_dim
                         << "_o3d" << (plan.out_use_3d ? 1 : 0)
@@ -1952,7 +1953,6 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_SCATTER_DIM " << scatter_dim << "\n"
                         << "#define PACE_SG_TMA3D_OUT_USE_3D " << (plan.out_use_3d ? 1 : 0) << "\n"
                         << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
-                        << "#define PACE_SG_TMA3D_SELF_STAGES " << tma3d_self_stages << "\n"
                         << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_override << "\n"
                         << "#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n";
 

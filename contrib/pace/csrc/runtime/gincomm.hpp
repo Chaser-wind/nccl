@@ -72,6 +72,11 @@ struct Transport {
     ncclComm_t global_comm = nullptr;
     ncclDevComm dev_comm{};
     uint32_t gin_sigs = 0, gin_qps = 0;
+    bool request_multimem = false;
+    bool gin_connection_full = false;
+    bool gin_optional = false;
+    bool gin_active = false;
+    bool dev_comm_active = false;
     bool active = false;
 
     ZeroSmRdmaBackend zero_sm_rdma_backend_req = ZeroSmRdmaBackend::Auto;
@@ -89,6 +94,7 @@ struct Transport {
 // The symmetric data/signal buffer, its registration window, and peer table.
 struct CommBuffer {
     void *data_buffer = nullptr, *signal_buffer = nullptr;
+    void *multimem_ptr = nullptr;
     size_t buffer_bytes = 0;
     size_t scratch_bytes = 0;  // optional trailing area after signals; does not move ring or signal offsets
     ncclWindow_t gin_win = nullptr;

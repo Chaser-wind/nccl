@@ -86,7 +86,24 @@ int resolve_p2p_domain_size_override(int requested) {
 
 template <typename PropsT, typename ReqsT>
 void configure_gin_connection(
-    const PropsT& props, ReqsT& reqs, int nvl_local_ranks, int nccl_lsa_team_size) {
+    const PropsT& props, ReqsT& reqs, int nvl_local_ranks, int nccl_lsa_team_size, bool force_full = false) {
+    if (force_full) {
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+        if constexpr (requires { props.ginMinStride; }) {
+            if (props.ginMinStride == 1) {
+                reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+                return;
+            }
+            throw std::runtime_error(
+                "requested NCCL_GIN_CONNECTION_FULL but nccl ginMinStride=" +
+                std::to_string(props.ginMinStride));
+        }
+#endif
+#endif
+        reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+        return;
+    }
     if (nvl_local_ranks == nccl_lsa_team_size) {
         reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
         return;
@@ -118,6 +135,35 @@ void configure_gin_connection(
         ", but this NCCL build lacks NCCL_GIN_CONNECTION_CUSTOM_STRIDE; "
         "set NCCL_LSA_TEAM_SIZE=" + std::to_string(nvl_local_ranks) +
         " or use 0SM ib_verbs backend");
+}
+
+template <typename PropsT>
+bool props_supports_multimem(const PropsT& props) {
+    if constexpr (requires { props.multimemSupport; }) {
+        return props.multimemSupport;
+    }
+    return false;
+}
+
+template <typename ReqsT>
+void reqs_enable_lsa_multimem(ReqsT& reqs) {
+    if constexpr (requires { reqs.lsaMultimem; }) {
+        reqs.lsaMultimem = true;
+    }
+}
+
+template <typename WinT>
+ncclResult_t try_get_lsa_multimem_ptr(WinT win, size_t offset, void** out_ptr) {
+    *out_ptr = nullptr;
+    if constexpr (requires { ncclGetLsaMultimemDevicePointer(win, offset, out_ptr); }) {
+        return ncclGetLsaMultimemDevicePointer(win, offset, out_ptr);
+    }
+    return ncclSuccess;
+}
+
+bool multimem_disabled_by_env() {
+    const char* env = std::getenv("PACE_DISABLE_MULTIMEM");
+    return env != nullptr && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0);
 }
 
 // The LSA team scope at construction time. NCCL is the source of truth for
@@ -425,9 +471,15 @@ int Comm::Connect(pybind11::bytearray head_info) {
             (launch.num_sms == 0) &&
             (transport.host_cord_mode != ZeroSmHostCordMode::None) &&
             (eff_backend == ZeroSmRdmaBackend::Auto || eff_backend == ZeroSmRdmaBackend::IbVerbs);
-        const bool wants_gin =
+        bool wants_gin =
             (topo.n_lsa_teams > 1) &&
             (transport.gin_sigs > 0 || transport.gin_qps > 0);
+        const bool wants_multimem =
+            transport.request_multimem &&
+            props_supports_multimem(props) &&
+            (topo.nvl_local_ranks == topo.nccl_lsa_team_size) &&
+            (topo.nvl_local_ranks >= 2) &&
+            !multimem_disabled_by_env();
 
         // Pre-validate GIN stride compatibility before allocating / registering
         // memory when GIN is definitely going to be used (not skipped by
@@ -435,11 +487,17 @@ int Comm::Connect(pybind11::bytearray head_info) {
         if (wants_gin && !try_ib_verbs) {
             ncclDevCommRequirements gin_reqs_probe = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
             try {
-                configure_gin_connection(props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
+                configure_gin_connection(
+                    props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
+                    transport.gin_connection_full);
             } catch (...) {
-                NcclCommRegistry::instance().release(topo.topo_key);
-                transport.global_comm = nullptr;
-                throw;
+                if (transport.gin_optional) {
+                    wants_gin = false;
+                } else {
+                    NcclCommRegistry::instance().release(topo.topo_key);
+                    transport.global_comm = nullptr;
+                    throw;
+                }
             }
         }
         NCCLCHECK(ncclMemAlloc(&buffer.data_buffer, GetSharedMemoryBytes()));
@@ -571,17 +629,30 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 }
             }
 
-            if (!transport.zero_sm_uses_ib_verbs && wants_gin) {
+            // Optional GIN creation handled below together with LSA multimem so both
+            // share a single ncclDevCommCreate when both are requested.
+        }
+
+        const bool create_gin = (topo.n_lsa_teams > 1) && !transport.zero_sm_uses_ib_verbs && wants_gin;
+        if (create_gin || wants_multimem) {
+            ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+            if (wants_multimem) {
+                reqs_enable_lsa_multimem(reqs);
+            }
+            size_t signal_count = 0;
+            int gin_context_count = 0;
+            if (create_gin) {
                 HOST_ASSERT(transport.gin_sigs > 0);
-                const size_t signal_count = transport.gin_sigs;
-                const int gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
-                ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+                signal_count = transport.gin_sigs;
+                gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
                 reqs.ginSignalCount = signal_count;
                 reqs.ginContextCount = gin_context_count;
                 reqs.ginExclusiveContexts = true;
                 reqs.ginQueueDepth = 1024;
                 try {
-                    configure_gin_connection(props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size);
+                    configure_gin_connection(
+                        props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
+                        transport.gin_connection_full);
                 } catch (...) {
                     free(buffer.p2p_ptrs);
                     buffer.p2p_ptrs = nullptr;
@@ -593,17 +664,42 @@ int Comm::Connect(pybind11::bytearray head_info) {
                     transport.global_comm = nullptr;
                     throw;
                 }
-                NCCLCHECK(ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm));
-                if (transport.dev_comm.ginSignalCount < signal_count) {
-                    printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
-                    HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+            }
+            const ncclResult_t dev_res = ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm);
+            if (dev_res != ncclSuccess && create_gin && transport.gin_optional && !wants_multimem) {
+                if (topo.rank == 0 && comm_debug_enabled()) {
+                    printf("[rank %d]: PACE optional GIN DevCommCreate returned %d; falling back\n",
+                           topo.rank, static_cast<int>(dev_res));
                 }
-                if (transport.dev_comm.ginContextCount < gin_context_count) {
-                    printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
-                        topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
-                    HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+                transport.gin_active = false;
+                transport.dev_comm_active = false;
+            } else {
+                NCCLCHECK(dev_res);
+                transport.dev_comm_active = true;
+                if (wants_multimem) {
+                    void* mm_ptr = nullptr;
+                    const ncclResult_t mm_res = try_get_lsa_multimem_ptr(buffer.gin_win, 0, &mm_ptr);
+                    if (mm_res == ncclSuccess && mm_ptr != nullptr) {
+                        buffer.multimem_ptr = mm_ptr;
+                    }
+                    if (topo.rank == 0 && comm_debug_enabled()) {
+                        printf("[rank %d]: PACE LSA multimem ptr=%p (res=%d, nvl_local_ranks=%d)\n",
+                               topo.rank, buffer.multimem_ptr, static_cast<int>(mm_res), topo.nvl_local_ranks);
+                    }
                 }
-                first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
+                if (create_gin) {
+                    transport.gin_active = true;
+                    if (transport.dev_comm.ginSignalCount < signal_count) {
+                        printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
+                        HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
+                    }
+                    if (transport.dev_comm.ginContextCount < gin_context_count) {
+                        printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
+                            topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
+                        HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+                    }
+                    first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
+                }
             }
         }
     }
@@ -697,14 +793,13 @@ void Comm::Destroy() {
             }
             destroy_aux_streams(launch);
             transport.zero_sm_uses_ib_verbs = false;
-        } else if (topo.n_lsa_teams > 1 && (transport.gin_sigs > 0 || transport.gin_qps > 0)) {
-            // Destroy this Comm's GIN device-comm (created per-Comm only for the
-            // inter-LSA-team path in Connect); the shared ncclComm is released below.
-            // Gate on topo.n_lsa_teams (set in Connect from ncclCommQueryProperties)
-            // — not num_nodes — so hypernode-intranode (single LSA team spanning
-            // multiple physical boxes) skips the destroy since no gdaki was set up.
-            NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
         }
+        if (transport.dev_comm_active) {
+            NCCLCHECK(ncclDevCommDestroy(transport.global_comm, &transport.dev_comm));
+            transport.dev_comm_active = false;
+            transport.gin_active = false;
+        }
+        buffer.multimem_ptr = nullptr;
 
         NCCLCHECK(ncclCommWindowDeregister(transport.global_comm, buffer.gin_win));
 

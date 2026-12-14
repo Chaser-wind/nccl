@@ -75,6 +75,14 @@ __device__ __forceinline__ void tma_global_fence() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
+__device__ __forceinline__ void fence_release_sys() {
+    asm volatile("fence.release.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
 __device__ __forceinline__ void wait_sig_geq(
     const uint64_t* ptr, uint64_t want, int rank, uint32_t sm_id, int peer, const char* tag) {
     auto bt = clock64();
@@ -128,9 +136,13 @@ __device__ __forceinline__ int select_signal_batch(int seg_batch, size_t nt) {
         return (kSignalBatchOverride < kMaxPeers) ? kSignalBatchOverride : kMaxPeers;
     }
     if constexpr (kNlr <= 4) {
-        return (seg_batch <= 1) ? 1 : kMaxPeers;
+        return (nt <= 8 || seg_batch > 1) ? kMaxPeers : 1;
     } else {
-        const int b = (nt >= 8) ? 1 : ((nt >= 3) ? 4 : 8);
+        // With one shared fence.release.sys + parallel warp-lane st.relaxed.sys.global
+        // per batch, batching 8 peers for small/medium tiles (nt <= 4) and 4 peers for
+        // large tiles (nt > 4) amortizes the ~10 us NVSwitch .sys release drain while
+        // keeping recv pipelining overlapping with send.
+        const int b = (nt <= 4) ? 8 : 4;
         return (b < kMaxPeers) ? b : kMaxPeers;
     }
 }
@@ -427,15 +439,15 @@ pace_sg_tma_3d_kernel(
                 }
             }
         } else if (warp_id == 1) {
-            if (lane_id == 0) {
-                uint32_t send_iter = 0;
-                for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
-                    const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
-                    const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
-                    const int batch_sz = select_signal_batch(seg_batch, nt);
-                    for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
-                        const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+            uint32_t send_iter = 0;
+            for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
+                const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                const int batch_sz = select_signal_batch(seg_batch, nt);
+                for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
+                    const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+                    if (lane_id == 0) {
                         if (gslot >= static_cast<size_t>(R)) {
                             for (int p = b_start; p < b_end; ++p) {
                                 const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
@@ -459,11 +471,14 @@ pace_sg_tma_3d_kernel(
                             }
                         }
                         drain_store_ring_and_fence<kStages, kStoreDepth>(send_meta, batch_base_iter, batch_local_iter);
-                        for (int p = b_start; p < b_end; ++p) {
-                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                            st_release_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
-                        }
+                        fence_release_sys();
                     }
+                    __syncwarp();
+                    for (int p = b_start + lane_id; p < b_end; p += 32) {
+                        const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                        st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                    }
+                    __syncwarp();
                 }
             }
         } else if (warp_id == 2) {
@@ -517,12 +532,12 @@ pace_sg_tma_3d_kernel(
                 }
             }
         } else if (warp_id == 3) {
-            if (lane_id == 0) {
-                uint32_t recv_iter = 0;
-                for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
-                    const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
-                    const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+            uint32_t recv_iter = 0;
+            for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
+                const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                if (lane_id == 0) {
                     emit_self_store_tiles(recv_meta, recv_smem, out_tmap, out_ptr, local_rank, t0, nt,
                                           num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_row_bytes, recv_iter);
                     for (int p = 0; p < kNlr - 1; ++p) {
@@ -538,9 +553,6 @@ pace_sg_tma_3d_kernel(
                             mbarrier_wait_parity(&recv_meta.full[stage], phase);
                             if (k == 0) {
                                 src_peer = recv_peer_ring[stage];
-                            }
-                            if (k + 1 == nt) {
-                                st_release_sys_global(c2_ack_st_ptr(0, src_peer), gslot + 1);
                             }
                             const void* smem_slot = recv_smem + static_cast<size_t>(stage) * kChunkBytes;
                             if constexpr (kOutUse3D) {
@@ -565,7 +577,18 @@ pace_sg_tma_3d_kernel(
                             ++recv_iter;
                         }
                     }
+                    // All kNlr-1 peers' recv TMA loads for this slot finished mbarrier_wait_parity;
+                    // release once at .sys scope and emit c2_ack in parallel across warp 3.
+                    fence_release_sys();
                 }
+                __syncwarp();
+                for (int p = lane_id; p < kNlr - 1; p += 32) {
+                    const int ack_peer = (local_rank + 1 + p) % kNlr;
+                    st_relaxed_sys_global(c2_ack_st_ptr(0, ack_peer), gslot + 1);
+                }
+                __syncwarp();
+            }
+            if (lane_id == 0) {
                 drain_recv_store_ring<kStages, kStoreDepth>(recv_meta, recv_iter);
             }
         }
@@ -793,20 +816,20 @@ pace_sg_tma_3d_kernel(
                 }
             }
         } else if (warp_id == 1) {
-            if (lane_id == 0) {
-                uint32_t send_iter = 0;
-                constexpr int kSignalBatch = (kNlr > 8) ? 4 : kNlr;
-                const int batch_sz = (kSignalBatchOverride > 0)
-                    ? ((kSignalBatchOverride < kNlr) ? kSignalBatchOverride : kNlr)
-                    : ((seg_batch <= 1) ? 1 : kSignalBatch);
-                for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
-                    const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
-                    const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
-                    for (int n = 0; n < kNumNodes; ++n) {
-                        const int dst_node = (node_id + ((n + static_cast<int>(sm_id)) % kNumNodes)) % kNumNodes;
-                        for (int b_start = 0; b_start < kNlr; b_start += batch_sz) {
-                            const int b_end = (b_start + batch_sz < kNlr) ? (b_start + batch_sz) : kNlr;
+            uint32_t send_iter = 0;
+            constexpr int kSignalBatch = (kNlr > 8) ? 4 : kNlr;
+            const int batch_sz = (kSignalBatchOverride > 0)
+                ? ((kSignalBatchOverride < kNlr) ? kSignalBatchOverride : kNlr)
+                : kSignalBatch;
+            for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
+                const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                for (int n = 0; n < kNumNodes; ++n) {
+                    const int dst_node = (node_id + ((n + static_cast<int>(sm_id)) % kNumNodes)) % kNumNodes;
+                    for (int b_start = 0; b_start < kNlr; b_start += batch_sz) {
+                        const int b_end = (b_start + batch_sz < kNlr) ? (b_start + batch_sz) : kNlr;
+                        if (lane_id == 0) {
                             if (gslot >= static_cast<size_t>(R)) {
                                 for (int p = b_start; p < b_end; ++p) {
                                     const int dst_local = (local_rank + ((p + static_cast<int>(sm_id)) % kNlr)) % kNlr;
@@ -833,13 +856,16 @@ pace_sg_tma_3d_kernel(
                             }
                             if (batch_local_iter > 0) {
                                 drain_store_ring_and_fence<kStages, kStoreDepth>(send_meta, batch_base_iter, batch_local_iter);
-                                for (int p = b_start; p < b_end; ++p) {
-                                    const int dst_local = (local_rank + ((p + static_cast<int>(sm_id)) % kNlr)) % kNlr;
-                                    if (dst_node == node_id && dst_local == local_rank) continue;
-                                    st_release_sys_global(c1_done_st_ptr(dst_node, dst_local), gslot + 1);
-                                }
+                                fence_release_sys();
                             }
                         }
+                        __syncwarp();
+                        for (int p = b_start + lane_id; p < b_end; p += 32) {
+                            const int dst_local = (local_rank + ((p + static_cast<int>(sm_id)) % kNlr)) % kNlr;
+                            if (dst_node == node_id && dst_local == local_rank) continue;
+                            st_relaxed_sys_global(c1_done_st_ptr(dst_node, dst_local), gslot + 1);
+                        }
+                        __syncwarp();
                     }
                 }
             }
@@ -940,8 +966,12 @@ pace_sg_tma_3d_kernel(
                     const uint64_t sig_val = s_ack_sig;
                     if (sig_val > gstart_id + static_cast<uint64_t>(cur)) {
                         const uint32_t new_cur = static_cast<uint32_t>(sig_val - gstart_id);
+                        if (lane_id == 0) {
+                            fence_release_sys();
+                        }
+                        __syncwarp();
                         for (int s = lane_id; s < kNlr; s += 32) {
-                            st_release_sys_global(c2_ack_st_ptr(dst_node, s), sig_val);
+                            st_relaxed_sys_global(c2_ack_st_ptr(dst_node, s), sig_val);
                         }
                         __syncwarp();
                         if (lane_id == 0) {
@@ -1045,13 +1075,13 @@ pace_sg_tma_3d_kernel(
                 }
             }
         } else if (warp_id == 5) {
-            // Recv 3D/1D TMA Store + local c2_ack / remote GIN rdma_picked ack
-            if (lane_id == 0) {
-                uint32_t recv_iter = 0;
-                for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
-                    const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
-                    const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+            // Recv 3D/1D TMA Store + batched local c2_ack / remote GIN rdma_picked ack
+            uint32_t recv_iter = 0;
+            for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
+                const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                if (lane_id == 0) {
                     emit_self_store_tiles(recv_meta, recv_smem, out_tmap, out_ptr, rank, t0, nt,
                                           num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_row_bytes, recv_iter);
                     for (int r_idx = 0; r_idx < kNumRanks - 1; ++r_idx) {
@@ -1073,10 +1103,7 @@ pace_sg_tma_3d_kernel(
                             }
                             if (k + 1 == nt) {
                                 const int src_node = src_rank / kNlr;
-                                const int src_local = src_rank % kNlr;
-                                if (src_node == node_id) {
-                                    st_release_sys_global(c2_ack_st_ptr(node_id, src_local), gslot + 1);
-                                } else if (is_last_rdma_sub) {
+                                if (src_node != node_id && is_last_rdma_sub) {
                                     pace_sg::sg_gin_lock(&s_gin_lock);
                                     gin.signal(world, src_node * kNlr + local_rank,
                                                ncclGin_SignalInc{rdma_picked_sig_w_index()});
@@ -1106,7 +1133,16 @@ pace_sg_tma_3d_kernel(
                             ++recv_iter;
                         }
                     }
+                    fence_release_sys();
                 }
+                __syncwarp();
+                for (int p = lane_id; p < kNlr - 1; p += 32) {
+                    const int ack_local = (local_rank + 1 + p) % kNlr;
+                    st_relaxed_sys_global(c2_ack_st_ptr(node_id, ack_local), gslot + 1);
+                }
+                __syncwarp();
+            }
+            if (lane_id == 0) {
                 drain_recv_store_ring<kStages, kStoreDepth>(recv_meta, recv_iter);
             }
         }

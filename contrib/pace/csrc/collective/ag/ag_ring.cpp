@@ -41,10 +41,11 @@ bool resolve_ag_multimem(void* multimem_ptr, int num_local_ranks, size_t slot_by
 
 std::string build_multimem_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
-    bool single_tensor, int nvl_ring, int rdma_ring, size_t slot_bytes)
+    bool single_tensor, int imap, int nvl_ring, int rdma_ring, size_t slot_bytes)
 {
     return std::format(
         "#include <cstddef>\n"
+        "#define PACE_AG_MM_IMAP {}\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = {};\n"
@@ -54,6 +55,7 @@ std::string build_multimem_source(
         "constexpr int kRdmaRing = {};\n"
         "constexpr size_t kSlotBytes = {}ull;\n"
         "#include <pace_jit/ag/ag_multimem_kernel.cuh>\n",
+        imap,
         num_local_ranks,
         num_ranks,
         num_nodes,
@@ -279,7 +281,8 @@ void allgather_ring_func(
         mm_sig_fits &&
         (backend == pace::jit::KernelBackend::TMA) &&
         (arch_major >= 9) &&
-        (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE) &&
+        (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE ||
+         input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_FP32_TO_BF16) &&
         all_aligned16 &&
         (total_aligned_bytes > 0) &&
         (buffer_bytes > 0);
@@ -291,11 +294,12 @@ void allgather_ring_func(
                                       cudaMemcpyHostToDevice, stream));
         }
         const std::string tag = std::format(
-            "pace_ag_multimem_v2_nl{}_nr{}_st{}_r{}_{}_sb{}",
-            num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes);
+            "pace_ag_multimem_v2_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}",
+            num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
+            nvl_ring, rdma_ring, slot_bytes);
         const std::string src = build_multimem_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
-            nvl_ring, rdma_ring, slot_bytes);
+            input_dtype_mapping, nvl_ring, rdma_ring, slot_bytes);
         const auto kernel = rt.compile(tag, src);
         const unsigned int mm_threads = (single_node && nvl_ring >= 2) ? 512u : static_cast<unsigned int>(kAgMultimemThreads);
         rt.launch(

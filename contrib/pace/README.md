@@ -112,6 +112,39 @@ In real LLM training workloads, PyTorch + NCCL requires extra memory passes befo
 | | **FSDP2 AG** (8× `fp32→bf16`) | 61.1 / 62.4 (0.98×) | **94.0** / 75.5 (**1.25×**) | **102.3** / 87.1 (**1.18×**) |
 | | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **41.4** / 40.5 (**1.02×**) | **49.3** / 48.4 (**1.02×**) | **52.2** / 49.9 (**1.04×**) |
 
+### 3. True 0-SM Multi-Node (`ib_verbs` vs `gin_cord`) & Peer Staging (`d2d_over_p2p`)
+
+When `num_sms == 0`, AG and SG execute data movement via CUDA Copy Engines instead of SM-resident kernels so communication can overlap with full-SM compute (e.g., persistent GEMM / FlashAttention):
+
+* **True 0-SM Multi-Node RDMA (`ib_verbs` Host Cord vs `gin_cord` 1-SM Kernel)**:
+  * Single-domain (`n_lsa_teams == 1`) 0-SM AG/SG launch **0 GPU kernels**. Across multiple P2P domains (`n_lsa_teams > 1`), `PACE_ZERO_SM_RDMA_BACKEND` (highest priority) or `AGZeroSMConfig.rdma_backend` / `SGZeroSMConfig.rdma_backend` chooses between:
+    * `"auto"` *(default)*: tries runtime `dlopen("libibverbs.so.1")` / `libmlx5` GPUDirect RDMA with an all-rank consensus check and runs a background CPU progress thread (`ZeroSmHostCord`, **0 GPU kernels**); automatically falls back to `"gin_cord"` if any rank lacks IB Verbs.
+    * `"ib_verbs"`: forces the true 0-SM Host Cord (raises an error if unavailable).
+    * `"gin_cord"`: forces the 1-SM GPU coordinator kernel (`pace_{ag,sg}_zero_sm_cord_kernel`).
+  * Inspect the active backend at runtime via `comm.zero_sm_rdma_backend` (`"ib_verbs"`, `"gin_cord"`, or `"none"`).
+
+  **GB300 `2×4 NVLink + IB` (64 MiB, BF16) — Idle vs Full-SM Compute Overlap (~20 ms full-SM kernel):**
+
+  | Collective (`num_sms=0`) | Idle `gin_cord` / `ib_verbs` (GB/s) | Under Full-SM Compute: `gin_cord` → **`ib_verbs`** | Overlap Speedup | GPU Kernels (`gin_cord` / `ib_verbs`) |
+  |---|---:|---:|---:|---|
+  | **AG 0-SM** (64 MiB) | 269.2 / **277.3** | 20.304 ms → **`0.328 ms`** | **61.8×** | 1 / **0** |
+  | **SG 0-SM** (64 MiB, `s0g1`) | **121.4** / 111.8 | 20.517 ms → **`0.910 ms`** | **22.6×** | 1 / **0** |
+
+  *(Under `2×4` pure RDMA `p2p_domain_size=1`, multi-QP `ib_verbs` also outperforms `gin_cord` at idle: AG bcast 256 MiB **103.6** vs 95.6 GB/s = 106.8% NCCL; SG `s0g1` 16/64/256 MiB **63.5 / 84.1 / 89.6** vs 43.6 / 64.4 / 80.5 GB/s.)*
+
+* **0-SM Peer Staging (`d2d_over_p2p`)**:
+  * Even with 0 GPU kernels, local intra-GPU D2D copies can stall behind a saturated full-SM compute kernel, whereas NVLink P2P DMA continues making progress concurrently.
+  * Setting `ag_zero_sm.d2d_over_p2p = True` or `sg_zero_sm.d2d_over_p2p = True` (default `False`; collective option that must match on every rank) stages local D2D copies through the next NVLink peer in the local LSA team using one private staging slot (`16 KiB × slot_unroll`) per rank. It is automatically ignored when `num_sms > 0` or `p2p_domain_size == 1`.
+  * **Tradeoff**: Adds NVLink traffic and one staging slot per rank, which lowers **idle** throughput; keep it `False` unless overlapping 0-SM communication with heavy compute.
+
+  **GB300 `1×4 NVLink` AG 0-SM (`d2d_over_p2p`: `False → True`, slowest-rank median latency):**
+
+  | AG 0-SM Configuration | Idle (`off → on`) | Under ~20 ms Full-SM Compute (`off → on`) | Overlap Speedup |
+  |---|---:|---:|---:|
+  | 64 MiB/rank (256 MiB out), Direct (`u=8192`) | 0.457 → 0.830 ms | 21.472 → **`1.742 ms`** | **12.3×** |
+  | 64 MiB/rank (256 MiB out), Cached Graph (`u=256`) | 1.170 → 1.430 ms | 21.144 → **`1.451 ms`** | **14.6×** |
+  | 1 GiB/rank (4 GiB out), Direct (`u=1024, R=4`) | 7.978 → 11.812 ms | 28.077 → **`11.832 ms`** (272.2 vs 114.7 GB/s busbw) | **2.37×** |
+
 ## Software Prerequisites
 
 * **Python** ≥ 3.12, **PyTorch** ≥ 2.10
@@ -174,8 +207,34 @@ Every collective accepts a single `CommConfig` dataclass (fields not applicable 
 | `kernel_backend` | `"auto"` | All (SM mode) | `"auto"`, `"tma"`, or `"thread"`. |
 | `p2p_domain_size` | `0` | All | `0` = auto-detect from NCCL LSA team; positive integer overrides the logical P2P domain size (e.g. `1` = pure RDMA). |
 | `use_wg` | `False` | RS | Prefer warp-group primitives for small messages. |
-| `ag_zero_sm` | `AGZeroSMConfig()` | AG | Knobs for `num_sms == 0` AG (`use_ring`, `use_graph`, `force_graph_capture`, `min_graph_nodes`, `d2d_over_p2p`, `rdma_backend`). |
-| `sg_zero_sm` | `SGZeroSMConfig()` | SG | Knobs for `num_sms == 0` SG (`use_graph`, `force_graph_capture`, `min_graph_nodes`, `d2d_over_p2p`, `rdma_backend`). |
+| `ag_zero_sm` | `AGZeroSMConfig()` | AG | Knobs for `num_sms == 0` AG (detailed below). |
+| `sg_zero_sm` | `SGZeroSMConfig()` | SG | Knobs for `num_sms == 0` SG (detailed below). |
+
+#### `AGZeroSMConfig` / `SGZeroSMConfig` (`pace.utils`, re-exported from `pace`)
+
+| Field | Default | Applies to | Effect |
+|---|---|---|---|
+| `rdma_backend` | `"auto"` | AG / SG | Multi-node 0-SM RDMA coordinator: `"auto"` (prefers true 0-SM `ib_verbs` Host Cord, falls back to 1-SM `gin_cord`), `"ib_verbs"`, or `"gin_cord"`. Overridden by `PACE_ZERO_SM_RDMA_BACKEND`. |
+| `d2d_over_p2p` | `False` | AG / SG | Collective flag (must match across ranks). Stages local D2D copies via the next NVLink peer in the local LSA team (costs 1 extra `16 KiB × slot_unroll` slot/rank) so 0-SM copies overlap with full-SM compute without D2D stalling. Ignored when `p2p_domain_size == 1`. |
+| `use_ring` | `True` | AG | Inter-node RDMA schedule: ring-forward to next rail peer (`True`) vs broadcast to every other node's rail peer (`False`). |
+| `use_graph` | `False` | AG / SG | Capture the 0-SM copy schedule into a cached CUDA graph (`False` = direct stream submission). |
+| `force_graph_capture` | `False` | AG / SG | Debug: re-capture + re-instantiate the CUDA graph every call instead of reusing the cache. |
+| `min_graph_nodes` | `32` | AG / SG | Minimum estimated graph-node count before graph mode activates (tiny ops stay on direct submission). |
+
+```python
+from pace import AGZeroSMConfig
+from pace.ag import AGComm
+
+# True 0-SM multi-node AG with peer staging for compute-overlapped workloads:
+cfg = AGComm.get_recommended_config(num_local_ranks, world_size, num_sms=0)
+cfg.ag_zero_sm = AGZeroSMConfig(
+    rdma_backend="auto",   # "ib_verbs" (0 GPU kernels) if available, else "gin_cord" (1 SM)
+    d2d_over_p2p=True,     # opt-in peer staging when overlapping with full-SM compute
+    use_graph=True,
+)
+ag = AGComm(group, num_local_ranks, config=cfg)
+print("active 0-SM RDMA backend:", ag.zero_sm_rdma_backend)
+```
 
 All four communicators inherit from `BaseComm` and expose:
 * `get_recommended_config(num_local_ranks, num_ranks, ...)` — topology- and GPU-aware recommended `CommConfig` (used automatically when `config=None`).

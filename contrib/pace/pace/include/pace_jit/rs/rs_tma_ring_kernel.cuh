@@ -92,7 +92,7 @@ __device__ __forceinline__ void rs_tma_hd_send_convert_chunk(
 
 __device__ __forceinline__ size_t rs_tma_select_eff_slot_units(
     size_t sm_units, size_t slot_units, size_t chunk_units, size_t wire_unit_bytes, size_t target_segs) {
-    const size_t min_raw = ceil_div<size_t>(32768ULL, wire_unit_bytes);
+    const size_t min_raw = ceil_div<size_t>(65536ULL, wire_unit_bytes);
     const size_t min_aligned = align_up<size_t>(min_raw, chunk_units);
     const size_t min_units = (min_aligned < slot_units) ? min_aligned : slot_units;
     size_t eff = slot_units;
@@ -1552,9 +1552,7 @@ pace_reduce_scatter_tma_ring(
             }
             return;
         } else {
-            constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 2);
-            const size_t eff_slot_units = rs_tma_select_eff_slot_units(
-                sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+            const size_t eff_slot_units = kSlotUnits;
             const size_t mode2_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
 
             const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
@@ -1987,9 +1985,7 @@ pace_reduce_scatter_tma_ring(
                     gstart + static_cast<uint64_t>(my_segs));
             }
         } else {
-            constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 2);
-            const size_t eff_slot_units = rs_tma_select_eff_slot_units(
-                sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+            const size_t eff_slot_units = kSlotUnits;
             const size_t mode4_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
             const size_t my_segs = (static_cast<size_t>(wg) < mode4_seg_batch)
                                        ? ((mode4_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kTmaWG) - 1) /

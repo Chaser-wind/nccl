@@ -39,40 +39,6 @@ bool ag_tma_direct_slot_fits(int num_local_ranks, int nvl_ring, size_t slot_byte
     return eff_sub >= 16384ull;
 }
 
-size_t compute_tma_eff_slot_f4(
-    size_t per_sm_f4_max, size_t slot_f4, int tma_wg,
-    int num_nodes, int num_local_ranks, int nvl_ring, int rdma_ring)
-{
-    if (per_sm_f4_max == 0 || slot_f4 == 0 || (num_nodes == 1 && num_local_ranks == 1)) {
-        return slot_f4;
-    }
-    const bool eligible = (num_nodes == 1 && num_local_ranks <= 8) || (num_nodes > 1);
-    if (!eligible || per_sm_f4_max > slot_f4) {
-        return slot_f4;
-    }
-    const size_t min_sub_bytes = static_cast<size_t>(tma_wg) * 32768ull;  // >= 32 KiB/WG (64 KiB/slot for 2 WGs)
-    const size_t per_sm_bytes = per_sm_f4_max * sizeof(int4);
-    if (per_sm_bytes < 2ull * min_sub_bytes) {
-        return slot_f4;
-    }
-    const int ring_depth = (num_nodes == 1) ? nvl_ring : std::max(nvl_ring, rdma_ring);
-    const size_t max_target = static_cast<size_t>(std::clamp(ring_depth, 2, 4));
-    const size_t target_slots = std::min(max_target, per_sm_bytes / min_sub_bytes);
-    if (target_slots < 2ull) {
-        return slot_f4;
-    }
-    const size_t align_f4 = static_cast<size_t>(tma_wg) * 2ull;  // 16B aligned & balanced across WGs
-    size_t cand_f4 = align_up<size_t>(ceil_div<size_t>(per_sm_f4_max, target_slots), align_f4);
-    const size_t min_sub_f4 = min_sub_bytes / sizeof(int4);
-    if (cand_f4 < min_sub_f4) {
-        cand_f4 = min_sub_f4;
-    }
-    if (cand_f4 > slot_f4) {
-        cand_f4 = slot_f4;
-    }
-    return cand_f4;
-}
-
 bool resolve_ag_multimem(void* multimem_ptr, int num_local_ranks, size_t slot_bytes, int nvl_ring) {
     if (multimem_ptr == nullptr || num_local_ranks < 2 || nvl_ring < 1) {
         return false;
@@ -417,21 +383,8 @@ void allgather_ring_func(
         select_tma_config(avail_smem, num_ranks, tma_wg, stages);
         const int smem_bytes = tma_wg * stages * kTmaChunkBytes;
 
-        int active_sms = num_blocks;
-        if (!use_hypernode_direct && num_nodes > 1 && num_local_ranks >= 2
-            && total_aligned_bytes <= 4ull * 1024ull * 1024ull) {
-            active_sms = std::min(
-                num_blocks,
-                std::max(16, static_cast<int>(ceil_div<size_t>(total_aligned_bytes, 131072ull))));
-        }
-
-        const size_t active_per_sm_f4_max =
-            ceil_div<size_t>(total_pairs, static_cast<size_t>(active_sms)) * 2ull;
-        const uint64_t eff_slot_f4 = use_hypernode_direct
-            ? static_cast<uint64_t>(slot_f4)
-            : static_cast<uint64_t>(compute_tma_eff_slot_f4(
-                  active_per_sm_f4_max, slot_f4, tma_wg,
-                  num_nodes, num_local_ranks, nvl_ring, rdma_ring));
+        const int active_sms = num_blocks;
+        const uint64_t eff_slot_f4 = static_cast<uint64_t>(slot_f4);
 
         const std::string tag = std::format(
             "pace_ag_tma_ring_v2_nl{}_nr{}_st{}_r{}_{}_sb{}_stg{}_wg{}_bi{}_hd{}",

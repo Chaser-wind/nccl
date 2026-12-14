@@ -66,39 +66,39 @@ Measured on **NVIDIA GB300 NVL72** trays (4× GB300 per tray, NV18 NVLink / MNNV
 
 Comparison against raw NCCL collectives (`all_gather_into_tensor`, `reduce_scatter_tensor`, `all_to_all_single`, `batch_isend_irecv`) with **no** extra pre/post glue operations:
 
-*Automatic SM backend dispatch*: when `kernel_backend="auto"`, AG and RS use a 3-tier waterfall — **NVLS Multimem** (auto-enabled on `sm_90+` when `nvl_local_ranks >= 8` and LSA multicast is available, overridable via `PACE_{AG,RS}_MULTIMEM` / `PACE_DISABLE_MULTIMEM`) → **1-D TMA Ring** (`sm_90`/`sm_100+` except `sm_120`, 16B-aligned) → **ThreadCopy Ring** (fallback for non-TMA GPUs, non-16B-aligned tensors, or `kernel_backend="thread"`). SG auto-selects **3-D TMA** on Hopper/Blackwell and **ThreadCopy** elsewhere.
+*Automatic SM backend dispatch*: when `kernel_backend="auto"`, AG and RS use a multi-tier waterfall — **NVLS Multimem** (auto-enabled on `sm_90+` when `nvl_local_ranks >= 8` and LSA multicast is available, overridable via `PACE_{AG,RS}_MULTIMEM` / `PACE_DISABLE_MULTIMEM`) → **Hypernode Direct-Push TMA** (auto-enabled on single-node `nvl_local_ranks > 8` when NVLS Multimem is unavailable/disabled, overridable via `PACE_{AG,RS}_HYPERNODE_DIRECT`) → **1-D TMA Ring** (`sm_90`/`sm_100+` except `sm_120`, 16B-aligned) → **ThreadCopy Ring** (fallback for non-TMA GPUs, non-16B-aligned tensors, or `kernel_backend="thread"`). SG auto-selects **3-D TMA** on Hopper/Blackwell and **ThreadCopy** elsewhere.
 
 | Topology | Collective | Backend | 16 MiB (PACE / NCCL) | 64 MiB (PACE / NCCL) | 256 MiB (PACE / NCCL) |
 |---|---|---|---:|---:|---:|
-| **4×4 NVL16 Hypernode**<br>(`16× GB300`, single NVL72 domain) | **AG** | **NVLS Multimem** *(auto)* | **352.3** / 163.1 (**216%**) | **514.5** / 485.4 (**106%**) | 628.0 / 643.3 (98%) |
-| | | TMA Ring | 54.0 / 163.1 (33%) | 172.6 / 485.4 (36%) | 489.2 / 643.3 (76%) |
-| | | ThreadCopy Ring | 48.7 / 163.1 (30%) | 161.9 / 485.4 (33%) | 474.5 / 643.3 (74%) |
-| | **RS** | **NVLS Multimem** *(auto)* | **283.4** / 195.7 (**145%**) | **479.5** / 381.9 (**126%**) | 626.2 / 654.2 (96%) |
-| | | TMA Ring | 79.9 / 195.7 (41%) | 236.5 / 381.9 (62%) | 486.1 / 654.2 (74%) |
-| | | ThreadCopy Ring | 72.7 / 195.7 (37%) | 223.3 / 381.9 (59%) | 499.6 / 654.2 (76%) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **247.5** / 113.0 (**219%**) | **494.8** / 449.7 (**110%**) | **624.3** / 617.4 (**101%**) |
-| | | ThreadCopy | 79.9 / 113.0 (71%) | 225.7 / 449.7 (50%) | 458.6 / 617.4 (74%) |
+| **4×4 NVL16 Hypernode**<br>(`16× GB300`, single NVL72 domain) | **AG** | **NVLS Multimem** *(auto)* | **349.3** / 119.5 (**292%**) | **515.7** / 417.9 (**123%**) | 625.8 / 655.7 (96%) |
+| | | **Direct-Push TMA** *(non-NVLS auto)* | **317.2** / 119.5 (**265%**) | **539.4** / 417.9 (**129%**) | 645.2 / 655.7 (98%) |
+| | | TMA Ring / ThreadCopy Ring | 52.0 / 49.2 | 167.0 / 160.4 | 484.3 / 468.3 |
+| | **RS** | **NVLS Multimem** *(auto)* | **287.9** / 96.0 (**300%**) | **478.8** / 377.7 (**127%**) | 628.8 / 659.5 (95%) |
+| | | **Direct-Push TMA** *(non-NVLS auto)* | **237.1** / 96.0 (**247%**) | **432.7** / 377.7 (**115%**) | 510.8 / 659.5 (77%) |
+| | | TMA Ring / ThreadCopy Ring | 97.5 / 78.4 | 270.7 / 224.4 | 507.2 / 483.7 |
+| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **256.9** / 91.2 (**282%**) | **498.7** / 371.4 (**134%**) | **633.5** / 618.1 (**103%**) |
+| | | ThreadCopy | **205.2** / 91.2 (**225%**) | **426.0** / 371.4 (**115%**) | 587.5 / 618.1 (95%) |
 | | **PP** (`1F1B`) | **SM-TMA** *(dev)* | **325.8** / 44.2 (**738%**) | **456.0** / 88.0 (**518%**) | **500.3** / 343.2 (**146%**) |
-| **1×4 NVLink**<br>(`4× GB300`, single tray) | **AG** | **TMA Ring** *(auto)* | 199.0 / 251.8 (79%) | 544.8 / 612.9 (89%) | **767.6** / 715.0 (**107%**) |
-| | | ThreadCopy Ring | 211.6 / 251.8 (84%) | 538.1 / 612.9 (88%) | **753.2** / 715.0 (**105%**) |
-| | **RS** | **TMA Ring** *(auto)* | 273.1 / 284.9 (96%) | 519.2 / 619.4 (84%) | **687.4** / 684.9 (**100%**) |
-| | | ThreadCopy Ring | 221.9 / 284.9 (78%) | 526.9 / 619.4 (85%) | **701.8** / 684.9 (**102%**) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **343.9** / 185.2 (**186%**) | **608.5** / 479.3 (**127%**) | **765.7** / 639.3 (**120%**) |
-| | | ThreadCopy | **330.2** / 185.2 (**178%**) | **559.0** / 479.3 (**117%**) | **735.6** / 639.3 (**115%**) |
+| **1×4 NVLink**<br>(`4× GB300`, single tray) | **AG** | **TMA Ring** *(auto)* | 220.6 / 257.3 (86%) | 559.8 / 608.9 (92%) | **776.0** / 722.7 (**107%**) |
+| | | ThreadCopy Ring | 221.9 / 257.3 (86%) | 550.3 / 608.9 (90%) | **781.9** / 722.7 (**108%**) |
+| | **RS** | **TMA Ring** *(auto)* | **281.0** / 281.5 (**100%**) | 544.8 / 616.1 (88%) | **716.8** / 692.7 (**104%**) |
+| | | ThreadCopy Ring | 232.5 / 281.5 (83%) | 532.7 / 616.1 (87%) | **725.4** / 692.7 (**105%**) |
+| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **341.1** / 201.9 (**169%**) | **609.0** / 541.3 (**113%**) | **768.2** / 644.1 (**119%**) |
+| | | ThreadCopy | **328.7** / 201.9 (**163%**) | **589.8** / 541.3 (**109%**) | **769.4** / 644.1 (**120%**) |
 | | **PP** (`1F1B`) | **SM-TMA** *(dev)* | **322.1** / 124.9 (**258%**) | **457.8** / 167.5 (**273%**) | **503.6** / 342.3 (**147%**) |
-| **2×4 NVLink + IB RDMA**<br>(`8× GB300`, `Nlr=4, Nn=2`) | **AG** | **TMA Ring** *(auto)* | 105.1 / 165.4 (64%) | **336.5** / 290.3 (**116%**) | **506.5** / 378.4 (**134%**) |
-| | | ThreadCopy Ring | 104.8 / 165.4 (63%) | **311.9** / 290.3 (**108%**) | **491.8** / 378.4 (**130%**) |
-| | **RS** | **TMA Ring** *(auto)* | 125.7 / 155.0 (81%) | 264.1 / 304.0 (87%) | **470.4** / 377.8 (**125%**) |
-| | | ThreadCopy Ring | 111.0 / 155.0 (72%) | 251.8 / 304.0 (83%) | **413.1** / 377.8 (**109%**) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **99.0** / 85.3 (**116%**) | **154.7** / 153.6 (**101%**) | 169.3 / 181.9 (93%) |
-| | | ThreadCopy | **92.8** / 85.3 (**109%**) | 150.5 / 153.6 (98%) | 178.3 / 181.9 (98%) |
+| **2×4 NVLink + IB RDMA**<br>(`8× GB300`, `Nlr=4, Nn=2`) | **AG** | **TMA Ring** *(auto)* | **105.3** / 100.6 (**105%**) | **336.2** / 267.8 (**126%**) | **506.0** / 378.3 (**134%**) |
+| | | ThreadCopy Ring | 68.4 / 100.6 (68%) | **297.9** / 267.8 (**111%**) | **498.0** / 378.3 (**132%**) |
+| | **RS** | **TMA Ring** *(auto)* | 135.4 / 159.0 (85%) | 276.7 / 300.8 (92%) | **476.5** / 377.5 (**126%**) |
+| | | ThreadCopy Ring | 107.3 / 159.0 (68%) | 254.8 / 300.8 (85%) | **467.1** / 377.5 (**124%**) |
+| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **102.0** / 89.5 (**114%**) | **154.5** / 137.5 (**112%**) | 169.1 / 182.2 (93%) |
+| | | ThreadCopy | **99.3** / 89.5 (**111%**) | **151.5** / 137.5 (**110%**) | 167.5 / 182.2 (92%) |
 | | **PP** (`1F1B`) | **SM-GIN** *(dev)* | **95.5** / 78.3 (**122%**) | **97.7** / 80.6 (**121%**) | **98.1** / 79.1 (**124%**) |
-| **2×4 Pure RDMA**<br>(`p2p_domain_size=1` vs `NCCL_P2P_DISABLE=1`, 16 SM) | **AG** | **TMA Ring** *(auto)* | 69.5 / 77.2 (90%) | **94.7** / 85.3 (**111%**) | **105.1** / 96.6 (**109%**) |
-| | | ThreadCopy Ring | 65.2 / 77.2 (85%) | **98.4** / 85.3 (**115%**) | **104.8** / 96.6 (**108%**) |
-| | **RS** | **TMA Ring** *(auto)* | 63.3 / 75.6 (84%) | 94.6 / 98.1 (96%) | 101.2 / 105.8 (96%) |
-| | | ThreadCopy Ring | 55.5 / 75.6 (74%) | 95.0 / 98.1 (97%) | 102.4 / 105.8 (97%) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | 75.6 / 86.5 (87%) | 97.3 / 103.2 (94%) | 105.6 / 107.8 (98%) |
-| | | ThreadCopy | 55.8 / 86.5 (65%) | 84.8 / 103.2 (82%) | 101.4 / 107.8 (94%) |
+| **2×4 Pure RDMA**<br>(`p2p_domain_size=1` vs `NCCL_P2P_DISABLE=1`, 16 SM) | **AG** | **TMA Ring** *(auto)* | 64.9 / 75.8 (86%) | **95.4** / 85.3 (**112%**) | **103.4** / 96.6 (**107%**) |
+| | | ThreadCopy Ring | 65.6 / 75.8 (87%) | **98.1** / 85.3 (**115%**) | **104.7** / 96.6 (**108%**) |
+| | **RS** | **TMA Ring** *(auto)* | 62.2 / 74.7 (83%) | 97.2 / 98.1 (99%) | 100.9 / 105.9 (95%) |
+| | | ThreadCopy Ring | 59.0 / 74.7 (79%) | 96.0 / 98.1 (98%) | 102.2 / 105.9 (97%) |
+| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | 76.0 / 86.2 (88%) | 97.2 / 103.3 (94%) | 105.3 / 108.4 (97%) |
+| | | ThreadCopy | 66.1 / 86.2 (77%) | 91.3 / 103.3 (89%) | 102.3 / 108.4 (94%) |
 | | **PP** (`1F1B`) | **SM-GIN** *(dev)* | 73.1 / 77.8 (94%) | 85.1 / 85.4 (100%) | **89.3** / 86.3 (**104%**) |
 
 ### 2. Real-Workload End-to-End Benchmarks (PACE Fused vs PyTorch + NCCL with Pre/Post Glue Ops)

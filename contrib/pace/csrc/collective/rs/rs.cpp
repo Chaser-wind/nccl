@@ -244,20 +244,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         }
     }
 
-    size_t total_out_per_rank_elems = 0;
-    for (size_t i = 0; i < nargs; ++i) {
-        const uint64_t chunks_i = args_cpu[4 * i + 1];
-        const uint64_t chunk_elems_i = args_cpu[4 * i + 2];
-        const uint64_t rank_chunks_i =
-            (chunks_i + static_cast<uint64_t>(num_ranks) - 1ULL) / static_cast<uint64_t>(num_ranks);
-        total_out_per_rank_elems += static_cast<size_t>(rank_chunks_i * chunk_elems_i);
-    }
-    const size_t per_rank_bytes = total_out_per_rank_elems * out_elem_bytes;
-    int active_sms = num_sms;
-    if (num_nodes > 1 && num_local_ranks >= 2 && per_rank_bytes <= 4ULL * 1024ULL * 1024ULL) {
-        const size_t want_sms = (per_rank_bytes + 131072ULL - 1ULL) / 131072ULL;
-        active_sms = std::min(num_sms, std::max(16, static_cast<int>(want_sms)));
-    }
+    const int active_sms = num_sms;
     const int active_wg = (num_nodes > 1 && use_wg) ? 2 : (use_wg ? kRSRingWarpGroups : 1);
 
     const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_ptr);

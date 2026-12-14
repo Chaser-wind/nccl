@@ -949,18 +949,7 @@ pace_reduce_scatter_thread_ring(
                 }
             }
         } else {
-            // Mode 2 Ring: dynamic eff_slot_units sub-slotting (min 32 KiB, target >= 4 segs)
-            // activates wg_work on 16M/64M and avoids 1024T lockstep with main_n == 0.
-            constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
-            constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
-            constexpr size_t kTargetSegs = static_cast<size_t>(
-                (kUseWG && kActiveWG >= 2) ? (kActiveWG > 4 ? kActiveWG : 4) : 1);
-            size_t eff_slot_units = kSlotUnits;
-            if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
-                eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
-                if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
-                if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
-            }
+            const size_t eff_slot_units = kSlotUnits;
             const size_t mode2_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
             const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode2_seg_batch >= 2);
@@ -1077,7 +1066,7 @@ pace_reduce_scatter_thread_ring(
 
         static_assert(kActiveWG >= 1 && kActiveWG <= kWG && (kThreadCtaThreads % kActiveWG) == 0,
                       "kActiveWG must divide kThreadCtaThreads and be <= kWG");
-        constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(65536ULL, kWireUnitBytes);
         constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
         size_t eff_slot_units = kSlotUnits;
         constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kActiveWG >= 2) ? (2 * kActiveWG) : 2);
@@ -1404,15 +1393,7 @@ pace_reduce_scatter_thread_ring(
         } else {
             // Mode 4 Ring: dynamic sub-slotting + kActiveWG=2 + rs_for_each_sn RDMA lead-ahead
             // + early rdma_ack at _l==0 + deferred rdma_ack wait at _l==L-1 + bidirectional NVLink ring
-            constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
-            constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
-            constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kActiveWG >= 2) ? (2 * kActiveWG) : 2);
-            size_t eff_slot_units = kSlotUnits;
-            if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
-                eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
-                if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
-                if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
-            }
+            const size_t eff_slot_units = kSlotUnits;
             const size_t mode4_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
             const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode4_seg_batch >= 2);

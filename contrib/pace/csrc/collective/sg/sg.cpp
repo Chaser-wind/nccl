@@ -2187,7 +2187,7 @@ void scattergather_kernel_func(
         << "#define PACE_SG_LOG_Z " << (mn_log_z ? 1 : 0) << "\n"
         << "#define PACE_SG_SCATTER_DIM " << scatter_dim << "\n"
         << "#define PACE_SG_GENERAL_STRIDED_H " << (any_general_strided_h ? 1 : 0) << "\n"
-        << "#define PACE_SG_UNROLL_FACTOR 2\n"
+        << "#define PACE_SG_UNROLL_FACTOR 4\n"
         << "#include <pace_jit/sg/sg_thread_multinode_kernel.cuh>\n";
 
     const auto kernel = rt.compile(tag.str(), src.str());

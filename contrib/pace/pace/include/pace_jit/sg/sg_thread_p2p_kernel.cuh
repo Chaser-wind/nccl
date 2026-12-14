@@ -126,8 +126,20 @@ pace_sg_thread_p2p_kernel(
         get_work_range(total_f4, static_cast<int>(num_sms), static_cast<int>(sm_id), smf4start, smf4end);
     }
 
-    const int unrolled_times = (smf4end - smf4start) / slot_f4;
-    const int tailf4 = (smf4end - smf4start) - unrolled_times * slot_f4;
+    const int sm_f4 = smf4end - smf4start;
+    const int raw_seg_batch = (sm_f4 > 0) ? ceil_div(sm_f4, slot_f4) : 0;
+    constexpr int kMinP2pSubF4 = 131072 / static_cast<int>(sizeof(float4));
+    int eff_slot_f4 = slot_f4;
+    if (raw_seg_batch == 1 && sm_f4 >= kMinP2pSubF4) {
+        const int cand = static_cast<int>(
+            align_up(static_cast<size_t>(ceil_div(sm_f4, 2)), static_cast<size_t>(2)));
+        if (cand < eff_slot_f4) {
+            eff_slot_f4 = cand;
+        }
+    }
+
+    const int unrolled_times = sm_f4 / eff_slot_f4;
+    const int tailf4 = sm_f4 - unrolled_times * eff_slot_f4;
     const int seg_batch = unrolled_times + (tailf4 > 0);
 
     int seg_batch_actual;
@@ -140,7 +152,7 @@ pace_sg_thread_p2p_kernel(
             const int t_sm_start = (smf4start > t_lb) ? smf4start : t_lb;
             const int t_sm_end = (smf4end < prefix_f4[t]) ? smf4end : prefix_f4[t];
             if (t_sm_start >= t_sm_end) continue;
-            seg_batch_actual += (t_sm_end - t_sm_start + slot_f4 - 1) / slot_f4;
+            seg_batch_actual += (t_sm_end - t_sm_start + eff_slot_f4 - 1) / eff_slot_f4;
         }
     }
 
@@ -216,8 +228,8 @@ pace_sg_thread_p2p_kernel(
         if (s == local_rank) {
             if constexpr (kUnifiedView) {
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
-                    const auto f4start = smf4start + slot_idx * slot_f4;
-                    const auto nfloat4 = (slot_idx < unrolled_times) ? slot_f4 : tailf4;
+                    const auto f4start = smf4start + slot_idx * eff_slot_f4;
+                    const auto nfloat4 = (slot_idx < unrolled_times) ? eff_slot_f4 : tailf4;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
                     uint64_t ciptr = 0, ciStride = 0, ciBytes = 0, ciHStride = 0;
@@ -255,7 +267,7 @@ pace_sg_thread_p2p_kernel(
                     const int t_sm_start = (smf4start > t_lb) ? smf4start : t_lb;
                     const int t_sm_end = (smf4end < prefix_f4[t]) ? smf4end : prefix_f4[t];
                     if (t_sm_start >= t_sm_end) continue;
-                    const int t_nslots = (t_sm_end - t_sm_start + slot_f4 - 1) / slot_f4;
+                    const int t_nslots = (t_sm_end - t_sm_start + eff_slot_f4 - 1) / eff_slot_f4;
                     const uint64_t t_src_ptr = cached_args[t * 8 + 0];
                     const uint64_t t_src_Z = cached_args[t * 8 + 3];
                     const uint64_t t_src_Z_log2 = static_cast<uint64_t>(__ffsll(t_src_Z) - 1);
@@ -268,8 +280,8 @@ pace_sg_thread_p2p_kernel(
                     const uint64_t t_dst_Z_log2 = static_cast<uint64_t>(__ffsll(t_dst_Z) - 1);
                     const uint64_t t_dst_Z_mask = t_dst_Z - 1;
                     for (int j = 0; j < t_nslots; ++j) {
-                        const auto f4start = t_sm_start + j * slot_f4;
-                        const auto nfloat4 = (slot_f4 < t_sm_end - f4start) ? slot_f4 : (t_sm_end - f4start);
+                        const auto f4start = t_sm_start + j * eff_slot_f4;
+                        const auto nfloat4 = (eff_slot_f4 < t_sm_end - f4start) ? eff_slot_f4 : (t_sm_end - f4start);
                         auto ld_func = [&](const int& f4idx) {
                             return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                                 t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, rank, num_ranks, f4idx,
@@ -302,11 +314,11 @@ pace_sg_thread_p2p_kernel(
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + slot_idx;
                     if (gslot >= static_cast<size_t>(R)) {
-                        const uint64_t wait_val = gslot + 1 - R;
-                        auto bt = clock64();
-                        while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {
-                            if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                                if (is_leader) {
+                        if (is_leader) {
+                            const uint64_t wait_val = gslot + 1 - R;
+                            auto bt = clock64();
+                            while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {
+                                if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
                                     printf("[rank %d sm %u] p2p store flow ctrl stuck peer=%d want=%lu got=%lu\n",
                                            rank, sm_id, s, static_cast<unsigned long>(wait_val),
                                            static_cast<unsigned long>(ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s))));
@@ -314,9 +326,10 @@ pace_sg_thread_p2p_kernel(
                                 }
                             }
                         }
+                        WG_BAR_SYNC(bar_id, subgroup_size);
                     }
-                    const auto f4start = smf4start + slot_idx * slot_f4;
-                    const auto nfloat4 = (slot_idx < unrolled_times) ? slot_f4 : tailf4;
+                    const auto f4start = smf4start + slot_idx * eff_slot_f4;
+                    const auto nfloat4 = (slot_idx < unrolled_times) ? eff_slot_f4 : tailf4;
                     int tidx = -1, cbound = -1, clowerbound = 0;
                     uint64_t ciZ = 0, ciZ_log2 = 0, ciZ_mask = 0;
                     uint64_t ciptr = 0, ciStride = 0, ciBytes = 0, ciHStride = 0;
@@ -348,7 +361,7 @@ pace_sg_thread_p2p_kernel(
                     const int t_sm_start = (smf4start > t_lb) ? smf4start : t_lb;
                     const int t_sm_end = (smf4end < prefix_f4[t]) ? smf4end : prefix_f4[t];
                     if (t_sm_start >= t_sm_end) continue;
-                    const int t_nslots = (t_sm_end - t_sm_start + slot_f4 - 1) / slot_f4;
+                    const int t_nslots = (t_sm_end - t_sm_start + eff_slot_f4 - 1) / eff_slot_f4;
                     const uint64_t t_src_ptr = cached_args[t * 8 + 0];
                     const uint64_t t_src_Z = cached_args[t * 8 + 3];
                     const uint64_t t_src_Z_log2 = static_cast<uint64_t>(__ffsll(t_src_Z) - 1);
@@ -359,11 +372,11 @@ pace_sg_thread_p2p_kernel(
                     for (int j = 0; j < t_nslots; ++j, ++slot_idx_global) {
                         const size_t gslot = gstart_id + slot_idx_global;
                         if (gslot >= static_cast<size_t>(R)) {
-                            const uint64_t wait_val = gslot + 1 - R;
-                            auto bt = clock64();
-                            while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {
-                                if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                                    if (is_leader) {
+                            if (is_leader) {
+                                const uint64_t wait_val = gslot + 1 - R;
+                                auto bt = clock64();
+                                while (ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s)) < wait_val) {
+                                    if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
                                         printf("[rank %d sm %u] p2p store flow ctrl stuck peer=%d want=%lu got=%lu\n",
                                                rank, sm_id, s, static_cast<unsigned long>(wait_val),
                                                static_cast<unsigned long>(ld_acquire_sys_global(c1_picked_ld_ptr(node_id, s))));
@@ -371,9 +384,10 @@ pace_sg_thread_p2p_kernel(
                                     }
                                 }
                             }
+                            WG_BAR_SYNC(bar_id, subgroup_size);
                         }
-                        const auto f4start = t_sm_start + j * slot_f4;
-                        const auto nfloat4 = (slot_f4 < t_sm_end - f4start) ? slot_f4 : (t_sm_end - f4start);
+                        const auto f4start = t_sm_start + j * eff_slot_f4;
+                        const auto nfloat4 = (eff_slot_f4 < t_sm_end - f4start) ? eff_slot_f4 : (t_sm_end - f4start);
                         auto ld_func = [&](const int& f4idx) {
                             return sg_direct_ld<kSrcFlat, kLogZ, kScatterDim, float4, kGeneralStridedH>(
                                 t_src_ptr, t_src_Z, t_src_Z_log2, t_src_Z_mask, t_lb, dst_rank, num_ranks, f4idx,
@@ -404,10 +418,10 @@ pace_sg_thread_p2p_kernel(
         if constexpr (kUnifiedView) {
             for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                 const size_t gslot = gstart_id + slot_idx;
-                auto bt = clock64();
-                while (ld_acquire_sys_global(c2_got_ld_ptr(node_id, p)) < gslot + 1) {
-                    if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                        if (is_leader) {
+                if (is_leader) {
+                    auto bt = clock64();
+                    while (ld_acquire_sys_global(c2_got_ld_ptr(node_id, p)) < gslot + 1) {
+                        if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
                             printf("[rank %d sm %u] p2p recv stuck peer=%d want=%lu got=%lu\n",
                                    rank, sm_id, p, static_cast<unsigned long>(gslot + 1),
                                    static_cast<unsigned long>(ld_acquire_sys_global(c2_got_ld_ptr(node_id, p))));
@@ -415,8 +429,9 @@ pace_sg_thread_p2p_kernel(
                         }
                     }
                 }
-                const auto f4start = smf4start + slot_idx * slot_f4;
-                const auto nfloat4 = (slot_idx < unrolled_times) ? slot_f4 : tailf4;
+                WG_BAR_SYNC(bar_id, subgroup_size);
+                const auto f4start = smf4start + slot_idx * eff_slot_f4;
+                const auto nfloat4 = (slot_idx < unrolled_times) ? eff_slot_f4 : tailf4;
                 auto ld_ptr = my_send_ld_ptr(gslot, p);
                 int out_tidx = -1, out_cbound = -1, out_lb = 0;
                 uint64_t out_Z = 0, out_Z_log2 = 0, out_Z_mask = 0, coptr = 0;
@@ -447,17 +462,17 @@ pace_sg_thread_p2p_kernel(
                 const int t_sm_start = (smf4start > t_lb) ? smf4start : t_lb;
                 const int t_sm_end = (smf4end < prefix_f4[t]) ? smf4end : prefix_f4[t];
                 if (t_sm_start >= t_sm_end) continue;
-                const int t_nslots = (t_sm_end - t_sm_start + slot_f4 - 1) / slot_f4;
+                const int t_nslots = (t_sm_end - t_sm_start + eff_slot_f4 - 1) / eff_slot_f4;
                 const uint64_t t_dst_ptr = cached_args[t * 8 + 4];
                 const uint64_t t_dst_Z = cached_args[t * 8 + 7];
                 const uint64_t t_dst_Z_log2 = static_cast<uint64_t>(__ffsll(t_dst_Z) - 1);
                 const uint64_t t_dst_Z_mask = t_dst_Z - 1;
                 for (int j = 0; j < t_nslots; ++j, ++slot_idx_global) {
                     const size_t gslot = gstart_id + slot_idx_global;
-                    auto bt = clock64();
-                    while (ld_acquire_sys_global(c2_got_ld_ptr(node_id, p)) < gslot + 1) {
-                        if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
-                            if (is_leader) {
+                    if (is_leader) {
+                        auto bt = clock64();
+                        while (ld_acquire_sys_global(c2_got_ld_ptr(node_id, p)) < gslot + 1) {
+                            if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
                                 printf("[rank %d sm %u] p2p recv stuck peer=%d want=%lu got=%lu\n",
                                        rank, sm_id, p, static_cast<unsigned long>(gslot + 1),
                                        static_cast<unsigned long>(ld_acquire_sys_global(c2_got_ld_ptr(node_id, p))));
@@ -465,8 +480,9 @@ pace_sg_thread_p2p_kernel(
                             }
                         }
                     }
-                    const auto f4start = t_sm_start + j * slot_f4;
-                    const auto nfloat4 = (slot_f4 < t_sm_end - f4start) ? slot_f4 : (t_sm_end - f4start);
+                    WG_BAR_SYNC(bar_id, subgroup_size);
+                    const auto f4start = t_sm_start + j * eff_slot_f4;
+                    const auto nfloat4 = (eff_slot_f4 < t_sm_end - f4start) ? eff_slot_f4 : (t_sm_end - f4start);
                     auto ld_ptr = my_send_ld_ptr(gslot, p);
                     auto st_func = [&](const int& f4idx, const float4& value) {
                         sg_direct_st<kDstFlat, kLogZ, float4>(
@@ -492,7 +508,10 @@ pace_sg_thread_p2p_kernel(
 
     __syncthreads();
     if (threadIdx.x == 0) {
-        st_na_global(c1_gstart_ptr(), static_cast<uint64_t>(gstart_id + seg_batch_actual));
+        const uint64_t end_slot = static_cast<uint64_t>(gstart_id + seg_batch_actual);
+        st_na_global(c1_gstart_ptr(), end_slot);
+        st_na_global(c1_done_st_ptr(node_id, local_rank), end_slot);
+        st_na_global(c2_ack_st_ptr(node_id, local_rank), end_slot);
     }
     SG_DEBUG_RECORD_TS(2 + seg_batch_actual * 2 * (num_nodes + num_local_ranks));
 }

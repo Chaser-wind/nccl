@@ -85,13 +85,16 @@ std::string build_multimem_source(
         slot_bytes);
 }
 
-bool resolve_ag_hypernode_direct(int num_local_ranks, bool single_node) {
+bool resolve_ag_hypernode_direct(int num_local_ranks, bool use_tma) {
     if (num_local_ranks < 2) {
         return false;
     }
     const char* env = std::getenv("PACE_AG_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return single_node && (num_local_ranks > 8);
+        // 1-hop per-peer Direct-Push TMA outperforms multi-hop Ring across all
+        // NVLink domain sizes (Nlr >= 2, both single-node and multi-node NVL+IB)
+        // whenever buffer slots fit; ThreadCopy stays on Ring unless explicitly opted in.
+        return use_tma;
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
@@ -293,7 +296,6 @@ void allgather_ring_func(
     const bool use_multimem =
         resolve_ag_multimem(multimem_ptr, num_local_ranks, slot_bytes, nvl_ring) &&
         mm_sig_fits &&
-        (backend == pace::jit::KernelBackend::TMA) &&
         (arch_major >= 9) &&
         (input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_NONE ||
          input_dtype_mapping == AGCOMM_INPUT_DTYPE_MAPPING_FP32_TO_BF16) &&
@@ -349,7 +351,7 @@ void allgather_ring_func(
         && all_aligned16
         && (total_aligned_bytes > 0);
 
-    bool use_hypernode_direct = resolve_ag_hypernode_direct(num_local_ranks, single_node);
+    bool use_hypernode_direct = resolve_ag_hypernode_direct(num_local_ranks, use_tma);
     if (use_tma && use_hypernode_direct) {
         const size_t direct_peer_per_sm = align_up<size_t>(
             (static_cast<size_t>(num_local_ranks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);

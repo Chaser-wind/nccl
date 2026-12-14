@@ -36,13 +36,15 @@ bool resolve_rs_multimem(void* multimem_ptr, int num_local_ranks, size_t full_sl
     return false;
 }
 
-bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_ring, bool in_is_bf16, bool out_is_bf16) {
+bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_ring, bool in_is_bf16, bool out_is_bf16, bool tma_eligible) {
     if (num_local_ranks < 2) {
         return false;
     }
-    const bool need_scratch_acc = (!in_is_bf16 && out_is_bf16) && (num_nodes > 1 || num_local_ranks > 2);
+    // Only ThreadCopy and multi-node Mode 4 Direct-Push need an extra NVL slot for
+    // FP32->BF16 scratch accumulation; single-node TMA Mode 2 accumulates in registers.
+    const bool need_scratch_acc =
+        (!tma_eligible || num_nodes > 1) && (!in_is_bf16 && out_is_bf16) && (num_nodes > 1 || num_local_ranks > 2);
     if (need_scratch_acc && nvl_ring < 2) {
-        // FP32->BF16 Direct-Push reserves 1 NVL slot for FP32 scratch accumulation.
         return false;
     }
     // Default policy when unset or "auto": auto-enable 1-hop per-peer Direct-Push
@@ -229,21 +231,6 @@ void reduce_scatter_func(const int& type, const int& red_op,
         }
     }
 
-    const bool use_hypernode_direct = resolve_rs_hypernode_direct(num_local_ranks, num_nodes, nvl_ring, in_is_bf16, out_is_bf16);
-    if (use_hypernode_direct) {
-        const size_t table_bytes = ((static_cast<size_t>(num_local_ranks) * sizeof(uint64_t) + 127ULL) / 128ULL) * 128ULL;
-        const size_t header = std::max<size_t>(1024ULL, table_bytes);
-        const size_t need_bytes = header
-            + (static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups) * static_cast<size_t>(nvl_ring) * 2ULL
-               + static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups)) * sizeof(uint64_t);
-        HOST_ASSERT(need_bytes <= 1ULL * 1024ULL * 1024ULL);
-        if (num_nodes == 1) {
-            const size_t peer_need_bytes =
-                static_cast<size_t>(num_sms) * (2ULL * static_cast<size_t>(num_local_ranks) + 1ULL) * sizeof(uint64_t);
-            HOST_ASSERT(peer_need_bytes <= 1ULL * 1024ULL * 1024ULL);
-        }
-    }
-
     const int active_sms = num_sms;
     const int active_wg = (num_nodes > 1 && use_wg) ? 2 : (use_wg ? kRSRingWarpGroups : 1);
 
@@ -269,7 +256,6 @@ void reduce_scatter_func(const int& type, const int& red_op,
     const bool use_multimem =
         resolve_rs_multimem(multimem_ptr, num_local_ranks, full_slot_bytes, nvl_ring) &&
         mm_sig_fits &&
-        (backend == pace::jit::KernelBackend::TMA) &&
         (arch_major >= 9) &&
         all_tma_aligned &&
         (total_tma_per_rank_elems > 0) &&
@@ -330,6 +316,22 @@ void reduce_scatter_func(const int& type, const int& red_op,
         (total_tma_per_rank_elems > 0) &&
         ((out_addr % 16ULL) == 0) &&
         (slot_bytes >= static_cast<size_t>(kChunkBytes));
+
+    const bool use_hypernode_direct = resolve_rs_hypernode_direct(
+        num_local_ranks, num_nodes, nvl_ring, in_is_bf16, out_is_bf16, tma_eligible);
+    if (use_hypernode_direct) {
+        const size_t table_bytes = ((static_cast<size_t>(num_local_ranks) * sizeof(uint64_t) + 127ULL) / 128ULL) * 128ULL;
+        const size_t header = std::max<size_t>(1024ULL, table_bytes);
+        const size_t need_bytes = header
+            + (static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups) * static_cast<size_t>(nvl_ring) * 2ULL
+               + static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups)) * sizeof(uint64_t);
+        HOST_ASSERT(need_bytes <= 1ULL * 1024ULL * 1024ULL);
+        if (num_nodes == 1) {
+            const size_t peer_need_bytes =
+                static_cast<size_t>(num_sms) * (2ULL * static_cast<size_t>(num_local_ranks) + 1ULL) * sizeof(uint64_t);
+            HOST_ASSERT(peer_need_bytes <= 1ULL * 1024ULL * 1024ULL);
+        }
+    }
 
     if (tma_eligible) {
         const int device_smem = pace::jit::get_device_smem_bytes();

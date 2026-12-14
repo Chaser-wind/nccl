@@ -598,6 +598,15 @@ pace_ag_multimem_kernel(
         }
         __syncthreads();
         if (threadIdx.x == 0) {
+            // Wait for all local peers' Consumers to finish reading the final slot
+            // so a subsequent call switching to a non-Multimem backend cannot overwrite nvl_recv early.
+            const uint64_t last_step = mm_base_slot + sm_slots - 1ull;
+            const uint32_t last_m = static_cast<uint32_t>(last_step % static_cast<uint64_t>(kNvlRing));
+            const uint64_t last_ep = last_step / static_cast<uint64_t>(kNvlRing) + 1ull;
+            const uint32_t ack_target = static_cast<uint32_t>(last_ep * static_cast<uint64_t>(kNumLocalRanks));
+            ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                local_ack_sig + last_m, ack_target, "mm_final_ack",
+                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
             st_na_global(local_base_slot_ptr, mm_base_slot + sm_slots);
         }
         return;

@@ -582,12 +582,15 @@ pace_ag_thread_ring_kernel(
     const uint32_t r_data_sig = rdma_data_sig_idx(sm_id, static_cast<uint32_t>(wg));
     const uint32_t r_ack_sig = rdma_ack_sig_idx(sm_id, static_cast<uint32_t>(wg));
 
+    (void)base_slot;
+    const uint64_t sm_base_slot = __ldg(ag_ring_gstart_ptr(signal_buffer, sm_id));
+
     constexpr uint64_t kNvlPushesPerNodeStep = static_cast<uint64_t>(kNumLocalRanks - 1);
     constexpr uint64_t kNvlPushesPerSlot = static_cast<uint64_t>(kNumNodes) * kNvlPushesPerNodeStep;
-    const uint64_t nvl_base_push = base_slot * kNvlPushesPerSlot;
+    const uint64_t nvl_base_push = sm_base_slot * kNvlPushesPerSlot;
 
     for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
-        base_slot, total_slots_for_sm,
+        sm_base_slot, total_slots_for_sm,
         [&](uint64_t s, int n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq, uint64_t nvl_step) {
             const int slot_f4_local = static_cast<int>(
                 (s < unrolled_times) ? kSlotF4 : ((s == unrolled_times) ? tail_f4 : 0ull));
@@ -732,22 +735,13 @@ pace_ag_thread_ring_kernel(
                            recv_buf, nvl_fwd_dst, rdma_send_dst, will_nvl_fwd, do_rdma_stage);
 
                 // Single-node NVLink uses wg_sync() + st_release_sys_global (no slow __threadfence_system()).
-                // Multi-node emits __threadfence_system() only when staging for NIC RDMA gin.put.
-                if constexpr (!kSingleNode) {
-                    if (do_rdma_stage) {
-                        __threadfence_system();
-                    }
-                }
+                // Multi-node emits a single-thread fence.acq_rel.sys after wg_sync() before NIC RDMA gin.put.
                 wg_sync();
 
                 if (wg_tid == 0) {
-                    if constexpr (kNumLocalRanks > 1) {
-                        if (will_nvl_fwd) {
-                            st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
-                        }
-                    }
                     if constexpr (!kSingleNode) {
                         if (do_rdma_stage) {
+                            fence_acq_rel_sys();
                             ncclGin gin{dev_comm, static_cast<int>(sm_id)};
                             ncclTeam world = ncclTeamWorld(dev_comm);
                             if constexpr (kWG > 1) gin_lock(&s_gin_lock);
@@ -763,6 +757,13 @@ pace_ag_thread_ring_kernel(
                             }
                             if constexpr (kWG > 1) gin_unlock(&s_gin_lock);
                         }
+                    }
+                    if constexpr (kNumLocalRanks > 1) {
+                        if (will_nvl_fwd) {
+                            st_release_sys_global(nvl_data_at_next, nvl_push_seq + 1ull);
+                        }
+                    }
+                    if constexpr (!kSingleNode) {
                         if (from_rdma) {
                             ncclGin gin{dev_comm, static_cast<int>(sm_id)};
                             ncclTeam world = ncclTeamWorld(dev_comm);
@@ -782,11 +783,16 @@ pace_ag_thread_ring_kernel(
 
     if constexpr (kSingleNode && kNumLocalRanks > 1 && kSigStride > 1) {
         if (wg_tid == 0) {
-            const uint64_t final_nvl_acks = (base_slot + total_slots_for_sm) * kNvlPushesPerSlot;
+            const uint64_t final_nvl_acks = (sm_base_slot + total_slots_for_sm) * kNvlPushesPerSlot;
             #pragma unroll
             for (int d = 1; d < kSigStride; ++d) {
                 st_release_sys_global(nvl_ack_at_prev_base + (primary_sig + d) * 2 + 1, final_nvl_acks);
             }
         }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        st_na_global(ag_ring_gstart_ptr(signal_buffer, sm_id), sm_base_slot + total_slots_for_sm);
     }
 }

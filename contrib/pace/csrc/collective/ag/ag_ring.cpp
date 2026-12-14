@@ -19,6 +19,59 @@ namespace {
 
 constexpr int kRingMaxTensors = 256;
 constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
+constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
+constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
+constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
+constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
+static_assert(kAgRingGstartOffset < kAgMultimemSigOffset,
+              "kAgRingGstartOffset must precede kAgMultimemSigOffset");
+static_assert(kAgMultimemSigOffset < kAgDirectPeerSigOffset
+              && kAgDirectPeerSigOffset < kAgSignalBufferBytes,
+              "kAgDirectPeerSigOffset must lie in (2 MiB, 4 MiB)");
+
+bool ag_tma_direct_slot_fits(int num_local_ranks, int nvl_ring, size_t slot_bytes) {
+    if (num_local_ranks < 2 || nvl_ring < 1) {
+        return false;
+    }
+    const size_t nvl_recv_area = static_cast<size_t>(nvl_ring) * slot_bytes;
+    const size_t sub1 = (nvl_recv_area / static_cast<size_t>(num_local_ranks)) & ~size_t(31);
+    const size_t eff_sub = std::min(sub1, slot_bytes);
+    return eff_sub >= 16384ull;
+}
+
+size_t compute_tma_eff_slot_f4(
+    size_t per_sm_f4_max, size_t slot_f4, int tma_wg,
+    int num_nodes, int num_local_ranks, int nvl_ring, int rdma_ring)
+{
+    if (per_sm_f4_max == 0 || slot_f4 == 0 || (num_nodes == 1 && num_local_ranks == 1)) {
+        return slot_f4;
+    }
+    const bool eligible = (num_nodes == 1 && num_local_ranks <= 8) || (num_nodes > 1);
+    if (!eligible || per_sm_f4_max > slot_f4) {
+        return slot_f4;
+    }
+    const size_t min_sub_bytes = static_cast<size_t>(tma_wg) * 32768ull;  // >= 32 KiB/WG (64 KiB/slot for 2 WGs)
+    const size_t per_sm_bytes = per_sm_f4_max * sizeof(int4);
+    if (per_sm_bytes < 2ull * min_sub_bytes) {
+        return slot_f4;
+    }
+    const int ring_depth = (num_nodes == 1) ? nvl_ring : std::max(nvl_ring, rdma_ring);
+    const size_t max_target = static_cast<size_t>(std::clamp(ring_depth, 2, 4));
+    const size_t target_slots = std::min(max_target, per_sm_bytes / min_sub_bytes);
+    if (target_slots < 2ull) {
+        return slot_f4;
+    }
+    const size_t align_f4 = static_cast<size_t>(tma_wg) * 2ull;  // 16B aligned & balanced across WGs
+    size_t cand_f4 = align_up<size_t>(ceil_div<size_t>(per_sm_f4_max, target_slots), align_f4);
+    const size_t min_sub_f4 = min_sub_bytes / sizeof(int4);
+    if (cand_f4 < min_sub_f4) {
+        cand_f4 = min_sub_f4;
+    }
+    if (cand_f4 > slot_f4) {
+        cand_f4 = slot_f4;
+    }
+    return cand_f4;
+}
 
 bool resolve_ag_multimem(void* multimem_ptr, int num_local_ranks, size_t slot_bytes, int nvl_ring) {
     if (multimem_ptr == nullptr || num_local_ranks < 2 || nvl_ring < 1) {
@@ -66,16 +119,13 @@ std::string build_multimem_source(
         slot_bytes);
 }
 
-bool resolve_ag_hypernode_direct(int num_local_ranks) {
+bool resolve_ag_hypernode_direct(int num_local_ranks, bool single_node) {
     if (num_local_ranks < 2) {
         return false;
     }
-    // Bidirectional multi-channel Ring is strictly 1-to-1 per hop (zero many-to-one
-    // incast even on NVL72 hypernodes) and outperforms Direct-Push on medium/large
-    // payloads. Keep Direct-Push strictly opt-in via PACE_AG_HYPERNODE_DIRECT=1.
     const char* env = std::getenv("PACE_AG_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return false;
+        return single_node && (num_local_ranks > 8);
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
@@ -233,15 +283,14 @@ void allgather_ring_func(
 
     const bool single_node = (num_nodes == 1);
     const bool single_tensor = (num_tensors == 1);
-    const bool use_hypernode_direct = resolve_ag_hypernode_direct(num_local_ranks);
-    const bool use_bidirectional = (!use_hypernode_direct) && (num_blocks >= 2) && (num_local_ranks >= 2);
 
-    if (use_hypernode_direct) {
-        const size_t direct_sig_bytes =
-            align_up<size_t>(static_cast<size_t>(num_local_ranks) * sizeof(void*), 128)
-            + static_cast<size_t>(num_blocks) * static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint64_t);
-        HOST_ASSERT(direct_sig_bytes <= 4ull * 1024ull * 1024ull);
-    }
+    const size_t ring_sig_end =
+        align_up<size_t>(static_cast<size_t>(num_local_ranks) * sizeof(void*), 64ull)
+        + static_cast<size_t>(num_blocks) * static_cast<size_t>(AG_RING_MAX_WG) * 2ull * sizeof(uint64_t);
+    HOST_ASSERT(ring_sig_end <= kAgRingGstartOffset);
+    const size_t ring_gstart_end =
+        kAgRingGstartOffset + static_cast<size_t>(num_blocks) * sizeof(uint64_t);
+    HOST_ASSERT(ring_gstart_end <= kAgMultimemSigOffset);
 
     const uint64_t single_in_ptr = single_tensor ? args_cpu[0] : 0ull;
     const uint64_t single_tensor_bytes = single_tensor ? args_cpu[1] : 0ull;
@@ -268,13 +317,12 @@ void allgather_ring_func(
     const auto [arch_major, arch_minor] = pace::jit::get_device_arch();
     (void)arch_minor;
 
-    constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
     constexpr int kAgMultimemThreads = 256;
     const size_t mm_per_sm_sig_bytes = align_up<size_t>(
         static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint32_t) + sizeof(uint64_t), 128ull);
     const bool mm_sig_fits =
         (kAgMultimemSigOffset + static_cast<size_t>(num_blocks) * mm_per_sm_sig_bytes)
-        <= (4ull * 1024ull * 1024ull);
+        <= kAgDirectPeerSigOffset;
 
     const bool use_multimem =
         resolve_ag_multimem(multimem_ptr, num_local_ranks, slot_bytes, nvl_ring) &&
@@ -335,6 +383,27 @@ void allgather_ring_func(
         && all_aligned16
         && (total_aligned_bytes > 0);
 
+    bool use_hypernode_direct = resolve_ag_hypernode_direct(num_local_ranks, single_node);
+    if (use_tma && use_hypernode_direct) {
+        const size_t direct_peer_per_sm = align_up<size_t>(
+            (static_cast<size_t>(num_local_ranks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);
+        const size_t direct_peer_end =
+            kAgDirectPeerSigOffset + static_cast<size_t>(num_blocks) * direct_peer_per_sm;
+        if (!ag_tma_direct_slot_fits(num_local_ranks, nvl_ring, slot_bytes)
+            || direct_peer_end > kAgSignalBufferBytes) {
+            use_hypernode_direct = false;
+        } else {
+            HOST_ASSERT(direct_peer_end <= kAgSignalBufferBytes);
+        }
+    } else if (!use_tma && use_hypernode_direct) {
+        const size_t direct_sig_bytes =
+            align_up<size_t>(static_cast<size_t>(num_local_ranks) * sizeof(void*), 128ull)
+            + static_cast<size_t>(num_blocks) * static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint64_t);
+        HOST_ASSERT(direct_sig_bytes <= kAgRingGstartOffset);
+    }
+
+    const bool use_bidirectional = (!use_hypernode_direct) && (num_blocks >= 2) && (num_local_ranks >= 2);
+
     if (use_tma) {
         if (!single_tensor) {
             CUDACHECK(cudaMemcpyAsync(args_gpu, args_cpu,
@@ -347,8 +416,25 @@ void allgather_ring_func(
         const int avail_smem = std::max(0, pace::jit::get_device_smem_bytes() - static_smem_reserve);
         select_tma_config(avail_smem, num_ranks, tma_wg, stages);
         const int smem_bytes = tma_wg * stages * kTmaChunkBytes;
+
+        int active_sms = num_blocks;
+        if (!use_hypernode_direct && num_nodes > 1 && num_local_ranks >= 2
+            && total_aligned_bytes <= 4ull * 1024ull * 1024ull) {
+            active_sms = std::min(
+                num_blocks,
+                std::max(16, static_cast<int>(ceil_div<size_t>(total_aligned_bytes, 131072ull))));
+        }
+
+        const size_t active_per_sm_f4_max =
+            ceil_div<size_t>(total_pairs, static_cast<size_t>(active_sms)) * 2ull;
+        const uint64_t eff_slot_f4 = use_hypernode_direct
+            ? static_cast<uint64_t>(slot_f4)
+            : static_cast<uint64_t>(compute_tma_eff_slot_f4(
+                  active_per_sm_f4_max, slot_f4, tma_wg,
+                  num_nodes, num_local_ranks, nvl_ring, rdma_ring));
+
         const std::string tag = std::format(
-            "pace_ag_tma_ring_nl{}_nr{}_st{}_r{}_{}_sb{}_stg{}_wg{}_bi{}_hd{}",
+            "pace_ag_tma_ring_v2_nl{}_nr{}_st{}_r{}_{}_sb{}_stg{}_wg{}_bi{}_hd{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
             stages, tma_wg, use_bidirectional ? 1 : 0, use_hypernode_direct ? 1 : 0);
         const std::string src = build_tma_source(
@@ -361,7 +447,7 @@ void allgather_ring_func(
             deep_jit::cuda::LaunchOptions{
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = smem_bytes,
-                .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
+                .grid_dim = dim3(static_cast<unsigned int>(active_sms), 1, 1),
                 .block_dim = dim3(static_cast<unsigned int>(tma_wg * 64), 1, 1),
                 .cooperative = false,
             },
@@ -373,7 +459,7 @@ void allgather_ring_func(
             gin_win,
             gin_buffer,
             signal_buffer,
-            base_slot,
+            eff_slot_f4,
             rank,
             dev_comm,
             arrival_sig_base,
@@ -399,7 +485,7 @@ void allgather_ring_func(
             : (use_hypernode_direct ? 2 : (single_node ? 4 : 2));
 
         const std::string tag = std::format(
-            "pace_ag_thread_ring_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}_hd{}",
+            "pace_ag_thread_ring_v2_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}_hd{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes,
             aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_bidirectional ? 1 : 0, wg,
@@ -433,9 +519,10 @@ void allgather_ring_func(
             arrival_sig_base,
             capture_round_n,
             cuda_device_id);
+        if (use_hypernode_direct) {
+            total_send_slots += max_slots_per_sm;
+        }
     }
-
-    total_send_slots += max_slots_per_sm;
 }
 
 }  // namespace pace

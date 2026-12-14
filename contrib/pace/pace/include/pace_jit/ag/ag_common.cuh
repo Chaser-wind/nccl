@@ -163,6 +163,78 @@ struct SmBufferLayout {
     }
 };
 
+// Signal buffer layout (total SIGNAL_BYTES = 4 MiB, zero-initialized at Connect):
+//   [0, ~128 KiB)       : p2p_ptrs[0..Nlr-1] + Ring NVL sigs / ThreadCopy Direct-Push sigs
+//   [1 MiB, 2 MiB)      : per-SM persistent uint64_t ring_gstart[sm_id]
+//   [2 MiB, 3 MiB)      : AG NVLS Multimem signals (kAgMultimemSigOffset = 2 MiB)
+//   [3 MiB, 4 MiB)      : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
+constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
+constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
+constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
+static_assert(kAgRingGstartOffset < 2ull * 1024ull * 1024ull,
+              "kAgRingGstartOffset must precede kAgMultimemSigOffset (2 MiB)");
+static_assert(kAgDirectPeerSigOffset > 2ull * 1024ull * 1024ull
+              && kAgDirectPeerSigOffset < kAgSignalBufferBytes,
+              "kAgDirectPeerSigOffset must lie in (2 MiB, 4 MiB)");
+
+__device__ __forceinline__ void fence_release_sys() {
+    asm volatile("fence.release.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_acq_rel_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+template <int kWords>
+struct AgBitset {
+    static_assert(kWords >= 1, "AgBitset requires at least 1 word");
+    uint64_t words[kWords];
+
+    __device__ __forceinline__ void clear() {
+        #pragma unroll
+        for (int i = 0; i < kWords; ++i) {
+            words[i] = 0ull;
+        }
+    }
+
+    __device__ __forceinline__ bool test(int idx) const {
+        return (words[idx >> 6] & (1ull << (idx & 63))) != 0ull;
+    }
+
+    __device__ __forceinline__ void set(int idx) {
+        words[idx >> 6] |= (1ull << (idx & 63));
+    }
+
+    __device__ __forceinline__ uint64_t low64() const {
+        return words[0];
+    }
+};
+
+__device__ __forceinline__ uint64_t* ag_ring_gstart_ptr(void* signal_buffer, uint32_t sm_id) {
+    return reinterpret_cast<uint64_t*>(
+               reinterpret_cast<uint8_t*>(signal_buffer) + kAgRingGstartOffset)
+        + static_cast<size_t>(sm_id);
+}
+
+template <int kNumLocalRanks>
+constexpr size_t ag_direct_peer_sig_per_sm_bytes() {
+    return align_up<size_t>(
+        (static_cast<size_t>(kNumLocalRanks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* ag_direct_peer_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    constexpr size_t kPerSmBytes = ag_direct_peer_sig_per_sm_bytes<kNumLocalRanks>();
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgDirectPeerSigOffset
+        + static_cast<size_t>(sm_id) * kPerSmBytes);
+}
+
 // NVL signal layout inside signal_buffer:
 //   [ header: align_up(kNumLocalRanks * sizeof(void*), 64) bytes (p2p table)
 //   | per-SM block: kAgMaxWG * 2 uint64_t (64 bytes, 1 cache line per SM):

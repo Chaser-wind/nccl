@@ -252,8 +252,8 @@ evt = pp.batch_isend_irecv(
 evt.current_stream_wait()
 
 # Cross-parallelism RL weight resharding (e.g., Train(PP=2, FSDP=2, TP=2) -> Infer(TP=4, DP=2))
-train_mesh = ParallelStrategy(ranks=list(range(8)), shape=(2, 2, 2), axis_names=("pp", "fsdp", "tp"))
-infer_mesh = ParallelStrategy(ranks=list(range(8, 16)), shape=(2, 4), axis_names=("dp", "tp"))
+train_mesh = ParallelStrategy(pp=2, fsdp=2, tp=2, ranks=list(range(8)))
+infer_mesh = ParallelStrategy(dp=2, tp=4, ranks=list(range(8, 16)))
 specs = [
     ParamReshardSpec(
         name="layer0.w_qkv",

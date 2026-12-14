@@ -817,6 +817,8 @@ void Comm::Destroy() {
     // them frees handles that the pool keeps handing out, so after 8 comms
     // (8 * 4 streams) the next comm reuses a dangling stream and crashes
     // (e.g. cudaMemsetAsync). torch owns the pool streams; leave them alone.
+    launch.last_launch_event.reset();
+    launch.last_launch_stream = nullptr;
     free(launch.mparam);
     free(buffer.p2p_ptrs);
     free(launch.args_host_buffer);

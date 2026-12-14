@@ -123,6 +123,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             stream_wait(launch_stream, compute_stream);
         }
     }
+    comm.SerializeCrossStream(launch_stream);
     std::vector<torch::Tensor> results(num_tensors);
     size_t total_chunk_bytes = 0;
     // Create host tensor for args (to keep reference and prevent early release)
@@ -264,6 +265,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             stream_wait(launch_stream, comm.launch.c2_stream);
         }
     }
+    comm.RecordLaunchStream(launch_stream);
     if (async) {
         event = EventHandle(launch_stream);
     } else if (launch_stream != compute_stream) {

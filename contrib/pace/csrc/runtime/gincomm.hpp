@@ -126,6 +126,8 @@ struct LaunchContext {
     // num_ranks). Zero (and unused) when the build flag is not set.
     int arrival_sig_base = 0;
     int kernel_backend = 0;
+    std::optional<EventHandle> last_launch_event;
+    cudaStream_t last_launch_stream = nullptr;
     LaunchContext();  // grabs the four launch streams from the pool
 };
 
@@ -143,6 +145,20 @@ public:
     int p2p_domain_size() const { return topo.nvl_local_ranks; }
     int num_p2p_domains() const { return topo.n_lsa_teams; }
     int nccl_lsa_team_size() const { return topo.nccl_lsa_team_size; }
+
+    // Serialize consecutive calls on the same Comm when the caller switches
+    // CUDA streams (e.g. multiple user streams or alternating sync/async calls),
+    // with zero extra wait when staying on the same stream.
+    void SerializeCrossStream(const at::cuda::CUDAStream& s) {
+        if (launch.last_launch_event.has_value() && launch.last_launch_stream != s.stream()) {
+            stream_wait(s, *launch.last_launch_event);
+        }
+    }
+
+    void RecordLaunchStream(const at::cuda::CUDAStream& s) {
+        launch.last_launch_event.emplace(s);
+        launch.last_launch_stream = s.stream();
+    }
 
     // Set by each *Comm (AG/RS/SG/EP) ctor; called by Connect() AFTER the
     // NCCL query has set the authoritative topo.nvl_local_ranks (and

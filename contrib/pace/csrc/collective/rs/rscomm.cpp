@@ -156,6 +156,7 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
             stream_wait(launch_stream, compute_stream);
         }
     }
+    comm.SerializeCrossStream(launch_stream);
     torch::Tensor result;
     const auto expected_out_dtype = (out_cast_type == RS_OUT_CAST_BF16) ? torch::kBFloat16 : torch::kFloat32;
     if (output.has_value()) {
@@ -188,6 +189,7 @@ std::tuple<torch::Tensor, std::optional<EventHandle>> RSComm::ReduceScatter(cons
     if (n_nonaligned > 0) {
         reduce_scatter_func(dtype_, red_op, extra_mul, extra_post_mul, out_cast_type, comm.launch.unroll, args_data + n_aligned * 4, comm.launch.args_gpu + n_aligned * 4, n_nonaligned, nonaligned_output_ptr, comm.buffer.gin_win, comm.buffer.data_buffer, reinterpret_cast<int*>(comm.buffer.signal_buffer), comm.launch.nvl_ring, comm.launch.rdma_ring, round_n_nonaligned, use_wg, comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks, comm.transport.dev_comm, comm.launch.num_sms, launch_stream, comm.launch.arrival_sig_base, comm.topo.cuda_device_id, comm.launch.kernel_backend, comm.buffer.multimem_ptr, comm.buffer.buffer_bytes);
     }
+    comm.RecordLaunchStream(launch_stream);
     if (async) {
         event = EventHandle(launch_stream);
     } else if (launch_stream != compute_stream) {

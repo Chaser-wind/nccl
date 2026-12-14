@@ -159,6 +159,7 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
             stream_wait(launch_stream, compute_stream);
         }
     }
+    comm.SerializeCrossStream(launch_stream);
 
     // Handle output tensors: use provided tensors or allocate new ones
     // Output pointers are stored in args_cpu[4*i+2]
@@ -257,6 +258,7 @@ std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::All
     if (comm.launch.num_sms == 0) {
         stream_wait(launch_stream, comm.launch.c1_stream);
     }
+    comm.RecordLaunchStream(launch_stream);
     if (async) {
         event = EventHandle(launch_stream);
     } else if (launch_stream != compute_stream) {

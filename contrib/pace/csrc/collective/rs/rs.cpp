@@ -45,12 +45,11 @@ bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_rin
         // FP32->BF16 Direct-Push reserves 1 NVL slot for FP32 scratch accumulation.
         return false;
     }
-    // Bidirectional multi-channel Ring is strictly 1-to-1 per hop (zero many-to-one
-    // incast even on NVL72 hypernodes). Keep Direct-Push strictly opt-in via
-    // PACE_RS_HYPERNODE_DIRECT=1.
+    // Default policy when unset or "auto": auto-enable 1-hop per-peer Direct-Push
+    // for single-node hypernodes (num_local_ranks > 8) when NVLS Multimem is unavailable/disabled.
     const char* env = std::getenv("PACE_RS_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return false;
+        return (num_nodes == 1) && (num_local_ranks > 8);
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
@@ -71,6 +70,7 @@ std::string build_rs_cfg_preamble(
     int num_nodes,
     bool use_wg,
     int wg,
+    int active_wg,
     int tma_wg,
     int nvl_ring,
     int rdma_ring,
@@ -79,11 +79,14 @@ std::string build_rs_cfg_preamble(
     int stages,
     bool use_f8,
     bool direct16,
-    bool use_hypernode_direct) {
+    bool use_hypernode_direct,
+    int alloc_sms) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
         "#define PACE_RS_HAS_HYPERNODE_DIRECT 1\n"
+        "#define PACE_RS_HAS_ACTIVE_WG 1\n"
+        "#define PACE_RS_HAS_ALLOC_SMS 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -96,6 +99,7 @@ std::string build_rs_cfg_preamble(
         "constexpr int kNumNodes = {};\n"
         "constexpr bool kUseWG = {};\n"
         "constexpr int kWG = {};\n"
+        "constexpr int kActiveWG = {};\n"
         "constexpr int kTmaWG = {};\n"
         "constexpr int kNvlRing = {};\n"
         "constexpr int kRdmaRing = {};\n"
@@ -105,6 +109,7 @@ std::string build_rs_cfg_preamble(
         "constexpr bool kUseF8 = {};\n"
         "constexpr bool kDirect16 = {};\n"
         "constexpr bool kUseHypernodeDirect = {};\n"
+        "constexpr int kAllocSms = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -117,6 +122,7 @@ std::string build_rs_cfg_preamble(
         num_nodes,
         use_wg ? "true" : "false",
         wg,
+        active_wg,
         tma_wg,
         nvl_ring,
         rdma_ring,
@@ -125,7 +131,8 @@ std::string build_rs_cfg_preamble(
         stages,
         use_f8 ? "true" : "false",
         direct16 ? "true" : "false",
-        use_hypernode_direct ? "true" : "false");
+        use_hypernode_direct ? "true" : "false",
+        alloc_sms);
 }
 
 }  // namespace
@@ -229,8 +236,29 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const size_t need_bytes = header
             + (static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups) * static_cast<size_t>(nvl_ring) * 2ULL
                + static_cast<size_t>(num_sms) * static_cast<size_t>(kRSRingWarpGroups)) * sizeof(uint64_t);
-        HOST_ASSERT(need_bytes <= 4ULL * 1024ULL * 1024ULL);
+        HOST_ASSERT(need_bytes <= 1ULL * 1024ULL * 1024ULL);
+        if (num_nodes == 1) {
+            const size_t peer_need_bytes =
+                static_cast<size_t>(num_sms) * (2ULL * static_cast<size_t>(num_local_ranks) + 1ULL) * sizeof(uint64_t);
+            HOST_ASSERT(peer_need_bytes <= 1ULL * 1024ULL * 1024ULL);
+        }
     }
+
+    size_t total_out_per_rank_elems = 0;
+    for (size_t i = 0; i < nargs; ++i) {
+        const uint64_t chunks_i = args_cpu[4 * i + 1];
+        const uint64_t chunk_elems_i = args_cpu[4 * i + 2];
+        const uint64_t rank_chunks_i =
+            (chunks_i + static_cast<uint64_t>(num_ranks) - 1ULL) / static_cast<uint64_t>(num_ranks);
+        total_out_per_rank_elems += static_cast<size_t>(rank_chunks_i * chunk_elems_i);
+    }
+    const size_t per_rank_bytes = total_out_per_rank_elems * out_elem_bytes;
+    int active_sms = num_sms;
+    if (num_nodes > 1 && num_local_ranks >= 2 && per_rank_bytes <= 4ULL * 1024ULL * 1024ULL) {
+        const size_t want_sms = (per_rank_bytes + 131072ULL - 1ULL) / 131072ULL;
+        active_sms = std::min(num_sms, std::max(16, static_cast<int>(want_sms)));
+    }
+    const int active_wg = (num_nodes > 1 && use_wg) ? 2 : (use_wg ? kRSRingWarpGroups : 1);
 
     const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_ptr);
     const size_t slot_bytes = static_cast<size_t>(rdma_unroll) * static_cast<size_t>(GIN_CTA_THREADS) * 16ULL;
@@ -272,9 +300,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
             in_is_bf16, wire_bf16, use_mul, out_mode,
             /*aligned=*/true, single_tensor,
             num_local_ranks, num_ranks, num_nodes,
-            use_wg, kRSRingWarpGroups, /*tma_wg=*/1, nvl_ring, rdma_ring,
+            use_wg, kRSRingWarpGroups, /*active_wg=*/1, /*tma_wg=*/1, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, /*stages=*/0,
-            /*use_f8=*/false, /*direct16=*/false, /*use_hypernode_direct=*/false);
+            /*use_f8=*/false, /*direct16=*/false, /*use_hypernode_direct=*/false, num_sms);
         source += "#include <pace_jit/rs/rs_multimem_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -338,18 +366,18 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const int tma_cta_threads = tma_num_wg * kTmaWgThreads;
 
         const std::string tag = std::format(
-            "pace_rs_tma_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}_hd{}",
+            "pace_rs_tma_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}_hd{}_nsm{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0, tma_num_wg,
-            nvl_ring, rdma_ring, slot_bytes, stages, use_hypernode_direct ? 1 : 0);
+            nvl_ring, rdma_ring, slot_bytes, stages, use_hypernode_direct ? 1 : 0, num_sms);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
             /*aligned=*/true, single_tensor,
             num_local_ranks, num_ranks, num_nodes,
-            use_wg, kRSRingWarpGroups, tma_num_wg, nvl_ring, rdma_ring,
+            use_wg, kRSRingWarpGroups, active_wg, tma_num_wg, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, stages,
-            /*use_f8=*/false, /*direct16=*/false, use_hypernode_direct);
+            /*use_f8=*/false, /*direct16=*/false, use_hypernode_direct, num_sms);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -359,7 +387,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             deep_jit::cuda::LaunchOptions{
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = smem_bytes,
-                .grid_dim = dim3(static_cast<unsigned int>(num_sms), 1, 1),
+                .grid_dim = dim3(static_cast<unsigned int>(active_sms), 1, 1),
                 .block_dim = dim3(static_cast<unsigned int>(tma_cta_threads), 1, 1),
             },
             extra_mul,
@@ -412,19 +440,19 @@ void reduce_scatter_func(const int& type, const int& red_op,
         ((single_out_per_rank_bytes % v16_out_align) == 0);
 
     const std::string tag = std::format(
-        "pace_rs_thr_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_hd{}",
+        "pace_rs_thr_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_awg{}_nvr{}_rr{}_sb{}_hd{}_nsm{}",
         in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
         data_aligned ? 1 : 0, single_tensor ? 1 : 0, use_f8 ? 1 : 0, direct16 ? 1 : 0,
-        num_local_ranks, num_ranks, use_wg ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
-        use_hypernode_direct ? 1 : 0);
+        num_local_ranks, num_ranks, use_wg ? 1 : 0, active_wg, nvl_ring, rdma_ring, slot_bytes,
+        use_hypernode_direct ? 1 : 0, num_sms);
 
     std::string source = build_rs_cfg_preamble(
         in_is_bf16, wire_bf16, use_mul, out_mode,
         data_aligned, single_tensor,
         num_local_ranks, num_ranks, num_nodes,
-        use_wg, kRSRingWarpGroups, /*tma_wg=*/1, nvl_ring, rdma_ring,
+        use_wg, kRSRingWarpGroups, active_wg, /*tma_wg=*/1, nvl_ring, rdma_ring,
         slot_bytes, kChunkBytes, /*stages=*/0,
-        use_f8, direct16, use_hypernode_direct);
+        use_f8, direct16, use_hypernode_direct, num_sms);
     source += "#include <pace_jit/rs/rs_thread_ring_kernel.cuh>\n";
 
     const auto kernel = rt.compile(tag, source);
@@ -432,7 +460,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         kernel,
         deep_jit::cuda::LaunchOptions{
             .stream = static_cast<CUstream>(stream),
-            .grid_dim = dim3(static_cast<unsigned int>(num_sms), 1, 1),
+            .grid_dim = dim3(static_cast<unsigned int>(active_sms), 1, 1),
             .block_dim = dim3(GIN_CTA_THREADS, 1, 1),
         },
         extra_mul,

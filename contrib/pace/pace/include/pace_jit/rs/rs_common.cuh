@@ -89,6 +89,77 @@ __device__ __forceinline__ uint64_t* rs_direct_gstart_ptr(
         + static_cast<size_t>(sm_id * kWG + wg);
 }
 
+constexpr size_t kRsPeerDirectSigOffset = 1ULL * 1024ULL * 1024ULL;
+
+template <int kWords>
+struct RsBitset {
+    static_assert(kWords >= 1, "RsBitset requires at least 1 word");
+    uint64_t words[kWords];
+
+    __device__ __forceinline__ void clear() {
+        #pragma unroll
+        for (int i = 0; i < kWords; ++i) {
+            words[i] = 0ULL;
+        }
+    }
+
+    __device__ __forceinline__ bool test(int idx) const {
+        return (words[idx >> 6] & (1ULL << (idx & 63))) != 0ULL;
+    }
+
+    __device__ __forceinline__ void set(int idx) {
+        words[idx >> 6] |= (1ULL << (idx & 63));
+    }
+
+    __device__ __forceinline__ uint64_t low64() const {
+        return words[0];
+    }
+};
+
+__device__ __forceinline__ void rs_fence_release_sys() {
+    asm volatile("fence.release.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void rs_st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ uint8_t* rs_peer_direct_sig_area_ptr(
+    int peer_local, int local_rank, int* gmem_barrier, void* gin_win_ptr) {
+    if (peer_local == local_rank) {
+        return reinterpret_cast<uint8_t*>(gmem_barrier) + kRsPeerDirectSigOffset;
+    }
+    const uintptr_t peer_base = __ldg(reinterpret_cast<const uint64_t*>(gmem_barrier) + peer_local);
+    const ptrdiff_t barrier_off = reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr);
+    return reinterpret_cast<uint8_t*>(peer_base) + barrier_off + kRsPeerDirectSigOffset;
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_direct_data_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int sm_id, int src_local) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_direct_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(sm_id) * static_cast<size_t>(kNumLocalRanks) + static_cast<size_t>(src_local);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_direct_ack_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id, int ack_peer) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_direct_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(alloc_sms + sm_id) * static_cast<size_t>(kNumLocalRanks)
+        + static_cast<size_t>(ack_peer);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_direct_gstart_ptr(
+    int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_direct_sig_area_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr));
+    return base + 2ULL * static_cast<size_t>(alloc_sms) * static_cast<size_t>(kNumLocalRanks)
+        + static_cast<size_t>(sm_id);
+}
+
 __device__ __forceinline__ uint8_t* rs_peer_data_ptr(
     int peer_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, const void* local_ptr) {
     if (peer_local == local_rank) {

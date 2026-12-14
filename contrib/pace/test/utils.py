@@ -31,6 +31,8 @@ def init_dist(local_rank: int, num_local_ranks: int, backend : str = 'nccl'):
     if os.getenv('PACE_USE_DEVICE_ID', '0') == '1' and 'device_id' in sig.parameters:
         # noinspection PyTypeChecker
         params['device_id'] = torch.device(f'cuda:{local_rank}')
+    if backend == 'nccl' and torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     dist.init_process_group(**params)
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device('cuda')

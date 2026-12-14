@@ -6,6 +6,12 @@ namespace pace_rs_cfg {
 #ifndef PACE_RS_HAS_HYPERNODE_DIRECT
 constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
 #endif
+#ifndef PACE_RS_HAS_ACTIVE_WG
+constexpr int kActiveWG = (kNumNodes > 1 && kUseWG) ? 2 : (kUseWG ? kWG : 1);
+#endif
+#ifndef PACE_RS_HAS_ALLOC_SMS
+constexpr int kAllocSms = 0;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -701,11 +707,14 @@ pace_reduce_scatter_thread_ring(
     constexpr size_t kWireUnitBytes = kUseF8 ? 32 : (kDirect16 ? 16 : (kWireBF16 ? 8 : 16));
     constexpr size_t kUnitElems = kWireUnitBytes / kWireElemBytes;
     constexpr size_t kSlotUnits = kSlotBytes / kWireUnitBytes;
+    constexpr uint64_t kSafeNvlRing = (kNvlRing > 0) ? static_cast<uint64_t>(kNvlRing) : 1ULL;
+    constexpr uint64_t kSafeRdmaRing = (kRdmaRing > 0) ? static_cast<uint64_t>(kRdmaRing) : 1ULL;
 
     const int node_id = rank / kNumLocalRanks;
     const int local_rank = rank % kNumLocalRanks;
     const int sm_id = static_cast<int>(blockIdx.x);
     const int num_sms = static_cast<int>(gridDim.x);
+    const int alloc_sms = (kAllocSms > 0) ? kAllocSms : num_sms;
 
     rs_emit_arrival_beacon<kNumLocalRanks, kNumNodes>(
         devComm, rank, local_rank, node_id, arrival_sig_base);
@@ -809,14 +818,17 @@ pace_reduce_scatter_thread_ring(
     // Mode 2: Single-Node NVLink (Hypernode Direct-Push or Bidirectional Ring)
     // =========================================================================
     else if constexpr (kNumNodes == 1 && kNumLocalRanks > 1) {
-        const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
-        constexpr int kWGthreads = kThreadCtaThreads / kWG;
-        const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
-        const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
-        const int wg_size = wg_work ? kWGthreads : kThreadCtaThreads;
-        const size_t wg_step = wg_work ? static_cast<size_t>(kWG) : 1;
+        static_assert(kActiveWG >= 1 && kActiveWG <= kWG && (kThreadCtaThreads % kActiveWG) == 0,
+                      "kActiveWG must divide kThreadCtaThreads and be <= kWG");
+        constexpr int kActiveWGthreads = kThreadCtaThreads / kActiveWG;
 
         if constexpr (kUseHypernodeDirect) {
+            const bool wg_work = kUseWG && (kActiveWG >= 2) && (seg_batch >= 2);
+            const int wg = wg_work ? static_cast<int>(threadIdx.x) / kActiveWGthreads : 0;
+            const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kActiveWGthreads : static_cast<int>(threadIdx.x);
+            const int wg_size = wg_work ? kActiveWGthreads : kThreadCtaThreads;
+            const size_t wg_step = wg_work ? static_cast<size_t>(kActiveWG) : 1;
+
             constexpr bool kNeedFinalScale = kNeedAvg || kMul;
             constexpr bool kNeedScratchAcc = (!kInIsBF16 && kOutIsBF16 && kNumLocalRanks > 2);
             constexpr int kDirectRing = (kNeedScratchAcc && kNvlRing > 1)
@@ -827,7 +839,7 @@ pace_reduce_scatter_thread_ring(
 
             const uint64_t my_gstart = __ldg(
                 rs_direct_gstart_ptr<kNumLocalRanks, kWG, kNvlRing>(
-                    local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg));
+                    local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
             uint64_t seg_seq = my_gstart;
 
             for (size_t s = static_cast<size_t>(wg); s < seg_batch; s += wg_step) {
@@ -855,12 +867,12 @@ pace_reduce_scatter_thread_ring(
                                 dst_free_ptr, ep - 1ULL, rank, dst_local, cuda_device_id, "hd_free", k,
                                 devComm, local_rank, node_id, arrival_sig_base, round_n);
                         }
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                     }
                     uint8_t* dst_seg = rs_peer_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                         dst_local, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
                     run_step(wg_tid, wg_size, seg_u_off, seg_units, dst_local, nullptr, dst_seg, false, false);
-                    wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                    wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                     if (wg_tid == 0) {
                         uint64_t* dst_data_ptr = rs_direct_data_sig_ptr<kNumLocalRanks, kWG, kNvlRing>(
                             dst_local, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
@@ -884,7 +896,7 @@ pace_reduce_scatter_thread_ring(
                             my_data_ptr, ep, rank, src_local, cuda_device_id, "hd_data", k,
                             devComm, local_rank, node_id, arrival_sig_base, round_n);
                     }
-                    wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                    wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
 
                     const uint8_t* peer_seg = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                         gin_win_ptr, sm_id, wg, m);
@@ -895,7 +907,7 @@ pace_reduce_scatter_thread_ring(
                         rs_thread_accum_wire<kUseF8, kDirect16, kWireBF16, kOutIsBF16, kNeedFinalScale>(
                             wg_tid, wg_size, seg_units, acc_seg, peer_seg, dst_seg, is_final_out, post_scale);
                     }
-                    wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                    wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                     if (wg_tid == 0) {
                         uint64_t* my_free_ptr = rs_direct_slot_free_ptr<kNumLocalRanks, kWG, kNvlRing>(
                             local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
@@ -926,17 +938,37 @@ pace_reduce_scatter_thread_ring(
             if (wg_tid == 0) {
                 const size_t my_segs = wg_work
                                            ? ((static_cast<size_t>(wg) < seg_batch)
-                                                  ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                                  ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kActiveWG) - 1) / static_cast<size_t>(kActiveWG))
                                                   : 0ULL)
                                            : seg_batch;
                 if (my_segs > 0) {
                     st_na_global(
                         rs_direct_gstart_ptr<kNumLocalRanks, kWG, kNvlRing>(
-                            local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+                            local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                         my_gstart + static_cast<uint64_t>(my_segs));
                 }
             }
         } else {
+            // Mode 2 Ring: dynamic eff_slot_units sub-slotting (min 32 KiB, target >= 4 segs)
+            // activates wg_work on 16M/64M and avoids 1024T lockstep with main_n == 0.
+            constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+            constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
+            constexpr size_t kTargetSegs = static_cast<size_t>(
+                (kUseWG && kActiveWG >= 2) ? (kActiveWG > 4 ? kActiveWG : 4) : 1);
+            size_t eff_slot_units = kSlotUnits;
+            if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
+                eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
+                if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
+                if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
+            }
+            const size_t mode2_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
+
+            const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode2_seg_batch >= 2);
+            const int wg = wg_work ? static_cast<int>(threadIdx.x) / kActiveWGthreads : 0;
+            const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kActiveWGthreads : static_cast<int>(threadIdx.x);
+            const int wg_size = wg_work ? kActiveWGthreads : kThreadCtaThreads;
+            const size_t wg_step = wg_work ? static_cast<size_t>(kActiveWG) : 1;
+
             const bool ccw = (num_sms >= 2) && ((sm_id & 1) != 0);
             const int nvl_next = ccw
                                      ? (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1))
@@ -948,20 +980,20 @@ pace_reduce_scatter_thread_ring(
                                        ? (local_rank == kNumLocalRanks - 1 ? 0 : (local_rank + 1))
                                        : (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1));
 
-            const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg));
+            const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
             uint64_t prev_sig = my_gstart * static_cast<uint64_t>(kNumLocalRanks - 1);
             uint64_t next_ack = my_gstart * static_cast<uint64_t>(kNumLocalRanks - 1);
 
             const uint64_t* data_sig_ld = rs_intra_data_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg);
-            const uint64_t* ack_sig_ld = rs_intra_ack_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg);
+            const uint64_t* ack_sig_ld = rs_intra_ack_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
             uint64_t* data_sig_st = rs_intra_data_sig_ptr<kWG>(nvl_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg);
-            uint64_t* ack_sig_st = rs_intra_ack_sig_ptr<kWG>(nvl_prev, local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg);
+            uint64_t* ack_sig_st = rs_intra_ack_sig_ptr<kWG>(nvl_prev, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
 
-            constexpr int kAckLane = (kWGthreads > 32) ? 32 : 0;
+            constexpr int kAckLane = (kActiveWGthreads > 32) ? 32 : 0;
 
-            for (size_t s = static_cast<size_t>(wg); s < seg_batch; s += wg_step) {
-                const size_t seg_u_off = sm_u_start + s * kSlotUnits;
-                const size_t seg_units = (sm_u_end - seg_u_off) < kSlotUnits ? (sm_u_end - seg_u_off) : kSlotUnits;
+            for (size_t s = static_cast<size_t>(wg); s < mode2_seg_batch; s += wg_step) {
+                const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
                 uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 
                 int wrank = wrank_init;
@@ -986,10 +1018,10 @@ pace_reduce_scatter_thread_ring(
                         }
                         next_ack += 1;
                     }
-                    wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                    wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
 
-                    const int read_slot = static_cast<int>(prev_sig % static_cast<uint64_t>(kNvlRing));
-                    const int write_slot = static_cast<int>(next_ack % static_cast<uint64_t>(kNvlRing));
+                    const int read_slot = static_cast<int>(prev_sig % kSafeNvlRing);
+                    const int write_slot = static_cast<int>(next_ack % kSafeNvlRing);
                     const uint8_t* peer_seg = has_peer_in
                                                   ? rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                                                         gin_win_ptr, sm_id, wg, read_slot)
@@ -1001,13 +1033,13 @@ pace_reduce_scatter_thread_ring(
 
                     run_step(wg_tid, wg_size, seg_u_off, seg_units, wrank, peer_seg, dst_seg, has_peer_in, is_final_out);
 
-                    wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                    wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                     if (wg_tid == 0) {
-                        if (has_peer_in) {
-                            st_release_sys_global(ack_sig_st, prev_sig);
-                        }
                         if (!is_final_out) {
                             st_release_sys_global(data_sig_st, next_ack);
+                        }
+                        if (has_peer_in) {
+                            st_release_sys_global(ack_sig_st, prev_sig);
                         }
                     }
 
@@ -1019,12 +1051,12 @@ pace_reduce_scatter_thread_ring(
 
             if (wg_tid == 0) {
                 const size_t my_segs = wg_work
-                                           ? ((static_cast<size_t>(wg) < seg_batch)
-                                                  ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                           ? ((static_cast<size_t>(wg) < mode2_seg_batch)
+                                                  ? ((mode2_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kActiveWG) - 1) / static_cast<size_t>(kActiveWG))
                                                   : 0ULL)
-                                           : seg_batch;
+                                           : mode2_seg_batch;
                 if (my_segs > 0) {
-                    st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+                    st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                                  my_gstart + static_cast<uint64_t>(my_segs));
                 }
             }
@@ -1043,9 +1075,12 @@ pace_reduce_scatter_thread_ring(
         }
         __syncthreads();
 
-        constexpr size_t kMinSlotUnits = ceil_div<size_t>(65536ULL, kWireUnitBytes);
+        static_assert(kActiveWG >= 1 && kActiveWG <= kWG && (kThreadCtaThreads % kActiveWG) == 0,
+                      "kActiveWG must divide kThreadCtaThreads and be <= kWG");
+        constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+        constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
         size_t eff_slot_units = kSlotUnits;
-        constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kWG >= 2) ? kWG : 1);
+        constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kActiveWG >= 2) ? (2 * kActiveWG) : 2);
         if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
             eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
             if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
@@ -1053,15 +1088,15 @@ pace_reduce_scatter_thread_ring(
         }
         const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
-        const bool wg_work = kUseWG && (kWG >= 2) && (mode3_seg_batch >= 2);
-        constexpr int kWGthreads = kThreadCtaThreads / kWG;
-        const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
-        const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
-        const int wg_size = wg_work ? kWGthreads : kThreadCtaThreads;
-        const size_t wg_step = wg_work ? static_cast<size_t>(kWG) : 1;
-        constexpr int kAckLane = (kWGthreads > 32) ? 32 : 0;
+        const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode3_seg_batch >= 2);
+        constexpr int kActiveWGthreads = kThreadCtaThreads / kActiveWG;
+        const int wg = wg_work ? static_cast<int>(threadIdx.x) / kActiveWGthreads : 0;
+        const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kActiveWGthreads : static_cast<int>(threadIdx.x);
+        const int wg_size = wg_work ? kActiveWGthreads : kThreadCtaThreads;
+        const size_t wg_step = wg_work ? static_cast<size_t>(kActiveWG) : 1;
+        constexpr int kAckLane = (kActiveWGthreads > 32) ? 32 : 0;
 
-        const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg));
+        const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
         const bool ccw = (num_sms >= 2) && (kNumRanks >= 2) && ((sm_id & 1) != 0);
         const int rdma_next = ccw
                                   ? (rank == 0 ? (kNumRanks - 1) : (rank - 1))
@@ -1074,7 +1109,7 @@ pace_reduce_scatter_thread_ring(
 
         const size_t my_segs = wg_work
                                    ? ((static_cast<size_t>(wg) < mode3_seg_batch)
-                                          ? ((mode3_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                          ? ((mode3_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kActiveWG) - 1) / static_cast<size_t>(kActiveWG))
                                           : 0ULL)
                                    : mode3_seg_batch;
 
@@ -1090,10 +1125,10 @@ pace_reduce_scatter_thread_ring(
                 const bool has_peer_in = (_w != 0);
                 const bool is_final_out = (_w == kNumRanks - 1);
                 const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
-                const int read_slot = static_cast<int>(rdma_recv_sig % static_cast<uint64_t>(kRdmaRing));
+                const int read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
                 const uint64_t ack_before = rdma_push_seq;
                 const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
-                const int write_slot = static_cast<int>(rdma_put_sig % static_cast<uint64_t>(kRdmaRing));
+                const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
                 const int wrank = ccw
                                       ? ((rank + 1 + _w) % kNumRanks)
                                       : ((rank - 1 - _w + 2 * kNumRanks) % kNumRanks);
@@ -1109,42 +1144,42 @@ pace_reduce_scatter_thread_ring(
                         rank, rdma_next, cuda_device_id, "_w_ack", _w,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
-                wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
 
                 const uint8_t* peer_seg = has_peer_in
                                               ? rs_rdma_recv_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                                    gin_win_ptr, num_sms, sm_id, wg, read_slot)
+                                                    gin_win_ptr, alloc_sms, sm_id, wg, read_slot)
                                               : nullptr;
                 uint8_t* dst_seg = is_final_out
                                        ? dst_out_seg
                                        : rs_rdma_send_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                             gin_win_ptr, num_sms, sm_id, wg, write_slot);
+                                             gin_win_ptr, alloc_sms, sm_id, wg, write_slot);
 
                 run_step(wg_tid, wg_size, seg_u_off, seg_units, wrank, peer_seg, dst_seg, has_peer_in, is_final_out);
 
-                if (!is_final_out) {
-                    asm volatile("fence.acq_rel.sys;" ::: "memory");
-                }
-                wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
-                if (wg_tid == 0) {
-                    if (wg_work && (has_peer_in || !is_final_out)) rs_gin_lock(&s_gin_lock);
-                    if (has_peer_in) {
-                        gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
+                wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
+                if (wg_tid == 0 && (!is_final_out || has_peer_in)) {
+                    if (!is_final_out) {
+                        asm volatile("fence.acq_rel.sys;" ::: "memory");
                     }
+                    if (wg_work) rs_gin_lock(&s_gin_lock);
                     if (!is_final_out) {
                         const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                            num_sms, sm_id, wg, write_slot);
+                            alloc_sms, sm_id, wg, write_slot);
                         const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                            num_sms, sm_id, wg, write_slot);
+                            alloc_sms, sm_id, wg, write_slot);
                         gin.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
                                 seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
                     }
-                    if (wg_work && (has_peer_in || !is_final_out)) rs_gin_unlock(&s_gin_lock);
+                    if (has_peer_in) {
+                        gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
+                    }
+                    if (wg_work) rs_gin_unlock(&s_gin_lock);
                 }
             });
 
         if (wg_tid == 0 && my_segs > 0) {
-            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                          my_gstart + static_cast<uint64_t>(my_segs));
         }
     }
@@ -1161,22 +1196,25 @@ pace_reduce_scatter_thread_ring(
         }
         __syncthreads();
 
-        const bool wg_work = kUseWG && (kWG >= 2) && (seg_batch >= 2);
-        constexpr int kWGthreads = kThreadCtaThreads / kWG;
-        const int wg = wg_work ? static_cast<int>(threadIdx.x) / kWGthreads : 0;
-        const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kWGthreads : static_cast<int>(threadIdx.x);
-        const int wg_size = wg_work ? kWGthreads : kThreadCtaThreads;
-        const size_t wg_step = wg_work ? static_cast<size_t>(kWG) : 1;
+        static_assert(kActiveWG >= 1 && kActiveWG <= kWG && (kThreadCtaThreads % kActiveWG) == 0,
+                      "kActiveWG must divide kThreadCtaThreads and be <= kWG");
+        constexpr int kActiveWGthreads = kThreadCtaThreads / kActiveWG;
 
         const int rdma_next_node = (node_id == kNumNodes - 1) ? 0 : (node_id + 1);
         const int rdma_prev_node = (node_id == 0) ? (kNumNodes - 1) : (node_id - 1);
         const int rdma_next_peer = rdma_next_node * kNumLocalRanks + local_rank;
         const int rdma_prev_peer = rdma_prev_node * kNumLocalRanks + local_rank;
 
-        const uint32_t rdma_data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
-        const uint32_t rdma_ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
-
         if constexpr (kUseHypernodeDirect) {
+            const bool wg_work = kUseWG && (kActiveWG >= 2) && (seg_batch >= 2);
+            const int wg = wg_work ? static_cast<int>(threadIdx.x) / kActiveWGthreads : 0;
+            const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kActiveWGthreads : static_cast<int>(threadIdx.x);
+            const int wg_size = wg_work ? kActiveWGthreads : kThreadCtaThreads;
+            const size_t wg_step = wg_work ? static_cast<size_t>(kActiveWG) : 1;
+
+            const uint32_t rdma_data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
+            const uint32_t rdma_ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
+
             constexpr bool kNeedFinalScale = kNeedAvg || kMul;
             constexpr bool kNeedScratchAcc = (!kInIsBF16 && kOutIsBF16);
             constexpr int kDirectRing = (kNeedScratchAcc && kNvlRing > 1)
@@ -1184,14 +1222,14 @@ pace_reduce_scatter_thread_ring(
                                             : (kNvlRing > 0 ? kNvlRing : 1);
             constexpr int kPeers = kNumLocalRanks - 1;
             constexpr int kLead = ((kDirectRing - 1) < kPeers) ? (kDirectRing - 1) : kPeers;
-            constexpr int kAckLane = (kWGthreads > 32) ? 32 : 0;
+            constexpr int kAckLane = (kActiveWGthreads > 32) ? 32 : 0;
 
             const uint64_t my_gstart = __ldg(
                 rs_direct_gstart_ptr<kNumLocalRanks, kWG, kNvlRing>(
-                    local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg));
+                    local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
             const size_t my_segs = wg_work
                                        ? ((static_cast<size_t>(wg) < seg_batch)
-                                              ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
+                                              ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kActiveWG) - 1) / static_cast<size_t>(kActiveWG))
                                               : 0ULL)
                                        : seg_batch;
             uint64_t nvl_step = my_gstart * static_cast<uint64_t>(kNumNodes);
@@ -1208,17 +1246,17 @@ pace_reduce_scatter_thread_ring(
                     const bool has_rdma_in = (_n != 0);
                     const bool has_rdma_out = (_n != kNumNodes - 1);
                     const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
-                    const int rdma_read_slot = static_cast<int>(rdma_recv_sig % static_cast<uint64_t>(kRdmaRing));
+                    const int rdma_read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
                     const uint64_t rdma_ack_before = rdma_push_seq;
                     const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
-                    const int rdma_write_slot = static_cast<int>(rdma_put_sig % static_cast<uint64_t>(kRdmaRing));
+                    const int rdma_write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
 
                     const int wnode = (node_id - 1 - _n + 2 * kNumNodes) % kNumNodes;
                     const int self_shard = wnode * kNumLocalRanks + local_rank;
 
                     uint8_t* rdma_send_seg = has_rdma_out
                                                  ? rs_rdma_send_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                                       gin_win_ptr, num_sms, sm_id, wg, rdma_write_slot)
+                                                       gin_win_ptr, alloc_sms, sm_id, wg, rdma_write_slot)
                                                  : dst_out_seg;
                     uint8_t* final_seg = has_rdma_out ? rdma_send_seg : dst_out_seg;
                     uint8_t* acc_seg = has_rdma_out
@@ -1244,14 +1282,14 @@ pace_reduce_scatter_thread_ring(
                             devComm, local_rank, node_id, arrival_sig_base, round_n);
                     }
                     if (has_rdma_in || has_rdma_out) {
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                     }
 
                     if (has_rdma_in) {
                         const uint8_t* src_rdma = rs_rdma_recv_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                            gin_win_ptr, num_sms, sm_id, wg, rdma_read_slot);
+                            gin_win_ptr, alloc_sms, sm_id, wg, rdma_read_slot);
                         run_step(wg_tid, wg_size, seg_u_off, seg_units, self_shard, src_rdma, acc_seg, true, false);
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         if (wg_tid == 0) {
                             if (wg_work) rs_gin_lock(&s_gin_lock);
                             gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
@@ -1276,12 +1314,12 @@ pace_reduce_scatter_thread_ring(
                                     cuda_device_id, "hd_free", k,
                                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                             }
-                            wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                            wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         }
                         uint8_t* dst_seg = rs_peer_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                             dst_local, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
                         run_step(wg_tid, wg_size, seg_u_off, seg_units, dst_shard, nullptr, dst_seg, false, false);
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         if (wg_tid == 0) {
                             uint64_t* dst_data_ptr = rs_direct_data_sig_ptr<kNumLocalRanks, kWG, kNvlRing>(
                                 dst_local, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
@@ -1308,7 +1346,7 @@ pace_reduce_scatter_thread_ring(
                                 cuda_device_id, "hd_data", k,
                                 devComm, local_rank, node_id, arrival_sig_base, round_n);
                         }
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
 
                         const uint8_t* peer_seg = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                             gin_win_ptr, sm_id, wg, m);
@@ -1319,24 +1357,22 @@ pace_reduce_scatter_thread_ring(
                             rs_thread_accum_wire<kUseF8, kDirect16, kWireBF16, kOutIsBF16, kNeedFinalScale>(
                                 wg_tid, wg_size, seg_units, acc_seg, peer_seg, dst_seg, is_final_out, post_scale);
                         }
-                        if (writes_rdma_now) {
-                            asm volatile("fence.acq_rel.sys;" ::: "memory");
-                        }
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         if (wg_tid == 0) {
-                            uint64_t* my_free_ptr = rs_direct_slot_free_ptr<kNumLocalRanks, kWG, kNvlRing>(
-                                local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
-                            st_release_sys_global(my_free_ptr, ep);
                             if (writes_rdma_now) {
+                                asm volatile("fence.acq_rel.sys;" ::: "memory");
                                 const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                    num_sms, sm_id, wg, rdma_write_slot);
+                                    alloc_sms, sm_id, wg, rdma_write_slot);
                                 const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                    num_sms, sm_id, wg, rdma_write_slot);
+                                    alloc_sms, sm_id, wg, rdma_write_slot);
                                 if (wg_work) rs_gin_lock(&s_gin_lock);
                                 gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                         seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
                                 if (wg_work) rs_gin_unlock(&s_gin_lock);
                             }
+                            uint64_t* my_free_ptr = rs_direct_slot_free_ptr<kNumLocalRanks, kWG, kNvlRing>(
+                                local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
+                            st_release_sys_global(my_free_ptr, ep);
                         }
                     };
 
@@ -1362,77 +1398,104 @@ pace_reduce_scatter_thread_ring(
             if (wg_tid == 0 && my_segs > 0) {
                 st_na_global(
                     rs_direct_gstart_ptr<kNumLocalRanks, kWG, kNvlRing>(
-                        local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
+                        local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                     my_gstart + static_cast<uint64_t>(my_segs));
             }
         } else {
-            const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg));
+            // Mode 4 Ring: dynamic sub-slotting + kActiveWG=2 + rs_for_each_sn RDMA lead-ahead
+            // + early rdma_ack at _l==0 + deferred rdma_ack wait at _l==L-1 + bidirectional NVLink ring
+            constexpr size_t kMinSlotUnitsRaw = ceil_div<size_t>(32768ULL, kWireUnitBytes);
+            constexpr size_t kMinSlotUnits = (kMinSlotUnitsRaw < kSlotUnits) ? kMinSlotUnitsRaw : kSlotUnits;
+            constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kActiveWG >= 2) ? (2 * kActiveWG) : 2);
+            size_t eff_slot_units = kSlotUnits;
+            if (sm_units > 0 && sm_units < kSlotUnits * kTargetSegs) {
+                eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
+                if (eff_slot_units < kMinSlotUnits) eff_slot_units = kMinSlotUnits;
+                if (eff_slot_units > kSlotUnits) eff_slot_units = kSlotUnits;
+            }
+            const size_t mode4_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
-            const int nvl_next_local = (local_rank == kNumLocalRanks - 1) ? 0 : (local_rank + 1);
-            const int nvl_prev_local = (local_rank == 0) ? (kNumLocalRanks - 1) : (local_rank - 1);
+            const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode4_seg_batch >= 2);
+            const int wg = wg_work ? static_cast<int>(threadIdx.x) / kActiveWGthreads : 0;
+            const int wg_tid = wg_work ? static_cast<int>(threadIdx.x) % kActiveWGthreads : static_cast<int>(threadIdx.x);
+            const int wg_size = wg_work ? kActiveWGthreads : kThreadCtaThreads;
+            const size_t wg_step = wg_work ? static_cast<size_t>(kActiveWG) : 1;
+
+            const uint32_t rdma_data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
+            const uint32_t rdma_ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
+
+            const uint64_t my_gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
+            const size_t my_segs = wg_work
+                                       ? ((static_cast<size_t>(wg) < mode4_seg_batch)
+                                              ? ((mode4_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kActiveWG) - 1) / static_cast<size_t>(kActiveWG))
+                                              : 0ULL)
+                                       : mode4_seg_batch;
+
+            const bool nvl_ccw = (num_sms >= 2) && ((sm_id & 1) != 0);
+            const int nvl_next_local = nvl_ccw
+                                           ? (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1))
+                                           : (local_rank == kNumLocalRanks - 1 ? 0 : (local_rank + 1));
+            const int nvl_prev_local = nvl_ccw
+                                           ? (local_rank == kNumLocalRanks - 1 ? 0 : (local_rank + 1))
+                                           : (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1));
             const int nvl_next_peer = node_id * kNumLocalRanks + nvl_next_local;
             const int nvl_prev_peer = node_id * kNumLocalRanks + nvl_prev_local;
 
             const uint64_t* nvl_data_sig_ld = rs_intra_data_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg);
-            const uint64_t* nvl_ack_sig_ld = rs_intra_ack_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg);
+            const uint64_t* nvl_ack_sig_ld = rs_intra_ack_sig_ptr<kWG>(local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
             uint64_t* nvl_data_sig_st = rs_intra_data_sig_ptr<kWG>(nvl_next_local, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg);
-            uint64_t* nvl_ack_sig_st = rs_intra_ack_sig_ptr<kWG>(nvl_prev_local, local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg);
+            uint64_t* nvl_ack_sig_st = rs_intra_ack_sig_ptr<kWG>(nvl_prev_local, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
 
-            uint64_t rdma_prev_sig = my_gstart * static_cast<uint64_t>(kNumNodes - 1);
-            uint64_t rdma_next_ack = my_gstart * static_cast<uint64_t>(kNumNodes - 1);
             uint64_t nvl_prev_sig = my_gstart * static_cast<uint64_t>(kNumNodes * (kNumLocalRanks - 1));
             uint64_t nvl_next_ack = my_gstart * static_cast<uint64_t>(kNumNodes * (kNumLocalRanks - 1));
 
             constexpr int kLaneRdmaData = 0;
-            constexpr int kLaneRdmaAck = (kWGthreads >= 64) ? 32 : 0;
-            constexpr int kLaneNvlData = (kWGthreads >= 96) ? 64 : 0;
-            constexpr int kLaneNvlAck = (kWGthreads >= 128) ? 96 : 0;
+            constexpr int kLaneRdmaAck = (kActiveWGthreads >= 64) ? 32 : 0;
+            constexpr int kLaneNvlData = (kActiveWGthreads >= 96) ? 64 : 0;
+            constexpr int kLaneNvlAck = (kActiveWGthreads >= 128) ? 96 : 0;
 
-            for (size_t s = static_cast<size_t>(wg); s < seg_batch; s += wg_step) {
-                const size_t seg_u_off = sm_u_start + s * kSlotUnits;
-                const size_t seg_units = (sm_u_end - seg_u_off) < kSlotUnits ? (sm_u_end - seg_u_off) : kSlotUnits;
-                const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
-                uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
+            rs_for_each_sn<kNumNodes, kRdmaRing>(
+                my_gstart, my_segs,
+                [&](size_t s_idx, int _n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
+                    const size_t s = static_cast<size_t>(wg) + s_idx * wg_step;
+                    const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
+                    const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+                    uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 
-                int wnode = rdma_prev_node;
-                for (int _n = 0; _n < kNumNodes; ++_n) {
                     const bool has_rdma_in = (_n != 0);
                     const bool has_rdma_out = (_n != kNumNodes - 1);
 
-                    if (has_rdma_in) {
-                        rdma_prev_sig += 1;
-                        if (wg_tid == kLaneRdmaData) {
-                            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                gin, rdma_data_sig_idx, rdma_prev_sig, rank, rdma_prev_peer,
-                                cuda_device_id, "_n", _n,
-                                devComm, local_rank, node_id, arrival_sig_base, round_n);
-                        }
-                    }
-                    if (has_rdma_out) {
-                        if (wg_tid == kLaneRdmaAck && rdma_next_ack >= static_cast<uint64_t>(kRdmaRing)) {
-                            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                gin, rdma_ack_sig_idx, rdma_next_ack - static_cast<uint64_t>(kRdmaRing) + 1ULL,
-                                rank, rdma_next_peer, cuda_device_id, "_n_ack", _n,
-                                devComm, local_rank, node_id, arrival_sig_base, round_n);
-                        }
-                        rdma_next_ack += 1;
-                    }
+                    const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
+                    const int rdma_read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
+                    const uint64_t rdma_ack_before = rdma_push_seq;
+                    const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
+                    const int rdma_write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
 
-                    const int rdma_read_slot = static_cast<int>(rdma_prev_sig % static_cast<uint64_t>(kRdmaRing));
-                    const int rdma_write_slot = static_cast<int>(rdma_next_ack % static_cast<uint64_t>(kRdmaRing));
                     uint8_t* rdma_out_seg = has_rdma_out
                                                 ? rs_rdma_send_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                                      gin_win_ptr, num_sms, sm_id, wg, rdma_write_slot)
+                                                      gin_win_ptr, alloc_sms, sm_id, wg, rdma_write_slot)
                                                 : dst_out_seg;
 
-                    int wlocal = (local_rank - kNumNodes + _n + kNumRanks) % kNumLocalRanks;
+                    const int wnode = (node_id - 1 - _n + 2 * kNumNodes) % kNumNodes;
+                    int wlocal = nvl_ccw
+                                     ? ((local_rank + kNumNodes - _n) % kNumLocalRanks)
+                                     : ((local_rank - kNumNodes + _n + kNumRanks) % kNumLocalRanks);
+
                     for (int _l = 0; _l < kNumLocalRanks; ++_l) {
                         const bool has_nvl_in = (_l != 0);
                         const bool has_nvl_out = (_l != kNumLocalRanks - 1);
                         const bool reads_rdma = (!has_nvl_in) && has_rdma_in;
+                        const bool writes_rdma = (!has_nvl_out) && has_rdma_out;
                         const bool has_peer_in = has_nvl_in || reads_rdma;
                         const bool is_final_out = (!has_nvl_out) && (!has_rdma_out);
 
+                        if (reads_rdma && wg_tid == kLaneRdmaData) {
+                            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                gin, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
+                                cuda_device_id, "_n", _n,
+                                devComm, local_rank, node_id, arrival_sig_base, round_n);
+                        }
                         if (has_nvl_in) {
                             nvl_prev_sig += 1;
                             if (wg_tid == kLaneNvlData) {
@@ -1451,16 +1514,22 @@ pace_reduce_scatter_thread_ring(
                             }
                             nvl_next_ack += 1;
                         }
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
+                        if (writes_rdma && wg_tid == kLaneRdmaAck && rdma_ack_before >= static_cast<uint64_t>(kRdmaRing)) {
+                            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                gin, rdma_ack_sig_idx, rdma_ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                rank, rdma_next_peer, cuda_device_id, "_n_ack", _n,
+                                devComm, local_rank, node_id, arrival_sig_base, round_n);
+                        }
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
 
-                        const int nvl_read_slot = static_cast<int>(nvl_prev_sig % static_cast<uint64_t>(kNvlRing));
-                        const int nvl_write_slot = static_cast<int>(nvl_next_ack % static_cast<uint64_t>(kNvlRing));
+                        const int nvl_read_slot = static_cast<int>(nvl_prev_sig % kSafeNvlRing);
+                        const int nvl_write_slot = static_cast<int>(nvl_next_ack % kSafeNvlRing);
                         const int current_rank = wnode * kNumLocalRanks + wlocal;
 
                         const uint8_t* peer_seg = nullptr;
                         if (reads_rdma) {
                             peer_seg = rs_rdma_recv_slot_bytes<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                gin_win_ptr, num_sms, sm_id, wg, rdma_read_slot);
+                                gin_win_ptr, alloc_sms, sm_id, wg, rdma_read_slot);
                         } else if (has_nvl_in) {
                             peer_seg = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
                                 gin_win_ptr, sm_id, wg, nvl_read_slot);
@@ -1472,50 +1541,39 @@ pace_reduce_scatter_thread_ring(
 
                         run_step(wg_tid, wg_size, seg_u_off, seg_units, current_rank, peer_seg, dst_seg, has_peer_in, is_final_out);
 
-                        wg_work ? rs_wg_sync<kWG>(wg) : __syncthreads();
-                        if (has_nvl_in && wg_tid == kLaneNvlData) {
-                            st_release_sys_global(nvl_ack_sig_st, nvl_prev_sig);
-                        }
+                        wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         if (has_nvl_out && wg_tid == kLaneNvlAck) {
                             st_release_sys_global(nvl_data_sig_st, nvl_next_ack);
                         }
-
-                        wlocal = (wlocal == 0) ? (kNumLocalRanks - 1) : (wlocal - 1);
-                    }
-
-                    if (has_rdma_out && wg_tid == 0) {
-                        asm volatile("fence.acq_rel.sys;" ::: "memory");
-                    }
-                    if ((has_rdma_in || has_rdma_out) && wg_tid == 0) {
-                        if (wg_work) rs_gin_lock(&s_gin_lock);
-                        if (has_rdma_in) {
-                            gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
+                        if (has_nvl_in && wg_tid == kLaneNvlData) {
+                            st_release_sys_global(nvl_ack_sig_st, nvl_prev_sig);
                         }
-                        if (has_rdma_out) {
+                        if (reads_rdma && wg_tid == kLaneRdmaData) {
+                            if (wg_work) rs_gin_lock(&s_gin_lock);
+                            gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
+                            if (wg_work) rs_gin_unlock(&s_gin_lock);
+                        }
+                        if (writes_rdma && wg_tid == kLaneRdmaData) {
+                            asm volatile("fence.acq_rel.sys;" ::: "memory");
                             const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                num_sms, sm_id, wg, rdma_write_slot);
+                                alloc_sms, sm_id, wg, rdma_write_slot);
                             const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                                num_sms, sm_id, wg, rdma_write_slot);
+                                alloc_sms, sm_id, wg, rdma_write_slot);
+                            if (wg_work) rs_gin_lock(&s_gin_lock);
                             gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                     seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
+                            if (wg_work) rs_gin_unlock(&s_gin_lock);
                         }
-                        if (wg_work) rs_gin_unlock(&s_gin_lock);
+
+                        wlocal = nvl_ccw
+                                     ? ((wlocal == kNumLocalRanks - 1) ? 0 : (wlocal + 1))
+                                     : ((wlocal == 0) ? (kNumLocalRanks - 1) : (wlocal - 1));
                     }
+                });
 
-                    wnode = (wnode == 0) ? (kNumNodes - 1) : (wnode - 1);
-                }
-            }
-
-            if (wg_tid == 0) {
-                const size_t my_segs = wg_work
-                                           ? ((static_cast<size_t>(wg) < seg_batch)
-                                                  ? ((seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kWG) - 1) / static_cast<size_t>(kWG))
-                                                  : 0ULL)
-                                           : seg_batch;
-                if (my_segs > 0) {
-                    st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, num_sms, sm_id, wg),
-                                 my_gstart + static_cast<uint64_t>(my_segs));
-                }
+            if (wg_tid == 0 && my_segs > 0) {
+                st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
+                             my_gstart + static_cast<uint64_t>(my_segs));
             }
         }
     }

@@ -173,7 +173,7 @@ def get_extension_gin_cpp():
 if __name__ == '__main__':
     setuptools.setup(
         name='pace',
-        version='0.1.0',
+        version='0.2.0',
         packages=setuptools.find_packages(
             include=['pace', 'pace.sg', 'pace.rs', 'pace.ag', 'pace.pp']
         ),

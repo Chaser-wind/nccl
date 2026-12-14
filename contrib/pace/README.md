@@ -1,16 +1,16 @@
 # PACE — Parallelism-Aware Collective Engine
 
-PACE is a parallelism-aware collective engine for LLM training and inference.
-It fuses the memory operations that frameworks otherwise insert around
-communication — layout conversion, dtype casting, scatter/gather — directly
-into the collective kernels, and exposes a *parallelism* interface rather than
-the traditional collective interface: a compute kernel's output feeds straight
-into PACE, and PACE's output is consumed directly by the next kernel. PACE is
-built on top of NCCL's **GIN (GPU Interface for Networking)** device API.
+PACE is a parallelism-aware collective and point-to-point communication engine for LLM training, inference, and RL weight resharding.
+It fuses the memory operations that frameworks otherwise insert around communication — layout conversion, arbitrary 3-D strided reads, dtype casting, scaling, and multi-tensor packing/unpacking — directly into the communication kernels, and exposes a *parallelism* interface rather than a traditional contiguous-buffer collective interface: a compute kernel's output feeds straight into PACE, and PACE's output is consumed directly by the next kernel.
 
-This `contrib/` entry contains the **All-Gather (AG)**, **Reduce-Scatter
-(RS)** and **Scatter-Gather (SG / Ulysses-CP All-to-All)** collectives of
-PACE.
+PACE is built strictly on top of NCCL's public host and **GIN (GPU Interface for Networking) / LSA (Load/Store Accessible)** device APIs (`nccl.h`, `nccl_device.h`, `nccl_device/*.h`), with zero modifications to NCCL core.
+
+This `contrib/` entry provides four communication engines:
+
+* **All-Gather (`AGComm`)** — FSDP/FSDP2 parameter all-gather (multi-tensor list, on-the-wire `fp32→bf16` cast, NVLS hardware multicast, bidirectional Ring-TMA, and true 0-SM Copy-Engine + Host IB Verbs).
+* **Reduce-Scatter (`RSComm`)** — FSDP/FSDP2 gradient reduce-scatter (multi-tensor list, `fp32`/`bf16` input/output conversion, `SUM`/`AVG`/`PREMUL_SUM` + pre/post scaling, NVLS hardware `multimem.ld_reduce`, and pipelined TMA/ThreadCopy Ring).
+* **Scatter-Gather (`SGComm`)** — Ulysses-CP All-to-All (`(S, H, D) ↔ (S/P, H·P, D)`) with a 4-warp hardware **3-D TMA** kernel supporting arbitrary 16-byte-aligned 3-D strided inputs (e.g. `qkv[:, 0, :, :]`, `qkv[:, :, 0, :]`, `(H, S, D).transpose(0, 1)`) at zero copy-in/copy-out overhead, plus 0-SM Copy-Engine + Host IB Verbs.
+* **Pipeline Parallelism & RL Weight Resharding (`PPComm`)** — True one-sided P2P (`send`, `recv`, `isend`, `irecv`, `send_recv`, `batch_isend_irecv`) over self-managed ring buffers (zero `ncclSend`/`ncclRecv`), supporting both **0-SM** (Copy-Engine + Host IB Verbs) and **SM-resident** (TMA/ThreadCopy + GPU-initiated one-sided GIN RDMA) modes, plus a deterministic **cross-parallelism RL weight resharding planner & executor** (`plan_reshard`, `reshard`).
 
 ## Maintainers
 
@@ -19,144 +19,274 @@ PACE.
 | @Chaser-wind | All |
 | @Gaojiaqi | All |
 
+## Release Notes
+
+### v0.2.0
+
+* **Pure C++20 Host Extension + Runtime DeepJIT Compilation**: Removed all AOT `.cu` files, `-rdc`/`-dlink`, and generated template TUs (`scripts/gen_*_inst.py`). `pace_cpp` now builds in ~10 seconds as a pure C++20 host extension and compiles architecture-specific CUBINs on demand via vendored [DeepJIT](csrc/third_party/deep_jit/) with content-addressed disk caching (`PACE_JIT_*`).
+* **Automatic TMA / ThreadCopy Backend Split (`kernel_backend`)**: Automatically selects Hopper/Blackwell hardware **TMA** (`sm_90a`, `sm_100a`, `sm_103a`) or **ThreadCopy** (pre-Hopper / consumer Blackwell `sm_120`), overridable via `CommConfig.kernel_backend` or `PACE_KERNEL_BACKEND`.
+* **NVLS Hardware Multicast (`multimem`) for AG & RS**: Added 512-thread Producer/Consumer NVLS Multimem kernels (`multimem.st` for AG including fused `fp32→bf16`, `multimem.ld_reduce` for RS across all 4 `bf16`/`fp32` combinations) with warp-contiguous `#pragma unroll 8` bursts and Blackwell 256-bit `v8` local HBM copies. Works on single NVL domains (NVL4/8/16/36/72) and hierarchical multi-node MNNVL+IB.
+* **4-Warp Hardware 3-D TMA Any-Topology SG Kernel**: Replaced separate contiguous/strided SG paths with a unified 4-warp (128T) / 6-warp (192T multi-node) 7-stage hardware 3-D TMA kernel (`kStoreDepth=5`) with batched `fence.release.sys` + parallel warp-lane `st.relaxed.sys.global` signaling. Accepts contiguous, `strided_S`, `strided_H`, `strided_S+H`, and transposed `(H, S, D).transpose(0, 1)` views across single-rank, NVL hypernodes, pure RDMA, and hierarchical NVL+RDMA.
+* **New `PPComm` & RL Weight Resharding (`pace.pp`)**: Added `PPComm` with true one-sided `send()` semantics (completes immediately while un-received data fits in the per-peer ring buffer), SM-resident TMA/ThreadCopy + GPU-side one-sided `ncclGin` (`NCCL_GIN_CONNECTION_FULL`), 0-SM Copy-Engine + Host IB Verbs, and `plan_reshard` / `reshard` supporting arbitrary `(PP, FSDP/DP, TP, EP)` meshes with `NODE_AWARE` two-stage RDMA traffic reduction.
+* **True 0-SM Multi-Node Host IB Verbs & `d2d_over_p2p`**: Added an optional `dlopen`'d `libibverbs` / `libmlx5` GPUDirect RDMA host progress thread (`PACE_ZERO_SM_RDMA_BACKEND=auto|ib_verbs|gin_cord`) so multi-node 0-SM AG/SG consume strictly 0 SMs, plus `d2d_over_p2p` staging on AG & SG 0-SM to avoid local D2D copy-engine contention.
+* **Configurable P2P Domain Override (`p2p_domain_size`) & Pure-RDMA Tuning**: Added `CommConfig.p2p_domain_size` / `PACE_P2P_DOMAIN_SIZE` (supporting `p2p_domain_size=1` pure-RDMA or sub-domain partitioning on MNNVL racks), tuned pure-RDMA defaults to `16` SMs/QPs to match NIC bottleneck bandwidth, and added dynamic sub-slotting for RS Mode 3 and SG Regime C.
+
+### v0.1.0
+
+* Initial release of PACE `contrib/pace` with AOT-compiled `AGComm`, `RSComm`, and `SGComm` built on NCCL GIN.
+
 ## Motivation
 
-In LLM training and inference, a surprisingly large share of the compute
-cycles is spent *gluing* compute kernels and communication kernels together,
-rather than on useful work inside either.
+In LLM training and inference, a surprisingly large share of compute cycles is spent *gluing* compute kernels and communication kernels together rather than on useful work inside either.
 
-The mismatch lies in the memory laytout. On one side, the output of a compute
-kernel often spans multiple, non-contiguous regions (e.g. a per-rank or
-QKV-split view), while a collective like all-gather or all-to-all expects a
-single contiguous buffer. On the other side, the output of a communication
-kernel is arranged in rank order — each rank's chunk a contiguous block,
-concatenated along the rank axis — while the downstream compute operator often
-needs the data with a different axis ordering (e.g. token-major for attention
-rather than rank-major), forcing a transpose/permute/reshape. Bridging these
-gaps forces the framework to insert memory operations — `transpose`,
-`contiguous`, `concatenate` (and their inverses `split`, `view`, `chunk`) —
-around every communication step. These are pure memory traffic: they move bytes
-and perform no FLOPs, yet they add kernel launches, extra passes over HBM/L2,
-and synchronization points.
+The mismatch lies in memory layout and dtype. On one side, a compute kernel's output often spans multiple non-contiguous regions (e.g., per-parameter lists in FSDP2 or QKV-split views in attention) or lives in a different dtype (`fp32` master weights vs `bf16` wire format). On the other side, collective outputs arrive in rank-major order while downstream operators expect token-major or per-parameter layouts, forcing frameworks to insert `cast`, `cat`, `transpose`, `permute`, and `contiguous` passes around every communication step. These glue ops perform zero FLOPs yet add extra HBM passes, kernel launches, and synchronization points — often accounting for **up to ~10% of end-to-end training time** and cutting effective communication throughput by **2× or more** on high-bandwidth NVLink fabrics.
 
-In practice, these glue operations can account for **up to ~10% of end-to-end
-training time**.
+PACE absorbs these prologue and epilogue memory operations directly into the communication kernels so frameworks pass compute outputs straight in and consume collective outputs straight out.
 
-The key observation is that the data movement these glue ops perform is exactly
-what a collective kernel must do anyway to stage and deliver tensor chunks. So
-they are natural fusion candidates: fold the layout/scatter/gather semantics
-into the communication kernel and eliminate the extra memory passes and
-launches entirely.
+## Collectives & Capabilities
 
-That is the design bet behind PACE — a *parallelism-aware* collective engine.
-Instead of the traditional collective interface (`all_reduce`, `all_gather`,
-`all_to_all`, …), which expects contiguous in/out tensors, PACE exposes a
-**parallelism** interface: the output of a compute kernel — however it is laid
-out — can be fed *directly* into a PACE operation, and PACE's output can be
-consumed *directly* by the next compute kernel. The memory ops, dtype
-conversions, and scatter/gather semantics that the framework would otherwise
-implement as glue are absorbed into the fused communication kernel. The
-collectives in this `contrib/` implement exactly that for three common
-parallelism patterns: FSDP All-Gather and Reduce-Scatter (which skip the
-copy-in/copy-out and can convert dtypes on the wire), and Ulysses-CP
-All-to-All (which fuses the pre/post all-to-all memory ops).
+Every PACE collective is structured as three fused stages — **prologue**, **communication**, and **epilogue**:
 
-## Collectives
+| Capability | `AGComm` (FSDP AG) | `RSComm` (FSDP RS) | `SGComm` (Ulysses-CP) | `PPComm` (PP / RL Reshard) |
+|---|---|---|---|---|
+| Multi-tensor (list) input | ✅ | ✅ | ✅ | ✅ (`batch_isend_irecv` / `reshard`) |
+| On-the-wire dtype conversion | ✅ `fp32→bf16` | ✅ `fp32`↔`bf16` | — | — |
+| General 3-D strided input | — | — | ✅ `strided_S`, `strided_H`, transposed | — |
+| Reduction & scaling factors | — | ✅ `SUM`/`AVG`/`PREMUL_SUM` + pre/post mul | — | — |
+| NVLS Hardware Multicast | ✅ `multimem.st` | ✅ `multimem.ld_reduce` | — | — |
+| Hardware TMA (Hopper/Blackwell) | ✅ 1-D TMA Ring | ✅ 1-D TMA Ring | ✅ 3-D TMA (4-warp, 7-stage) | ✅ 1-D TMA + GPU GIN |
+| True 0-SM (Copy-Engine + IB Verbs) | ✅ (+ CUDA Graph, `d2d_over_p2p`) | — | ✅ (+ CUDA Graph, `d2d_over_p2p`) | ✅ (one-sided CE + IB Verbs) |
+| Arbitrary `p2p_domain_size` (incl. `1`) | ✅ | ✅ | ✅ | ✅ |
 
-Every PACE collective is structured as three fused stages — **prologue**,
-**communication**, and **epilogue** — so the framework never has to touch the
-tensor between them:
+## Performance Benchmarks
 
-* **Prologue** prepares the compute kernel's output for communication:
-  multi-tensor (list) input, on-the-wire dtype conversion, strided input read
-  in place, and scaling factors.
-* **Communication** moves the data. We provide SM-resident consume kernels,
-  plus resource-lean **0-SM (intranode)** and **1-SM (internode)** variants to
-  minimize the SM footprint (Scatter-Gather and All-Gather only). Both variants
-  use pipelined staging, keeping the shared buffer bounded — independent of the
-  tensor size — without sacrificing bandwidth. For All-Gather collective, CUDA
-  Graph is supported to reduce CPU launching overhead.
-* **Epilogue** is the reverse of the prologue: it lays the received data out so
-  the next compute kernel can consume it directly.
+Measured on **NVIDIA GB300 NVL72** trays (4× GB300 per tray, NV18 NVLink / MNNVL, 4× 800 Gb/s InfiniBand per tray), CUDA 13.5, PyTorch 2.15, NCCL 2.32.6 (`BF16`, algbw in **GB/s**, 10 warmup + 30 timed iterations, bit-exact / tolerance verified).
 
-Prologue support across the three collectives in this `contrib/`:
+### 1. Pure Collective Microbenchmarks (PACE vs Pure NCCL, Contiguous BF16)
 
-| Prologue op | FSDP All-Gather | FSDP Reduce-Scatter | Ulysses-CP All-to-All |
-|---|---|---|---|
-| Multi-tensor (list) input | ✅ | ✅ | ✅ |
-| Dtype conversion | ✅ `fp32→bf16` | ✅ `fp32`/`bf16` | — |
-| Strided input | — | — | ✅ QKV-split |
-| Scaling factors | — | ✅ `pre`/`postdivide` | — |
+Comparison against raw NCCL collectives (`all_gather_into_tensor`, `reduce_scatter_tensor`, `all_to_all_single`, `batch_isend_irecv`) with **no** extra pre/post glue operations:
 
-## Software prerequisites
+| Topology | Collective | 16 MiB (PACE / NCCL) | 64 MiB (PACE / NCCL) | 256 MiB (PACE / NCCL) | Notes |
+|---|---|---:|---:|---:|---|
+| **4×4 NVL16 Hypernode**<br>(`16× GB300`, single NVL72 domain) | **AG** (NVLS Multimem) | **332.9** / 175.9 (**189%**) | **514.8** / 481.5 (**107%**) | 621.9 / 642.5 (97%) | 512T P/C + `v8` |
+| | **RS** (NVLS Multimem) | **238.2** / 99.3 (**240%**) | **480.4** / 379.7 (**127%**) | 624.8 / 654.7 (95%) | 512T P/C + `v8` |
+| | **SG** (3-D TMA `s0g1`) | **265.7** / 132.1 (**201%**) | **505.0** / 486.2 (**104%**) | **633.1** / 614.8 (**103%**) | `strided_H`: 266 / 504 / 634 |
+| | **PP** (SM-TMA `1F1B`) | **325.8** / 44.2 (**738%**) | **456.0** / 88.0 (**518%**) | **500.3** / 343.2 (**146%**) | True one-sided ring |
+| **1×4 NVLink**<br>(`4× GB300`, single tray) | **AG** (Ring-TMA) | **203.2** / 177.7 (**114%**) | 544.6 / 616.2 (88%) | **780.3** / 713.1 (**109%**) | Bidirectional TMA |
+| | **RS** (Ring-TMA) | **270.6** / 268.9 (**101%**) | 523.3 / 609.5 (86%) | **691.8** / 686.2 (**101%**) | Bidirectional TMA |
+| | **SG** (3-D TMA `s0g1`) | **341.0** / 147.5 (**231%**) | **610.1** / 529.8 (**115%**) | **768.7** / 639.6 (**120%**) | `strided_H`: 336 / 605 / 767 |
+| | **PP** (SM-TMA `1F1B`) | **322.1** / 124.9 (**258%**) | **457.8** / 167.5 (**273%**) | **503.6** / 342.3 (**147%**) | True one-sided ring |
+| **2×4 NVLink + IB RDMA**<br>(`8× GB300`, `Nlr=4, Nn=2`) | **AG** (Hier. TMA+GIN) | 107.5 / 170.8 (63%) | **337.8** / 292.4 (**116%**) | **505.7** / 378.4 (**134%**) | Outer GIN + inner NVL |
+| | **RS** (Hier. TMA+GIN) | 126.8 / 152.0 (84%) | 264.2 / 302.2 (87%) | **470.4** / 377.7 (**125%**) | Outer GIN + inner NVL |
+| | **SG** (Hier. 3-D TMA) | **102.5** / 96.1 (**107%**) | **155.2** / 152.0 (**102%**) | 169.2 / 181.8 (93%) | `strided_H`: 103 / 154 / 169 |
+| | **PP** (SM-GIN `1F1B`) | **95.5** / 78.3 (**122%**) | **97.7** / 80.6 (**121%**) | **98.1** / 79.1 (**124%**) | 0-SM IB 64M: **90.4** vs 82.6 (**109%**) |
+| **2×4 Pure RDMA**<br>(`p2p_domain_size=1` vs `NCCL_P2P_DISABLE=1`) | **AG** (16 SM Ring-TMA) | 70.9 / 78.2 (91%) | **99.7** / 86.1 (**116%**) | **106.0** / 97.5 (**109%**) | 16 SM/QP matched to NIC |
+| | **RS** (16 SM Mode 3) | 65.1 / 75.8 (86%) | 94.8 / 98.3 (96%) | 101.1 / 105.8 (96%) | Dynamic sub-slotting |
+| | **SG** (16 SM 3-D TMA) | 76.0 / 86.8 (88%) | 97.4 / 103.0 (95%) | 105.2 / 108.0 (97%) | `strided_H`: 76 / 96 / 106 |
+| | **PP** (16 SM GIN `1F1B`) | 73.1 / 77.8 (94%) | 85.1 / 85.4 (100%) | **89.3** / 86.3 (**104%**) | `gin_onesided` |
 
-* PyTorch ≥ 2.10 (Python ≥ 3.12)
-* CUDA Toolkit ≥ 12.9
-* **NCCL ≥ 2.31** with GIN support
+### 2. Real-Workload End-to-End Benchmarks (PACE Fused vs PyTorch + NCCL with Pre/Post Glue Ops)
+
+In real LLM training workloads, PyTorch + NCCL requires extra memory passes before and/or after the collective (measured with pre-allocated staging buffers so allocator overhead is excluded from the baseline):
+
+* **Ulysses-CP Forward (`s0g1`, QKV `strided_H` view)**: `copy_` out of `qkv[:, :, 0, :]` → `dist.all_to_all_single` → `permute(1, 0, 2, 3).contiguous()` vs fused `SGComm.scatter_gather([qkv_slice], 0, 1)`.
+* **Ulysses-CP Backward (`s1g0`)**: `view(S/P, P, H, D).permute(1, 0, 2, 3).contiguous()` → `dist.all_to_all_single` vs fused `SGComm.scatter_gather([x], 1, 0)`.
+* **FSDP2 All-Gather (8-tensor `fp32→bf16` bucket)**: per-tensor cast+pack into flat `bf16` buffer → `dist.all_gather_into_tensor` → per-tensor unpack vs fused `AGComm.all_gather(fp32_list, out=bf16_list, input_dtype_mapping=(torch.float32, torch.bfloat16))`.
+* **FSDP2 Reduce-Scatter (8-tensor `bf16→fp32` `AVG` + post-scale bucket, exact FP32 accumulation)**: per-tensor cast+pack to flat `fp32` buffer → `dist.reduce_scatter_tensor(AVG)` → `mul_(scale)` vs fused `RSComm.reduce_scatter(bf16_list, red_op=AVG, extra_post_mul=scale, out_dtype=torch.float32)`.
+
+| Topology | Real Workload | 16 MiB (PACE / PyTorch+NCCL) | 64 MiB (PACE / PyTorch+NCCL) | 256 MiB (PACE / PyTorch+NCCL) |
+|---|---|---:|---:|---:|
+| **4×4 NVL16 Hypernode** | **Ulysses-CP Fwd** (`strided_H` + permute) | **265.9** / 108.2 (**2.46×**) | **503.6** / 239.5 (**2.10×**) | **633.6** / 270.2 (**2.34×**) |
+| | **Ulysses-CP Bwd** (pre-permute) | **267.4** / 113.5 (**2.36×**) | **504.8** / 314.0 (**1.61×**) | **634.7** / 372.5 (**1.70×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **310.7** / 66.7 (**4.66×**) | **496.0** / 262.2 (**1.89×**) | **613.8** / 357.2 (**1.72×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **154.0** / 63.3 (**2.43×**) | **253.2** / 173.6 (**1.46×**) | **319.6** / 232.3 (**1.38×**) |
+| **1×4 NVLink** | **Ulysses-CP Fwd** (`strided_H` + permute) | **336.0** / 102.8 (**3.27×**) | **604.9** / 248.8 (**2.43×**) | **767.2** / 270.2 (**2.84×**) |
+| | **Ulysses-CP Bwd** (pre-permute) | **340.3** / 107.9 (**3.15×**) | **602.0** / 331.6 (**1.82×**) | **766.2** / 376.2 (**2.04×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **209.2** / 88.0 (**2.38×**) | **490.3** / 298.1 (**1.64×**) | **720.0** / 368.5 (**1.95×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **152.5** / 87.3 (**1.75×**) | **290.7** / 214.9 (**1.35×**) | **359.1** / 246.9 (**1.45×**) |
+| **2×4 NVLink + IB RDMA** | **Ulysses-CP Fwd** (`strided_H` + permute) | **102.5** / 80.2 (**1.28×**) | **153.7** / 115.9 (**1.33×**) | **169.4** / 131.0 (**1.29×**) |
+| | **Ulysses-CP Bwd** (pre-permute) | **102.7** / 87.7 (**1.17×**) | **153.4** / 131.0 (**1.17×**) | **169.3** / 151.7 (**1.12×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **98.8** / 82.2 (**1.20×**) | **309.3** / 193.5 (**1.60×**) | **466.1** / 254.2 (**1.83×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **83.4** / 82.0 (**1.02×**) | **161.4** / 131.5 (**1.23×**) | **280.2** / 160.4 (**1.75×**) |
+| **2×4 Pure RDMA** (`p2p=1`) | **Ulysses-CP Fwd** (`strided_H` + permute) | **76.1** / 75.4 (**1.01×**) | **95.8** / 85.2 (**1.12×**) | **105.7** / 88.1 (**1.20×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | 61.1 / 62.4 (0.98×) | **94.0** / 75.5 (**1.25×**) | **102.3** / 87.1 (**1.18×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **41.4** / 40.5 (**1.02×**) | **49.3** / 48.4 (**1.02×**) | **52.2** / 49.9 (**1.04×**) |
+
+## Software Prerequisites
+
+* **Python** ≥ 3.12, **PyTorch** ≥ 2.10
+* **C++20 host compiler** (GCC ≥ 11 or Clang ≥ 15)
+* **CUDA Toolkit** ≥ 12.4 (`nvcc` available on `PATH` or via `PACE_JIT_NVCC_COMPILER` for runtime DeepJIT compilation; CUDA ≥ 12.9 recommended for Blackwell `sm_100a`/`sm_103a`)
+* **NCCL** ≥ 2.30 with GIN device API (**NCCL ≥ 2.31** recommended for `NCCL_GIN_CONNECTION_FULL` GPU-side `PPComm` RDMA and LSA Multimem)
+* *(Optional)* `rdma-core` (`libibverbs`, `libmlx5`) for true 0-SM multi-node Host IB Verbs GPUDirect RDMA (loaded via `dlopen` at runtime; falls back cleanly to NCCL GIN if unavailable)
 
 ## Build
 
-PACE is a PyTorch C++ extension. The build links the GIN-capable NCCL
-**statically** (`libnccl_static.a`) into `pace_cpp` so that calls resolve to
-the NCCL version it was built against.
+`pace_cpp` is a pure **C++20** PyTorch host extension with **zero AOT `.cu` files**. No `TORCH_CUDA_ARCH_LIST` is required — device kernels under `pace/include/pace_jit/` are compiled on first use for the exact active GPU architecture and cached on disk.
 
 ```bash
+# Using system NCCL (>= 2.30 with GIN):
+pip install --no-build-isolation .          # or: python setup.py build_ext --inplace
+
+# Or linking a custom NCCL install statically into pace_cpp:
 NCCL_DIR=/path/to/nccl-install \
-TORCH_CUDA_ARCH_LIST="9.0" \       # or: 10.0
-python setup.py bdist_wheel        # or: pip install .
+python setup.py build_ext --inplace         # or: python setup.py bdist_wheel
 ```
 
-Environment variables consumed by `setup.py`:
+### Build-Time Environment Variables (`setup.py`)
 
 | Variable | Default | Effect |
 |---|---|---|
-| `NCCL_DIR` | system NCCL | Path to an NCCL install (must contain `include/` and `lib/libnccl_static.a`). Required unless the system `libnccl.so` is ≥ 2.30 with GIN. |
-| `TORCH_CUDA_ARCH_LIST` | torch default | Target SM architectures, e.g. `9.0` for Hopper. |
-| `PACE_TIMEOUT_DEBUG` | on | Kernel-side spinloop timeouts + arrival debug. |
-| `PACE_FAST_DEBUG` | off | Shorter timeout constants for hang triage. |
-| `PACE_KERNEL_DEBUG` | off | `-lineinfo` + ptxas spill warnings. |
+| `NCCL_DIR` | system NCCL | Path to an NCCL install containing `include/` and `lib/libnccl_static.a`. When set, `libnccl_static.a` is linked with `-Wl,--exclude-libs,ALL` so PACE resolves against the exact NCCL it was built with. |
+| `PACE_TIMEOUT_DEBUG` | `1` (on) | Enables kernel-side spinloop timeout diagnostics. |
+| `PACE_ARRIVAL_DEBUG` | `0` (off) | Enables opt-in kernel-entry arrival beacons for multi-node hang triage. |
+| `PACE_FAST_DEBUG` | `0` (off) | Uses shorter timeout thresholds for fast hang triage. |
 
-## Configuration
+### Runtime Environment Variables
 
-Every collective takes a `CommConfig` dataclass (defined in `pace/utils.py`,
-re-exported from `pace.ag`, `pace.rs`, and `pace.sg`). Fields not relevant to a
-given collective are ignored by it — `ag_zero_sm` is AG-only, `use_wg` is
-RS-only, and SG always uses the data-ring.
+| Variable | Default | Effect |
+|---|---|---|
+| `PACE_JIT_CACHE_DIR` | `~/.cache/deep_jit` (or temp) | On-disk CUBIN cache directory (shared across runs; safe for multi-rank concurrent access). |
+| `PACE_JIT_NVCC_COMPILER` | `nvcc` on `PATH` | Explicit path to `nvcc` for runtime DeepJIT compilation. |
+| `PACE_JIT_COMPILE_THREADS` | CPU count | Parallel JIT worker threads. |
+| `PACE_JIT_DEBUG` | `0` | Verbose JIT logging, `-lineinfo`, `ptxas -v`, and PTX/SASS dump. |
+| `PACE_JIT_PTXAS_VERBOSE` | `0` | Print `ptxas` register/smem usage for compiled kernels. |
+| `PACE_KERNEL_BACKEND` | `auto` | Overrides `CommConfig.kernel_backend`: `auto` (`tma` on `sm_90`/`sm_100+` except `sm_120`, `thread` otherwise), `tma`, or `thread`. |
+| `PACE_P2P_DOMAIN_SIZE` | `0` (auto) | Overrides effective P2P/LSA domain size when `CommConfig.p2p_domain_size == 0` (e.g. `1` forces pure RDMA; `4` or `8` partitions an MNNVL rack). |
+| `PACE_ZERO_SM_RDMA_BACKEND` | `auto` | Multi-node 0-SM RDMA transport for AG & SG: `auto` (prefers `ib_verbs` if available, else `gin_cord`), `ib_verbs`, or `gin_cord`. |
+| `PACE_PP_SM_INTER_BACKEND` | `auto` | Inter-domain RDMA backend for SM-mode `PPComm`: `auto` (prefers GPU-side `gin`, falls back to `ib_verbs`), `gin`, or `ib_verbs`. |
+| `PACE_PP_GIN_SMS` | `min(num_sms, 16)` | Caps active GIN QP count for SM-mode `PPComm` inter-domain RDMA. |
+| `PACE_DISABLE_MULTIMEM` | `0` | Set to `1` to disable NVLS LSA multimem allocation/kernels (`PACE_AG_MULTIMEM` / `PACE_RS_MULTIMEM` control per-collective opt-out). |
+| `PACE_IB_HCA` / `PACE_IB_GID_INDEX` | falls back to `NCCL_IB_*` | IB/RoCE HCA filter and GID index for the Host IB Verbs transport (also honors `PACE_IB_QPS_PER_PEER`, `PACE_IB_DATA_DIRECT`). |
+
+## Configuration & API Reference
+
+### `CommConfig` (`pace.utils`, re-exported from `pace`, `pace.ag`, `pace.rs`, `pace.sg`, `pace.pp`)
+
+Every collective accepts a single `CommConfig` dataclass (fields not applicable to a given collective are ignored):
 
 | Field | Default | Applies to | Effect |
 |---|---|---|---|
-| `slot_unroll` | `16` | AG / RS / SG | Copy slot length (unrolls of 1024 float4). |
-| `nvl_ring_size` | `4` | AG / RS / SG | NVLink ring depth of the staging ring buffer. |
-| `rdma_ring_size` | `4` | AG / RS / SG | RDMA ring depth of the staging ring buffer. |
-| `num_sms` | `32` | AG / RS / SG | SM-resident kernel grid size. `0` selects the 0-SM (stream) path, `1` the 1-SM lean variant. |
-| `use_wg` | `False` | RS | Hint to prefer warp-group primitives for small messages. |
-| `ag_zero_sm` | `AGZeroSMConfig()` | AG | Knobs for the 0-SM (`num_sms == 0`) all-gather cord path (below). |
+| `slot_unroll` | `16` | All | Staging slot size in units of `16 KiB` (`1024 × float4`). |
+| `nvl_ring_size` | `4` | All | Intra-domain NVLink/P2P staging ring depth. |
+| `rdma_ring_size` | `4` | All | Inter-domain RDMA staging ring depth. |
+| `num_sms` | `32` | All | SM-resident kernel grid size. `0` selects the 0-SM (Copy-Engine + Host IB Verbs) path on AG/SG/PP. |
+| `kernel_backend` | `"auto"` | All (SM mode) | `"auto"`, `"tma"`, or `"thread"`. |
+| `p2p_domain_size` | `0` | All | `0` = auto-detect from NCCL LSA team; positive integer overrides the logical P2P domain size (e.g. `1` = pure RDMA). |
+| `use_wg` | `False` | RS | Prefer warp-group primitives for small messages. |
+| `ag_zero_sm` | `AGZeroSMConfig()` | AG | Knobs for `num_sms == 0` AG (`use_ring`, `use_graph`, `force_graph_capture`, `min_graph_nodes`, `d2d_over_p2p`, `rdma_backend`). |
+| `sg_zero_sm` | `SGZeroSMConfig()` | SG | Knobs for `num_sms == 0` SG (`use_graph`, `force_graph_capture`, `min_graph_nodes`, `d2d_over_p2p`, `rdma_backend`). |
 
-`AGZeroSMConfig` (from `pace.utils`):
+All four communicators inherit from `BaseComm` and expose:
+* `get_recommended_config(num_local_ranks, num_ranks, ...)` — topology- and GPU-aware recommended `CommConfig` (used automatically when `config=None`).
+* Inspection properties: `p2p_domain_size`, `num_p2p_domains`, `nccl_lsa_team_size`, `get_stream()`, `capture()`, `destroy()`.
 
-| Field | Default | Effect |
-|---|---|---|
-| `use_ring` | `True` | Inter-node data shape: ring-forward to the next rail peer vs broadcast to every other node's rail peer. |
-| `use_graph` | `False` | Capture the 0-SM AG into a CUDA graph; off = direct submission each call. |
-| `force_graph_capture` | `False` | Re-capture + re-instantiate the graph on every call instead of using the cache. |
-| `min_graph_nodes` | `32` | Minimum estimated graph-node count before graph mode is used (tiny ops fall back to direct submission). |
+### Collective APIs
 
-## Usage
+#### 1. `AGComm` (`pace.ag`)
+```python
+from pace.ag import AGComm
 
-See the `test/` directory for the AG / RS / SG correctness and performance
-test harnesses:
+ag = AGComm(group, num_local_ranks)  # or pass config=AGComm.get_recommended_config(..., num_sms=64)
+out, evt = ag.all_gather(
+    tensors,                                         # Tensor or List[Tensor] (contiguous)
+    out=out_tensors,                                 # optional pre-allocated Tensor or List[Tensor]
+    input_dtype_mapping=(torch.float32, torch.bfloat16),  # optional wire cast (num_sms > 0)
+    previous_event=None,
+    async_finish=False,
+)
+```
+Helpers: `get_split_tensors(tensors, output)`, `get_gathered_tensors(tensors, output)`, `get_comm_slots(tensors)`, `zero_sm_rdma_backend`.
+
+#### 2. `RSComm` (`pace.rs`)
+```python
+from pace.rs import RSComm
+
+rs = RSComm(group, num_local_ranks)
+out, evt = rs.reduce_scatter(
+    grads,                                           # Tensor or List[Tensor] (contiguous)
+    red_op=dist.ReduceOp.AVG,                        # SUM, AVG, or PREMUL_SUM
+    extra_mul=1.0,                                   # pre-reduction scalar
+    extra_post_mul=0.5,                              # post-reduction scalar
+    out_dtype=torch.float32,                         # torch.float32 (default) or torch.bfloat16
+    out=None,                                        # optional 1-D pre-allocated output tensor
+    previous_event=None,
+    async_finish=False,
+)
+```
+Helpers: `out_numel_alignment()`, `get_split_tensors(tensors, output, tight=False)`, `get_call_times(tensors)`.
+
+#### 3. `SGComm` (`pace.sg`)
+```python
+from pace.sg import SGComm
+
+sg = SGComm(group, num_local_ranks)
+# Accepts contiguous OR any 16B-aligned 3-D (S, H, D) strided view (strided_S, strided_H, transposed)
+q_slice = qkv[:, :, 0, :]                            # non-contiguous strided_H view, zero copy-in!
+out, evt = sg.scatter_gather(
+    q_slice,                                         # Tensor or List[Tensor], shaped (S, H, D)
+    scatter_dim=0, gather_dim=1,                     # (0, 1) forward or (1, 0) backward
+    out=None,                                        # optional pre-allocated output Tensor(s)
+    previous_event=None,
+    async_finish=False,
+)
+```
+Helpers: `get_split_tensors(tensors, output)`, `get_comm_slots(tensors)`, `is_ring_mode()`, `zero_sm_rdma_backend`.
+
+#### 4. `PPComm` & RL Weight Resharding (`pace.pp`)
+```python
+from pace.pp import (
+    PPComm, P2POp, ParallelStrategy, ParamReshardSpec, Shard, Replicate, LoadBalanceMode
+)
+
+# 0-SM (default) or SM-resident (num_sms=64) true one-sided P2P communicator
+pp = PPComm(group, num_local_ranks, config=PPComm.get_recommended_config(num_local_ranks, world_size, num_sms=64))
+
+# One-sided send / recv or deadlock-free 1F1B batch
+pp.send(send_t, dst=next_rank)                       # completes immediately if data fits in ring buffer
+pp.recv(recv_t, src=prev_rank)
+evt = pp.batch_isend_irecv(
+    [P2POp("send", send_t, next_rank), P2POp("recv", recv_t, prev_rank)],
+    async_op=True,
+)
+evt.current_stream_wait()
+
+# Cross-parallelism RL weight resharding (e.g., Train(PP=2, FSDP=2, TP=2) -> Infer(TP=4, DP=2))
+train_mesh = ParallelStrategy(ranks=list(range(8)), shape=(2, 2, 2), axis_names=("pp", "fsdp", "tp"))
+infer_mesh = ParallelStrategy(ranks=list(range(8, 16)), shape=(2, 4), axis_names=("dp", "tp"))
+specs = [
+    ParamReshardSpec(
+        name="layer0.w_qkv",
+        global_shape=(8192, 4096),
+        dtype=torch.bfloat16,
+        src_placements={"fsdp": Shard(0), "tp": Shard(0)},
+        dst_placements={"dp": Replicate(), "tp": Shard(0)},
+        src_pp_stage=0,
+    ),
+]
+plan = pp.plan_reshard(specs, train_mesh, infer_mesh, load_balance=LoadBalanceMode.NODE_AWARE)
+pp.reshard(plan, send_tensors=train_weights, recv_tensors=infer_weights)
+```
+Inspection properties on `PPComm`: `num_sms`, `kernel_backend_name`, `inter_backend_name()`, `intra_buffer_bytes`, `inter_buffer_bytes`, `is_p2p_peer(peer)`.
+
+## Usage & Tests
+
+Minimal correctness and performance test harnesses live under [`test/`](test/):
 
 ```bash
-python test/test_ag.py --num-processes 2 --seq-len 1048576
-python test/test_rs.py --num-processes 2 --num-sms 32 --seq-len 1048576
-python test/test_sg.py --num-processes 2 --num-sms 32
-python test/test_sg.py --num-processes 2 --num-sms 32 --strided   # + strided-S (QKV-view) inputs
+# Single-node GPU tests (set --num-processes to your local GPU count):
+python test/test_ag.py --num-processes 4 --seq-len 1048576
+python test/test_rs.py --num-processes 4 --num-sms 64 --seq-len 1048576
+python test/test_sg.py --num-processes 4 --num-sms 64
+python test/test_sg.py --num-processes 4 --num-sms 64 --strided   # + strided-S / strided-H (QKV-view) inputs
+
+# PPComm + RL weight resharding host-side verification (runs without GPUs):
+python test/test_pp.py
 ```
 
-For multi-node, run one process per node with the usual `MASTER_ADDR`,
-`MASTER_PORT`, `WORLD_SIZE` and `RANK` environment variables (see
-[`test/utils.py`](test/utils.py) `init_dist`).
+For multi-node runs, launch one process per GPU with `torchrun` or set `MASTER_ADDR`, `MASTER_PORT`, `WORLD_SIZE`, and `RANK` (see [`test/utils.py`](test/utils.py) `init_dist`).
 
-## License
+## License & Third-Party Notices
 
-Apache-2.0
+PACE is licensed under the **Apache License, Version 2.0** (see [`../../LICENSE.txt`](../../LICENSE.txt)).
+Third-party software (including the vendored MIT-licensed DeepJIT CUDA header subset) is documented in [`ThirdPartyNotices.txt`](ThirdPartyNotices.txt).

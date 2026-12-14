@@ -36,6 +36,7 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.transport.gin_qps = num_sms;
     comm.transport.request_multimem = (num_sms > 0);
+    comm.transport.multimem_env_name = "PACE_RS_MULTIMEM";
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, use_wg]() {
         const int num_ultra_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         if (comm.topo.nvl_local_ranks == 1) {

@@ -194,10 +194,18 @@ __device__ __forceinline__ void ag_mm_bcast_contiguous(
         for (int u = 0; u < kUnroll; ++u) {
             const size_t idx = base + static_cast<size_t>(u) * kWarp;
             ag_mm_st_v4(mm_dst + idx, v[u]);
-            if constexpr (kWriteOut) {
+        }
+        if constexpr (kWriteOut) {
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 ag_mm_st_cs_u4(out_dst + idx, v[u]);
             }
-            if constexpr (kWriteRdma) {
+        }
+        if constexpr (kWriteRdma) {
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 ag_mm_st_cs_u4(rdma_dst + idx, v[u]);
             }
         }
@@ -308,10 +316,14 @@ pace_ag_multimem_kernel(
 
     constexpr size_t kRawSubBytes = (kSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kUseProducerConsumer = kSingleNode && (kNvlRing >= 2);
-    // Cap per-slot sub-chunk to 64 KiB in single-node Producer/Consumer mode so each slot
-    // issues two full 32 KiB unrolled bursts with minimal barrier overhead.
-    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 65536ull)
-        ? 65536ull
+    // Adaptive P/C sub-chunk cap (~1 MiB / Nlr: 256 KiB for Nlr<=4, 128 KiB for
+    // Nlr<=8, 64 KiB for Nlr>8) so small Nlr avoids redundant multimem.red
+    // barriers while larger Nlr keeps >=2 slots/SM P/C overlap at 64 MiB.
+    constexpr size_t kSubCap = (kNumLocalRanks <= 4)
+        ? 262144ull
+        : ((kNumLocalRanks <= 8) ? 131072ull : 65536ull);
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > kSubCap)
+        ? kSubCap
         : kRawSubBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0, "kSubBytes must be >= 256 and 16B-aligned");
 

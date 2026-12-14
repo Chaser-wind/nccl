@@ -310,7 +310,7 @@ void allgather_ring_func(
                                       cudaMemcpyHostToDevice, stream));
         }
         const std::string tag = std::format(
-            "pace_ag_multimem_v2_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}",
+            "pace_ag_multimem_v3_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes);
         const std::string src = build_multimem_source(

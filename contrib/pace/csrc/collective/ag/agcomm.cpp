@@ -50,6 +50,7 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     rdma_ring = R;
     comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
     comm.transport.request_multimem = (num_sms > 0);
+    comm.transport.multimem_env_name = "PACE_AG_MULTIMEM";
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which

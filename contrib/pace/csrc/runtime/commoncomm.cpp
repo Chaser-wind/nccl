@@ -168,6 +168,40 @@ bool multimem_disabled_by_env() {
     return env != nullptr && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0);
 }
 
+bool nccl_nvls_disabled_by_env() {
+    const char* env = std::getenv("NCCL_NVLS_ENABLE");
+    return env != nullptr && std::strcmp(env, "0") == 0;
+}
+
+bool single_node_policy_wants_multimem(const char* env_name, int num_ranks) {
+    const char* env = (env_name != nullptr) ? std::getenv(env_name) : nullptr;
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return num_ranks >= 8;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0 ||
+        std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool device_supports_multicast(int cuda_device_id) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12010
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, cuda_device_id) != CUDA_SUCCESS) {
+        return false;
+    }
+    int supported = 0;
+    if (cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, cu_dev) != CUDA_SUCCESS) {
+        return false;
+    }
+    return supported != 0;
+#else
+    (void)cuda_device_id;
+    return false;
+#endif
+}
+
 // The LSA team scope at construction time. NCCL is the source of truth for
 // the natural scope (queried via ncclCommQueryProperties().nLsaTeams in
 // Connect()), but the child *Comm ctor bodies run BEFORE Connect() and size
@@ -317,13 +351,23 @@ int Comm::Connect(pybind11::bytearray head_info) {
     const int local_rank = topo.rank % topo.num_local_ranks;
     constexpr size_t signal_bytes = SIGNAL_BYTES;
 
-    buffer.use_ipc_path = (num_nodes == 1 &&
+    // Buffer allocation policy: use the cheap cudaMalloc + cudaIpc path ONLY on
+    // a single physical node with no sub-node p2p_domain_size override AND when
+    // NVLS multicast is not wanted/available for this Comm. Otherwise use the
+    // VMM (ncclMemAlloc + ncclCommWindowRegister) path so NVLS multicast can be
+    // bound; at collective launch time, any Comm with multimem_ptr == nullptr
+    // automatically falls back to Direct-Push TMA / Ring TMA / ThreadCopy.
+    const bool single_node_no_override = (num_nodes == 1 &&
         (topo.p2p_domain_size_override == 0 || topo.p2p_domain_size_override == topo.num_ranks));
-    // Rationale: the IPC path uses cudaMalloc + cudaIpcMemHandle (no ncclComm),
-    // so gdaki/ncclDevComm can't be set up. On a single physical box with no
-    // smaller P2P domain override, the whole group is intranode — take the
-    // cheap IPC path. Any multi-node case OR single-node override with
-    // p2p_domain_size < num_ranks takes the ncclComm + GIN path below.
+    const bool single_node_wants_nvls =
+        single_node_no_override &&
+        transport.request_multimem &&
+        (topo.num_ranks >= 2) &&
+        !multimem_disabled_by_env() &&
+        !nccl_nvls_disabled_by_env() &&
+        single_node_policy_wants_multimem(transport.multimem_env_name, topo.num_ranks) &&
+        device_supports_multicast(topo.cuda_device_id);
+    buffer.use_ipc_path = single_node_no_override && !single_node_wants_nvls;
 
     if (buffer.use_ipc_path) {
         // Pure intranode without multicast: use cudaMalloc + cudaIpc, no ncclComm needed.
@@ -708,9 +752,12 @@ int Comm::Connect(pybind11::bytearray head_info) {
 
     // cudaMemsetAsync (not the synchronous cudaMemset) so the zeroing is
     // ordered on launch.kstream ahead of the p2p_ptrs memcpy below — both ops
-    // target the same signal_buffer and must not race.
+    // target the same signal_buffer and must not race. Synchronize launch.kstream
+    // before Connect() returns so an immediate synchronous collective launched on
+    // compute_stream never races against signal_buffer / p2p_ptrs initialization.
     CUDACHECK(cudaMemsetAsync(buffer.signal_buffer, 0, signal_bytes, launch.kstream));
     CUDACHECK(cudaMemcpyAsync(buffer.signal_buffer, buffer.p2p_ptrs, topo.nvl_local_ranks * sizeof(void*), cudaMemcpyHostToDevice, launch.kstream));
+    CUDACHECK(cudaStreamSynchronize(launch.kstream));
 
     // Kernel-arg marshaling buffers (skipped for comms that drive kernels
     // directly, e.g. EP — see LaunchContext::marshals_args).
@@ -769,6 +816,9 @@ void Comm::Destroy() {
         }
         CUDACHECK(cudaFree(buffer.data_buffer));
     } else {
+        // Ensure any prior synchronous launch on compute_stream (last_launch_stream)
+        // completes before tearing down VMM / multicast windows.
+        SerializeCrossStream(launch.kstream);
         if (transport.zero_sm_uses_ib_verbs) {
             CUDACHECK(cudaStreamSynchronize(launch.kstream));
             CUDACHECK(cudaStreamSynchronize(launch.c1_stream));

@@ -51,10 +51,12 @@ class SGComm(BaseComm):
               Intranode: unroll=1024 (16 MiB/slot), nvl_ring=2, rdma_ring=0, num_sms=0.
               Multinode: unroll=256  (4 MiB/slot),  nvl_ring=4, rdma_ring=4, num_sms=0.
           SM-resident (num_sms > 0 or None):
-              Multinode (any GPU):
-                  unroll=16, nvl_ring=4, rdma_ring=4, num_sms=num_sms (default 32).
-              Intranode (H/B/R >=96 SMs): num_sms defaults to 64 (unroll=8/16).
-              Intranode (other / sm_120): num_sms defaults to 32.
+              Pure RDMA (num_local_ranks == 1, multinode):
+                  unroll=16, nvl_ring=1, rdma_ring=8, num_sms=16.
+              Multinode / MNNVL hypernode (num_local_ranks > 1, num_local_ranks != num_ranks):
+                  unroll=16 (Blackwell) / 4 (Hopper), nvl_ring=4, rdma_ring=4, num_sms=32.
+              Intranode (num_local_ranks == num_ranks):
+                  num_sms defaults to 32 (matches NCCL's 32-SM budget), unroll=32 on Blackwell / 4 on Hopper.
         """
         is_multinode = (num_local_ranks != num_ranks)
         if num_sms == 0:
@@ -62,30 +64,27 @@ class SGComm(BaseComm):
                 return CommConfig(slot_unroll=256, nvl_ring_size=4, rdma_ring_size=4, num_sms=0)
             return CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
 
-        if is_multinode:
-            if num_local_ranks == 1:
-                sms = 16 if num_sms is None else num_sms
-                return CommConfig(16, 1, 8, sms)
-            sms = 32 if num_sms is None else num_sms
-            return CommConfig(4, 4, 4, sms)
+        if is_multinode and num_local_ranks == 1:
+            sms = 16 if num_sms is None else num_sms
+            return CommConfig(16, 1, 8, sms)
 
         # Detect GPU type via compute capability (sm_90 = H100, sm_100+ = Blackwell).
         # Fallback to H100 values if detection fails (e.g. no CUDA context yet).
         try:
             props = torch.cuda.get_device_properties(0)
             cc_major = props.major
-            sm_count = getattr(props, "multi_processor_count", 0)
         except Exception:
             cc_major = 9  # Assume H100.
-            sm_count = 0
         is_blackwell = cc_major >= 10
-        if num_sms is None:
-            sms = 64 if (cc_major >= 9 and cc_major != 12 and sm_count >= 96) else 32
-        else:
-            sms = num_sms
+        sms = 32 if num_sms is None else num_sms
+
+        if is_multinode:
+            unroll = 16 if (is_blackwell and sms <= 32) else 4
+            return CommConfig(unroll, 4, 4, sms)
 
         if is_blackwell:
-            return CommConfig(16, 4, 2, sms)
+            unroll = 32 if sms <= 32 else 16
+            return CommConfig(unroll, 4, 2, sms)
         return CommConfig(4, 4, 2, sms)
 
     def scatter_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], scatter_dim = 0, gather_dim = 1, out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):

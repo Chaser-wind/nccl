@@ -73,6 +73,7 @@ struct Transport {
     ncclDevComm dev_comm{};
     uint32_t gin_sigs = 0, gin_qps = 0;
     bool request_multimem = false;
+    const char* multimem_env_name = nullptr;
     bool gin_connection_full = false;
     bool gin_optional = false;
     bool gin_active = false;

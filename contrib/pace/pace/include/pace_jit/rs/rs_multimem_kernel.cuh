@@ -32,9 +32,11 @@
 namespace pace_rs {
 
 constexpr size_t kRsMultimemSigOffset = 2ULL * 1024ULL * 1024ULL;
+constexpr bool kRsMmCompactPc =
+    (pace_rs_cfg::kNumNodes == 1) && (pace_rs_cfg::kNvlRing >= 2) && (pace_rs_cfg::kNumLocalRanks <= 4);
 constexpr int kRsMultimemWgThreads = 256;
-constexpr int kRsMultimemProdThreads = 256;
-constexpr int kRsMultimemConsThreads = 256;
+constexpr int kRsMultimemProdThreads = kRsMmCompactPc ? 128 : 256;
+constexpr int kRsMultimemConsThreads = kRsMmCompactPc ? 128 : 256;
 constexpr int kRsMultimemThreads = 256;
 constexpr int kRsMultimemUnroll = 4;
 
@@ -294,9 +296,10 @@ __device__ __forceinline__ void rs_mm_reduce_store(
     size_t wire_bytes,
     float post_scale,
     size_t wg_tid) {
-    // Warp-contiguous coalesced unrolling (kUnroll=8 => 4 KiB per warp burst) to hide
-    // cross-NVSwitch multimem.ld_reduce latency.
-    constexpr int kUnroll = 8;
+    // Warp-contiguous coalesced 128-bit v4 unrolling to hide cross-NVSwitch
+    // multimem.ld_reduce latency (16x v4 under 256T compact P/C with ~250 regs/T,
+    // 8x v4 under 512T P/C or multi-node).
+    constexpr int kUnroll = kRsMmCompactPc ? 16 : 8;
     constexpr size_t kWarp = 32;
     constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
     constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
@@ -439,7 +442,7 @@ __device__ __forceinline__ void rs_mm_reduce_store(
 
 }  // namespace pace_rs
 
-extern "C" __global__ void __launch_bounds__((pace_rs_cfg::kNumNodes == 1 && pace_rs_cfg::kNvlRing >= 2) ? 512 : 256, 1)
+extern "C" __global__ void __launch_bounds__((pace_rs_cfg::kNumNodes == 1 && pace_rs_cfg::kNvlRing >= 2 && pace_rs_cfg::kNumLocalRanks > 4) ? 512 : 256, 1)
 pace_reduce_scatter_multimem(
     const float extra_mul,
     const float extra_post_mul,
@@ -483,10 +486,14 @@ pace_reduce_scatter_multimem(
     constexpr size_t kFullSlotBytes = kWgStride * kSlotBytes;
     constexpr size_t kRawSubBytes = (kFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kUseProducerConsumer = (kNumNodes == 1) && (kNvlRing >= 2);
-    // Cap per-slot sub-chunk to 64 KiB in single-node Producer/Consumer mode so each slot
-    // issues two full 32 KiB warp-contiguous unrolled bursts with minimal barrier overhead.
-    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > 65536ULL)
-        ? 65536ULL
+    // Adaptive P/C sub-chunk cap (~1 MiB / Nlr: 256 KiB for Nlr<=4, 128 KiB for
+    // Nlr<=8, 64 KiB for Nlr>8) so small Nlr reduces multimem.red barriers while
+    // larger Nlr keeps >=2 slots/SM P/C overlap at 64 MiB.
+    constexpr size_t kSubCap = (kNumLocalRanks <= 4)
+        ? 262144ULL
+        : ((kNumLocalRanks <= 8) ? 131072ULL : 65536ULL);
+    constexpr size_t kSubBytes = (kUseProducerConsumer && kRawSubBytes > kSubCap)
+        ? kSubCap
         : kRawSubBytes;
     constexpr size_t kSubUnits = kSubBytes / kWireUnitBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0 && kSubUnits >= 1,

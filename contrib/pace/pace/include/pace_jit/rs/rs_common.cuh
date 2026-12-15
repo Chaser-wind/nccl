@@ -368,7 +368,7 @@ __device__ __forceinline__ void rs_gin_unlock(int* lock_ptr) {
 // Callback signature: fn(size_t s_idx, int _n, uint64_t rdma_push_seq, uint64_t rdma_recv_seq)
 // where rdma_push_seq / rdma_recv_seq are 0-based monotonic counters starting at
 // gstart * (kNumNodes - 1) so slot = (seq + 1) % kRdmaRing matches ThreadCopy & prior calls.
-template <int kNumNodes, int kRdmaRing, typename Fn>
+template <int kNumNodes, int kRdmaRing, bool kBalancedWin = false, typename Fn>
 __device__ __forceinline__ void rs_for_each_sn(
     uint64_t gstart, size_t my_segs, Fn&& fn) {
     if (my_segs == 0) {
@@ -394,13 +394,31 @@ __device__ __forceinline__ void rs_for_each_sn(
         constexpr size_t kWin = static_cast<size_t>(kRdmaRing - 1);
         uint64_t r_push = rdma_base;
         uint64_t r_recv = rdma_base;
-        for (size_t w0 = 0; w0 < my_segs; w0 += kWin) {
-            const size_t w1 = (w0 + kWin) < my_segs ? (w0 + kWin) : my_segs;
-            for (int _n = 0; _n < kNumNodes; ++_n) {
-                for (size_t s_idx = w0; s_idx < w1; ++s_idx) {
-                    const uint64_t p_seq = (_n < kNumNodes - 1) ? r_push++ : 0ULL;
-                    const uint64_t c_seq = (_n >= 1) ? r_recv++ : 0ULL;
-                    fn(s_idx, _n, p_seq, c_seq);
+        if constexpr (kBalancedWin) {
+            const size_t n_wins = ceil_div<size_t>(my_segs, kWin);
+            const size_t base_w = my_segs / n_wins;
+            const size_t rem_w = my_segs % n_wins;
+            size_t w0 = 0;
+            for (size_t wi = 0; wi < n_wins; ++wi) {
+                const size_t w1 = w0 + base_w + (wi < rem_w ? 1ULL : 0ULL);
+                for (int _n = 0; _n < kNumNodes; ++_n) {
+                    for (size_t s_idx = w0; s_idx < w1; ++s_idx) {
+                        const uint64_t p_seq = (_n < kNumNodes - 1) ? r_push++ : 0ULL;
+                        const uint64_t c_seq = (_n >= 1) ? r_recv++ : 0ULL;
+                        fn(s_idx, _n, p_seq, c_seq);
+                    }
+                }
+                w0 = w1;
+            }
+        } else {
+            for (size_t w0 = 0; w0 < my_segs; w0 += kWin) {
+                const size_t w1 = (w0 + kWin) < my_segs ? (w0 + kWin) : my_segs;
+                for (int _n = 0; _n < kNumNodes; ++_n) {
+                    for (size_t s_idx = w0; s_idx < w1; ++s_idx) {
+                        const uint64_t p_seq = (_n < kNumNodes - 1) ? r_push++ : 0ULL;
+                        const uint64_t c_seq = (_n >= 1) ? r_recv++ : 0ULL;
+                        fn(s_idx, _n, p_seq, c_seq);
+                    }
                 }
             }
         }

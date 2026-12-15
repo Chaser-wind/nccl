@@ -9,6 +9,12 @@ constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
 #ifndef PACE_RS_HAS_ALLOC_SMS
 constexpr int kAllocSms = 0;
 #endif
+#ifndef PACE_RS_HAS_TMA_OPT
+constexpr int kTmaOpt = 0;
+#endif
+#ifndef PACE_RS_HAS_RDMA_OPT
+constexpr int kRdmaOpt = 0;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -107,10 +113,13 @@ __device__ __forceinline__ size_t rs_tma_select_eff_slot_units(
 constexpr int kTmaLoadWarp = 0;
 constexpr int kTmaStoreWarp = 1;
 constexpr int kTmaComputeWarpBase = 2;
-constexpr int kTmaComputeWarps = 2;
-constexpr int kTmaComputeThreads = kTmaComputeWarps * 32;  // 64
-constexpr int kTmaWgWarps = kTmaComputeWarpBase + kTmaComputeWarps;  // 4
-constexpr int kTmaWgThreads = kTmaWgWarps * 32;  // 128
+constexpr bool kTmaWideComp =
+    (pace_rs_cfg::kTmaOpt >= 1) ||
+    ((pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1) && (pace_rs_cfg::kRdmaOpt >= 1));
+constexpr int kTmaComputeWarps = kTmaWideComp ? 4 : 2;
+constexpr int kTmaComputeThreads = kTmaComputeWarps * 32;  // 64 or 128
+constexpr int kTmaWgWarps = kTmaComputeWarpBase + kTmaComputeWarps;  // 4 or 6
+constexpr int kTmaWgThreads = kTmaWgWarps * 32;  // 128 or 192
 
 __device__ __forceinline__ void rs_tma_comp_sync(int comp_bar_id) {
     asm volatile("bar.sync %0, %1;" :: "r"(comp_bar_id), "n"(kTmaComputeThreads) : "memory");
@@ -729,19 +738,34 @@ pace_reduce_scatter_tma_ring(
         if constexpr (kUseHypernodeDirect) {
             constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
             constexpr size_t kPerSmNvlBytes = kWgStride * static_cast<size_t>(kNvlRing) * kSlotBytes;
-            constexpr int kDirectRing =
+            constexpr int kBaseDirectRing =
                 (kPerSmNvlBytes >= 2ULL * static_cast<size_t>(kNumLocalRanks) * static_cast<size_t>(kChunkBytes))
                     ? 2
                     : 1;
-            constexpr size_t kRawPeerSlotBytes =
-                kPerSmNvlBytes / (static_cast<size_t>(kDirectRing) * static_cast<size_t>(kNumLocalRanks));
+            constexpr size_t kBaseRawPeerSlotBytes =
+                kPerSmNvlBytes / (static_cast<size_t>(kBaseDirectRing) * static_cast<size_t>(kNumLocalRanks));
+            constexpr size_t kPeerSlotCapBytes =
+                (kTmaOpt == 0 || kNumLocalRanks > 8)
+                    ? kBaseRawPeerSlotBytes
+                    : ((kTmaOpt == 3 && kNumLocalRanks <= 4) ? 65536ULL : 131072ULL);
+            constexpr size_t kCappedRawPeerSlotBytes =
+                (kBaseRawPeerSlotBytes > kPeerSlotCapBytes) ? kPeerSlotCapBytes : kBaseRawPeerSlotBytes;
             constexpr size_t kPeerSlotBytes =
-                (kRawPeerSlotBytes >= static_cast<size_t>(kChunkBytes))
-                    ? ((kRawPeerSlotBytes / static_cast<size_t>(kChunkBytes)) * static_cast<size_t>(kChunkBytes))
-                    : ((kRawPeerSlotBytes / kWireUnitBytes) * kWireUnitBytes);
+                (kCappedRawPeerSlotBytes >= static_cast<size_t>(kChunkBytes))
+                    ? ((kCappedRawPeerSlotBytes / static_cast<size_t>(kChunkBytes)) * static_cast<size_t>(kChunkBytes))
+                    : ((kCappedRawPeerSlotBytes / kWireUnitBytes) * kWireUnitBytes);
+            constexpr size_t kMaxRingFromCap =
+                (kPeerSlotBytes > 0)
+                    ? (kPerSmNvlBytes / (static_cast<size_t>(kNumLocalRanks) * kPeerSlotBytes))
+                    : 1ULL;
+            constexpr int kDirectRing =
+                (kTmaOpt == 0)
+                    ? kBaseDirectRing
+                    : static_cast<int>(kMaxRingFromCap > 8ULL ? 8ULL : (kMaxRingFromCap < 1ULL ? 1ULL : kMaxRingFromCap));
             static_assert(!(kNumNodes == 1 && kNumLocalRanks > 1 && kUseHypernodeDirect) ||
-                              kPeerSlotBytes >= kWireUnitBytes,
-                          "Direct-Push per-peer slot must hold >= 1 unit");
+                              (kPeerSlotBytes >= kWireUnitBytes &&
+                               static_cast<size_t>(kDirectRing) * static_cast<size_t>(kNumLocalRanks) * kPeerSlotBytes <= kPerSmNvlBytes),
+                          "Direct-Push per-peer slot must hold >= 1 unit and fit in kPerSmNvlBytes");
             static_assert(!(kNumNodes == 1 && kNumLocalRanks > 1 && kUseHypernodeDirect) ||
                               kChunkBytes <= 16384,
                           "Direct-Push register accumulator assumes kChunkBytes <= 16384");
@@ -798,7 +822,16 @@ pace_reduce_scatter_tma_ring(
             }
             __syncthreads();
 
-            const size_t hd_seg_batch = ceil_div<size_t>(sm_units, kPeerSlotUnits);
+            size_t eff_peer_slot_units = kPeerSlotUnits;
+            if constexpr (kTmaOpt == 1 && kNumLocalRanks <= 4 && kPeerSlotBytes > 65536ULL) {
+                if (sm_units * kWireUnitBytes <= 524288ULL) {
+                    const size_t sub64 = align_up<size_t>(ceil_div<size_t>(65536ULL, kWireUnitBytes), kChunkUnits);
+                    if (sub64 < eff_peer_slot_units) {
+                        eff_peer_slot_units = sub64;
+                    }
+                }
+            }
+            const size_t hd_seg_batch = ceil_div<size_t>(sm_units, eff_peer_slot_units);
             const uint64_t gstart = __ldg(
                 rs_peer_direct_gstart_ptr<kNumLocalRanks>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id));
 
@@ -811,7 +844,11 @@ pace_reduce_scatter_tma_ring(
 
             auto hd_select_signal_batch = [&](size_t seg_cnt, uint32_t num_chunks) -> int {
                 if constexpr (kNumLocalRanks <= 4) {
-                    return (num_chunks <= 8 || seg_cnt > 1) ? kPeers : 1;
+                    if constexpr (kTmaOpt >= 1) {
+                        return 1;
+                    } else {
+                        return (num_chunks <= 8 || seg_cnt > 1) ? kPeers : 1;
+                    }
                 } else {
                     const int b = (num_chunks <= 4) ? 8 : 4;
                     return (b < kPeers) ? b : kPeers;
@@ -825,10 +862,10 @@ pace_reduce_scatter_tma_ring(
                 if (cta_lane == 0) {
                     uint32_t s_iter = 0;
                     for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
-                        const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                        const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                        const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                      ? (sm_u_end - seg_u_off)
-                                                     : kPeerSlotUnits;
+                                                     : eff_peer_slot_units;
                         const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
                         for (int p = 0; p < kPeers; ++p) {
                             const int dst_peer = (local_rank + 1 + ((p + sm_id) % kPeers)) % kNumLocalRanks;
@@ -856,10 +893,10 @@ pace_reduce_scatter_tma_ring(
                 for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
                     const uint64_t gslot = gstart + static_cast<uint64_t>(slot_idx);
                     const int ring_slot = static_cast<int>(gslot % static_cast<uint64_t>(kDirectRing));
-                    const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                    const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                    const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                  ? (sm_u_end - seg_u_off)
-                                                 : kPeerSlotUnits;
+                                                 : eff_peer_slot_units;
                     const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
                     const int batch_sz = hd_select_signal_batch(hd_seg_batch, num_chunks);
 
@@ -900,7 +937,7 @@ pace_reduce_scatter_tma_ring(
                                         mbarrier_wait_parity(&mbar_hd->send_full[stage], phase);
                                         const uint8_t* smem_slot =
                                             send_smem + static_cast<size_t>(stage) * static_cast<size_t>(kChunkBytes);
-                                        tma_store_1d<true>(smem_slot, dst_slot + c_u_off * kWireUnitBytes, wire_bytes, true);
+                                        tma_store_1d<true>(smem_slot, dst_slot + c_u_off * kWireUnitBytes, wire_bytes, (kTmaOpt == 0));
                                         tma_store_wait<static_cast<int>(kSendStoreWait)>();
                                         if (b_local >= kSendStoreWait) {
                                             const uint32_t done_stage =
@@ -948,7 +985,7 @@ pace_reduce_scatter_tma_ring(
                                     tma_store_fence();
                                     __syncwarp();
                                     if (cta_lane == 0) {
-                                        tma_store_1d<true>(smem_slot, dst_slot + c_u_off * kWireUnitBytes, wire_bytes, true);
+                                        tma_store_1d<true>(smem_slot, dst_slot + c_u_off * kWireUnitBytes, wire_bytes, (kTmaOpt == 0));
                                         tma_store_wait<static_cast<int>(kSendStoreWait)>();
                                         if (b_local >= kSendStoreWait) {
                                             const uint32_t done_stage =
@@ -986,6 +1023,19 @@ pace_reduce_scatter_tma_ring(
                         __syncwarp();
                     }
                 }
+                if constexpr (kTmaOpt >= 1) {
+                    if (cta_lane == 0 && hd_seg_batch > 0) {
+                        const uint64_t final_ack = gstart + static_cast<uint64_t>(hd_seg_batch);
+                        for (int p = 0; p < kPeers; ++p) {
+                            const int dst_peer = (local_rank + 1 + ((p + sm_id) % kPeers)) % kNumLocalRanks;
+                            const uint64_t* ack_ld = rs_peer_direct_ack_sig_ptr<kNumLocalRanks>(
+                                local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, dst_peer);
+                            rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                ack_ld, final_ack, rank, dst_peer, cuda_device_id, "hd_final_ack", p,
+                                devComm, local_rank, node_id, arrival_sig_base, round_n);
+                        }
+                    }
+                }
             } else if (cta_warp == 2) {
                 if (cta_lane == 0) {
                     uint32_t r_iter = 0;
@@ -1017,10 +1067,10 @@ pace_reduce_scatter_tma_ring(
                     for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
                         const uint64_t gslot = gstart + static_cast<uint64_t>(slot_idx);
                         const int ring_slot = static_cast<int>(gslot % static_cast<uint64_t>(kDirectRing));
-                        const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                        const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                        const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                      ? (sm_u_end - seg_u_off)
-                                                     : kPeerSlotUnits;
+                                                     : eff_peer_slot_units;
                         const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
 
                         const size_t c0_units = (seg_units < kChunkUnits) ? seg_units : kChunkUnits;
@@ -1073,10 +1123,10 @@ pace_reduce_scatter_tma_ring(
                     uint32_t out_iter = 0;
                     for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
                         const uint64_t gslot = gstart + static_cast<uint64_t>(slot_idx);
-                        const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                        const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                        const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                      ? (sm_u_end - seg_u_off)
-                                                     : kPeerSlotUnits;
+                                                     : eff_peer_slot_units;
                         const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
                         uint8_t* dst_out_seg = out_base + seg_u_off * kDstUnitBytes;
 
@@ -1130,15 +1180,19 @@ pace_reduce_scatter_tma_ring(
                     }
                 } else {
                     const int rcomp_tid = static_cast<int>(threadIdx.x) - 128;
+                    constexpr int kRCompThreads = kTmaWG * kTmaWgThreads - 128;
+                    constexpr int kVecsPerThread = 1024 / kRCompThreads;
+                    static_assert(kRCompThreads >= 32 && (1024 % kRCompThreads) == 0,
+                                  "Direct-Push kRCompThreads must divide 1024 vectors per 16 KB chunk");
                     constexpr int kRCompBarId = 3;
                     uint32_t in_iter = 0;
                     uint32_t out_iter = 0;
 
                     for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
-                        const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                        const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                        const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                      ? (sm_u_end - seg_u_off)
-                                                     : kPeerSlotUnits;
+                                                     : eff_peer_slot_units;
                         const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
 
                         for (uint32_t c = 0; c < num_chunks; ++c) {
@@ -1150,7 +1204,7 @@ pace_reduce_scatter_tma_ring(
 
                             if constexpr (kWireBF16) {
                                 const int n_vec8 = c_elems >> 3;
-                                float4 acc[16];
+                                float4 acc[2 * kVecsPerThread];
 
                                 {
                                     const uint32_t stage = in_iter % static_cast<uint32_t>(kRecvInStages);
@@ -1159,8 +1213,8 @@ pace_reduce_scatter_tma_ring(
                                     const auto* in_v = reinterpret_cast<const int4*>(
                                         recv_in_smem + static_cast<size_t>(stage) * static_cast<size_t>(kChunkBytes));
                                     #pragma unroll
-                                    for (int j = 0; j < 8; ++j) {
-                                        const int idx = rcomp_tid + j * 128;
+                                    for (int j = 0; j < kVecsPerThread; ++j) {
+                                        const int idx = rcomp_tid + j * kRCompThreads;
                                         if (idx < n_vec8) {
                                             float8 f = rs_bf16x8_to_f8(in_v[idx]);
                                             if constexpr (kMul) f = rs_f8_scale(f, extra_mul);
@@ -1168,7 +1222,7 @@ pace_reduce_scatter_tma_ring(
                                             acc[2 * j + 1] = f.high;
                                         }
                                     }
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_in_empty[stage]);
                                     ++in_iter;
                                 }
@@ -1180,8 +1234,8 @@ pace_reduce_scatter_tma_ring(
                                     const auto* peer_v = reinterpret_cast<const int4*>(
                                         recv_in_smem + static_cast<size_t>(stage) * static_cast<size_t>(kChunkBytes));
                                     #pragma unroll
-                                    for (int j = 0; j < 8; ++j) {
-                                        const int idx = rcomp_tid + j * 128;
+                                    for (int j = 0; j < kVecsPerThread; ++j) {
+                                        const int idx = rcomp_tid + j * kRCompThreads;
                                         if (idx < n_vec8) {
                                             const float8 f = rs_bf16x8_to_f8(peer_v[idx]);
                                             acc[2 * j].x += f.low.x;
@@ -1194,7 +1248,7 @@ pace_reduce_scatter_tma_ring(
                                             acc[2 * j + 1].w += f.high.w;
                                         }
                                     }
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_in_empty[stage]);
                                     ++in_iter;
                                 }
@@ -1206,8 +1260,8 @@ pace_reduce_scatter_tma_ring(
                                     auto* out_v = reinterpret_cast<int4*>(
                                         recv_out_smem + static_cast<size_t>(ostage) * static_cast<size_t>(kChunkBytes));
                                     #pragma unroll
-                                    for (int j = 0; j < 8; ++j) {
-                                        const int idx = rcomp_tid + j * 128;
+                                    for (int j = 0; j < kVecsPerThread; ++j) {
+                                        const int idx = rcomp_tid + j * kRCompThreads;
                                         if (idx < n_vec8) {
                                             float8 f;
                                             f.low = acc[2 * j];
@@ -1217,13 +1271,13 @@ pace_reduce_scatter_tma_ring(
                                         }
                                     }
                                     tma_store_fence();
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_out_full[ostage]);
                                     ++out_iter;
                                 }
                             } else {
                                 const int n_f4 = c_elems >> 2;
-                                float4 acc[8];
+                                float4 acc[kVecsPerThread];
 
                                 {
                                     const uint32_t stage = in_iter % static_cast<uint32_t>(kRecvInStages);
@@ -1234,8 +1288,8 @@ pace_reduce_scatter_tma_ring(
                                     if constexpr (kInIsBF16) {
                                         const auto* in_v = reinterpret_cast<const int2*>(smem_in);
                                         #pragma unroll
-                                        for (int j = 0; j < 8; ++j) {
-                                            const int idx = rcomp_tid + j * 128;
+                                        for (int j = 0; j < kVecsPerThread; ++j) {
+                                            const int idx = rcomp_tid + j * kRCompThreads;
                                             if (idx < n_f4) {
                                                 float4 f = rs_bf16x4_to_f4(in_v[idx]);
                                                 if constexpr (kMul) f = rs_f4_scale(f, extra_mul);
@@ -1245,8 +1299,8 @@ pace_reduce_scatter_tma_ring(
                                     } else {
                                         const auto* in_v = reinterpret_cast<const float4*>(smem_in);
                                         #pragma unroll
-                                        for (int j = 0; j < 8; ++j) {
-                                            const int idx = rcomp_tid + j * 128;
+                                        for (int j = 0; j < kVecsPerThread; ++j) {
+                                            const int idx = rcomp_tid + j * kRCompThreads;
                                             if (idx < n_f4) {
                                                 float4 f = in_v[idx];
                                                 if constexpr (kMul) f = rs_f4_scale(f, extra_mul);
@@ -1254,7 +1308,7 @@ pace_reduce_scatter_tma_ring(
                                             }
                                         }
                                     }
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_in_empty[stage]);
                                     ++in_iter;
                                 }
@@ -1266,8 +1320,8 @@ pace_reduce_scatter_tma_ring(
                                     const auto* peer_v = reinterpret_cast<const float4*>(
                                         recv_in_smem + static_cast<size_t>(stage) * static_cast<size_t>(kChunkBytes));
                                     #pragma unroll
-                                    for (int j = 0; j < 8; ++j) {
-                                        const int idx = rcomp_tid + j * 128;
+                                    for (int j = 0; j < kVecsPerThread; ++j) {
+                                        const int idx = rcomp_tid + j * kRCompThreads;
                                         if (idx < n_f4) {
                                             const float4 f = peer_v[idx];
                                             acc[j].x += f.x;
@@ -1276,7 +1330,7 @@ pace_reduce_scatter_tma_ring(
                                             acc[j].w += f.w;
                                         }
                                     }
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_in_empty[stage]);
                                     ++in_iter;
                                 }
@@ -1290,8 +1344,8 @@ pace_reduce_scatter_tma_ring(
                                     if constexpr (kOutIsBF16) {
                                         auto* out_v = reinterpret_cast<int2*>(smem_out);
                                         #pragma unroll
-                                        for (int j = 0; j < 8; ++j) {
-                                            const int idx = rcomp_tid + j * 128;
+                                        for (int j = 0; j < kVecsPerThread; ++j) {
+                                            const int idx = rcomp_tid + j * kRCompThreads;
                                             if (idx < n_f4) {
                                                 float4 f = acc[j];
                                                 if constexpr (kNeedFinalScale) f = rs_f4_scale(f, post_scale);
@@ -1301,8 +1355,8 @@ pace_reduce_scatter_tma_ring(
                                     } else {
                                         auto* out_v = reinterpret_cast<float4*>(smem_out);
                                         #pragma unroll
-                                        for (int j = 0; j < 8; ++j) {
-                                            const int idx = rcomp_tid + j * 128;
+                                        for (int j = 0; j < kVecsPerThread; ++j) {
+                                            const int idx = rcomp_tid + j * kRCompThreads;
                                             if (idx < n_f4) {
                                                 float4 f = acc[j];
                                                 if constexpr (kNeedFinalScale) f = rs_f4_scale(f, post_scale);
@@ -1311,7 +1365,7 @@ pace_reduce_scatter_tma_ring(
                                         }
                                     }
                                     tma_store_fence();
-                                    asm volatile("bar.sync %0, 128;" :: "r"(kRCompBarId) : "memory");
+                                    asm volatile("bar.sync %0, %1;" :: "r"(kRCompBarId), "n"(kRCompThreads) : "memory");
                                     if (rcomp_tid == 0) mbarrier_arrive(&mbar_hd->recv_out_full[ostage]);
                                     ++out_iter;
                                 }
@@ -1319,7 +1373,7 @@ pace_reduce_scatter_tma_ring(
                         }
                     }
                 }
-            } else {
+            } else if (cta_warp == 3) {
                 constexpr uint32_t kRecvOutWait = (kRecvOutStages >= 2) ? 1u : 0u;
                 constexpr size_t kDstUnitBytes = kUnitElems * kOutElemBytes;
                 uint32_t in_iter = 0;
@@ -1327,10 +1381,10 @@ pace_reduce_scatter_tma_ring(
 
                 for (size_t slot_idx = 0; slot_idx < hd_seg_batch; ++slot_idx) {
                     const uint64_t gslot = gstart + static_cast<uint64_t>(slot_idx);
-                    const size_t seg_u_off = sm_u_start + slot_idx * kPeerSlotUnits;
-                    const size_t seg_units = (sm_u_end - seg_u_off) < kPeerSlotUnits
+                    const size_t seg_u_off = sm_u_start + slot_idx * eff_peer_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_peer_slot_units
                                                  ? (sm_u_end - seg_u_off)
-                                                 : kPeerSlotUnits;
+                                                 : eff_peer_slot_units;
                     const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
                     uint8_t* dst_out_seg = out_base + seg_u_off * kDstUnitBytes;
 
@@ -1552,7 +1606,12 @@ pace_reduce_scatter_tma_ring(
             }
             return;
         } else {
-            const size_t eff_slot_units = kSlotUnits;
+            size_t eff_slot_units = kSlotUnits;
+            if constexpr (kTmaOpt >= 1) {
+                constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (4 * kTmaWG) : 4);
+                eff_slot_units = rs_tma_select_eff_slot_units(
+                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+            }
             const size_t mode2_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
 
             const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
@@ -1670,7 +1729,10 @@ pace_reduce_scatter_tma_ring(
         const uint32_t data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
         const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
 
-        constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 2);
+        constexpr size_t kTargetSegs =
+            (kRdmaOpt == 0)
+                ? static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 2)
+                : ((kRdmaOpt == 3) ? 8ULL : 4ULL);
         const size_t eff_slot_units = rs_tma_select_eff_slot_units(
             sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
         const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
@@ -1680,7 +1742,7 @@ pace_reduce_scatter_tma_ring(
                                       static_cast<size_t>(kTmaWG))
                                    : 0ULL;
 
-        rs_for_each_sn<kNumNodes, kRdmaRing>(
+        rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
             gstart, my_segs,
             [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
                 const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
@@ -1985,7 +2047,12 @@ pace_reduce_scatter_tma_ring(
                     gstart + static_cast<uint64_t>(my_segs));
             }
         } else {
-            const size_t eff_slot_units = kSlotUnits;
+            size_t eff_slot_units = kSlotUnits;
+            if constexpr (kTmaOpt >= 1) {
+                constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 4);
+                eff_slot_units = rs_tma_select_eff_slot_units(
+                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+            }
             const size_t mode4_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
             const size_t my_segs = (static_cast<size_t>(wg) < mode4_seg_batch)
                                        ? ((mode4_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kTmaWG) - 1) /

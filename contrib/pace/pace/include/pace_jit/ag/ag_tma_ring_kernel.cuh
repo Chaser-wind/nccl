@@ -10,6 +10,12 @@ constexpr bool kSingleTensor = true;
 #ifndef PACE_AG_HAS_HYPERNODE_DIRECT
 constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
 #endif
+#ifndef PACE_AG_DIRECT_SLOT_CAP
+#define PACE_AG_DIRECT_SLOT_CAP 0
+#endif
+#ifndef PACE_AG_DIRECT_OPT
+#define PACE_AG_DIRECT_OPT 1
+#endif
 
 // ==========================================================================
 // DeepJIT Multi-WG TMA 1D Ring & Hypernode Direct-Push AllGather Kernel
@@ -338,23 +344,34 @@ pace_ag_tma_ring_kernel(
     // Local-HBM Ack Polling, Multi-Word Bitset OOO Recv, Single-Read SMEM/L2)
     // ======================================================================
     if constexpr (kUseHypernodeDirect && kNumLocalRanks >= 2) {
+        constexpr size_t kDirectSlotCapBytes = static_cast<size_t>(PACE_AG_DIRECT_SLOT_CAP);
+        constexpr bool kDirectOpt = (PACE_AG_DIRECT_OPT != 0);
         constexpr size_t kNvlRecvArea = static_cast<size_t>(kNvlRing) * kSlotBytes;
         constexpr size_t kSub2 =
             (kNvlRecvArea / (2ull * static_cast<size_t>(kNumLocalRanks))) & ~size_t(31);
         constexpr size_t kSub1 =
             (kNvlRecvArea / static_cast<size_t>(kNumLocalRanks)) & ~size_t(31);
-        constexpr int kDirectRing = (kSub2 >= 16384ull) ? 2 : 1;
-        constexpr size_t kDirectSlotBytesRaw = (kDirectRing == 2) ? kSub2 : kSub1;
-        constexpr size_t kDirectSlotBytes =
-            (kDirectSlotBytesRaw < kSlotBytes) ? kDirectSlotBytesRaw : kSlotBytes;
+        constexpr size_t kDefaultDirectSlotRaw = (kSub2 >= 16384ull) ? kSub2 : kSub1;
+        constexpr size_t kDefaultDirectSlot =
+            (kDefaultDirectSlotRaw < kSlotBytes) ? kDefaultDirectSlotRaw : kSlotBytes;
+        constexpr bool kApplyDirectCap =
+            (kDirectSlotCapBytes >= 16384ull) && (kDirectSlotCapBytes < kDefaultDirectSlot);
+        constexpr size_t kDirectSlotBytes = kApplyDirectCap
+            ? (kDirectSlotCapBytes & ~size_t(31))
+            : kDefaultDirectSlot;
+        constexpr int kDirectRing = kApplyDirectCap
+            ? static_cast<int>(kNvlRecvArea / (static_cast<size_t>(kNumLocalRanks) * kDirectSlotBytes))
+            : ((kSub2 >= 16384ull) ? 2 : 1);
         static_assert(kDirectSlotBytes >= 16 && (kDirectSlotBytes % 16) == 0
                       && kDirectSlotBytes <= kSlotBytes,
                       "kDirectSlotBytes must be 16B aligned and <= kSlotBytes");
-        static_assert(static_cast<size_t>(kDirectRing) * static_cast<size_t>(kNumLocalRanks)
+        static_assert(kDirectRing >= 1 && static_cast<size_t>(kDirectRing) * static_cast<size_t>(kNumLocalRanks)
                       * kDirectSlotBytes <= kNvlRecvArea,
                       "Direct-Push per-peer slots exceed nvl_recv area");
 
         constexpr uint64_t kDirectSlotF4 = static_cast<uint64_t>(kDirectSlotBytes / sizeof(int4));
+        const uint64_t direct_slot_f4 =
+            (eff_slot_f4 > 0ull && eff_slot_f4 <= kDirectSlotF4) ? eff_slot_f4 : kDirectSlotF4;
         constexpr int kMaxDirectBatch = 8;
         constexpr int kNlrWords = (kNumLocalRanks + 63) / 64;
 
@@ -367,14 +384,14 @@ pace_ag_tma_ring_kernel(
         const uint32_t r_data_sig_0 = rdma_data_sig_idx(sm_id, 0u);
         const uint32_t r_ack_sig_0 = rdma_ack_sig_idx(sm_id, 0u);
 
-        const uint64_t total_direct_slots = ceil_div<uint64_t>(per_sm_f4_max, kDirectSlotF4);
-        const uint64_t unrolled_direct = my_work_f4 / kDirectSlotF4;
-        const uint64_t tail_direct = my_work_f4 - unrolled_direct * kDirectSlotF4;
+        const uint64_t total_direct_slots = ceil_div<uint64_t>(per_sm_f4_max, direct_slot_f4);
+        const uint64_t unrolled_direct = my_work_f4 / direct_slot_f4;
+        const uint64_t tail_direct = my_work_f4 - unrolled_direct * direct_slot_f4;
 
         auto get_direct_slot = [&](uint64_t s, uint64_t& byte_off_base, size_t& bytes_local) {
             const uint64_t slot_f4_local =
-                (s < unrolled_direct) ? kDirectSlotF4 : ((s == unrolled_direct) ? tail_direct : 0ull);
-            byte_off_base = (smf4start + s * kDirectSlotF4) * sizeof(int4);
+                (s < unrolled_direct) ? direct_slot_f4 : ((s == unrolled_direct) ? tail_direct : 0ull);
+            byte_off_base = (smf4start + s * direct_slot_f4) * sizeof(int4);
             bytes_local = static_cast<size_t>(slot_f4_local) * sizeof(int4);
         };
 
@@ -417,7 +434,9 @@ pace_ag_tma_ring_kernel(
 
                         const uint32_t num_chunks = static_cast<uint32_t>(
                             ceil_div<size_t>(bytes_local, kChunkBytes));
-                        const bool smem_resident = (num_chunks <= static_cast<uint32_t>(kStages));
+                        const int batch_sz = select_direct_batch(bytes_local);
+                        const bool smem_resident = (num_chunks <= static_cast<uint32_t>(kStages))
+                            && (!kDirectOpt || (kNumLocalRanks - 1 > batch_sz));
                         if (smem_resident) {
                             for (uint32_t c = 0; c < num_chunks; ++c) {
                                 const size_t off = static_cast<size_t>(c) * kChunkBytes;
@@ -434,7 +453,6 @@ pace_ag_tma_ring_kernel(
                                 }
                             }
                         } else {
-                            const int batch_sz = select_direct_batch(bytes_local);
                             for (int k0 = 0; k0 < kNumLocalRanks - 1; k0 += batch_sz) {
                                 const bool is_last_batch = (k0 + batch_sz >= kNumLocalRanks - 1);
                                 for (uint32_t c = 0; c < num_chunks; ++c) {
@@ -540,8 +558,9 @@ pace_ag_tma_ring_kernel(
 
                     const uint32_t num_chunks = static_cast<uint32_t>(
                         ceil_div<size_t>(bytes_local, kChunkBytes));
-                    const bool smem_resident = (num_chunks <= static_cast<uint32_t>(kStages));
                     const int batch_sz = select_direct_batch(bytes_local);
+                    const bool smem_resident = (num_chunks <= static_cast<uint32_t>(kStages))
+                        && (!kDirectOpt || (kNumLocalRanks - 1 > batch_sz));
                     const uint32_t slot_base_iter = store_iter;
                     uint8_t* local_equiv_slot = direct_nvl_slot(m, local_rank);
 
@@ -580,29 +599,58 @@ pace_ag_tma_ring_kernel(
                                     const int bytes = static_cast<int>(
                                         ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
 
-                                    if (is_first_batch) {
-                                        tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
-                                        if constexpr (!kSingleNode) {
-                                            if (do_rdma_stage) {
-                                                tma_store_1d<false>(
-                                                    smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                    if constexpr (kDirectOpt) {
+                                        for (int b = 0; b < batch_len; ++b) {
+                                            tma_store_1d<false>(
+                                                smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        }
+                                        if (is_first_batch) {
+                                            if constexpr (!kSingleNode) {
+                                                if (do_rdma_stage) {
+                                                    tma_store_1d<false>(
+                                                        smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                                }
+                                            }
+                                            tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
+                                        }
+                                    } else {
+                                        if (is_first_batch) {
+                                            tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
+                                            if constexpr (!kSingleNode) {
+                                                if (do_rdma_stage) {
+                                                    tma_store_1d<false>(
+                                                        smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                                }
                                             }
                                         }
-                                    }
-                                    for (int b = 0; b < batch_len; ++b) {
-                                        tma_store_1d<false>(
-                                            smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        for (int b = 0; b < batch_len; ++b) {
+                                            tma_store_1d<false>(
+                                                smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        }
                                     }
                                     tma_commit_group();
                                 }
-                                tma_store_wait_complete<0>();
-                                if (is_last_batch) {
-                                    for (uint32_t c = 0; c < num_chunks; ++c) {
-                                        const uint32_t done_stage =
-                                            (slot_base_iter + c) % static_cast<uint32_t>(kStages);
-                                        mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                if constexpr (kDirectOpt) {
+                                    if (is_last_batch) {
+                                        tma_store_wait<0>();
+                                        for (uint32_t c = 0; c < num_chunks; ++c) {
+                                            const uint32_t done_stage =
+                                                (slot_base_iter + c) % static_cast<uint32_t>(kStages);
+                                            mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                        }
+                                        store_iter = slot_base_iter + num_chunks;
                                     }
-                                    store_iter = slot_base_iter + num_chunks;
+                                    tma_store_wait_complete<0>();
+                                } else {
+                                    tma_store_wait_complete<0>();
+                                    if (is_last_batch) {
+                                        for (uint32_t c = 0; c < num_chunks; ++c) {
+                                            const uint32_t done_stage =
+                                                (slot_base_iter + c) % static_cast<uint32_t>(kStages);
+                                            mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                        }
+                                        store_iter = slot_base_iter + num_chunks;
+                                    }
                                 }
                             } else {
                                 for (uint32_t c = 0; c < num_chunks; ++c) {
@@ -616,18 +664,34 @@ pace_ag_tma_ring_kernel(
                                     const int bytes = static_cast<int>(
                                         ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
 
-                                    if (is_first_batch) {
-                                        tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
-                                        if constexpr (!kSingleNode) {
-                                            if (do_rdma_stage) {
-                                                tma_store_1d<false>(
-                                                    smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                    if constexpr (kDirectOpt) {
+                                        for (int b = 0; b < batch_len; ++b) {
+                                            tma_store_1d<false>(
+                                                smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        }
+                                        if (is_first_batch) {
+                                            if constexpr (!kSingleNode) {
+                                                if (do_rdma_stage) {
+                                                    tma_store_1d<false>(
+                                                        smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                                }
+                                            }
+                                            tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
+                                        }
+                                    } else {
+                                        if (is_first_batch) {
+                                            tma_store_output_chunk(smem_slot, my_src_rank, byte_off_base + off, bytes);
+                                            if constexpr (!kSingleNode) {
+                                                if (do_rdma_stage) {
+                                                    tma_store_1d<false>(
+                                                        smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
+                                                }
                                             }
                                         }
-                                    }
-                                    for (int b = 0; b < batch_len; ++b) {
-                                        tma_store_1d<false>(
-                                            smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        for (int b = 0; b < batch_len; ++b) {
+                                            tma_store_1d<false>(
+                                                smem_slot, dst_nvl_ptrs[b] + off, bytes, /*evict_first=*/true);
+                                        }
                                     }
                                     tma_commit_group();
 
@@ -640,13 +704,25 @@ pace_ag_tma_ring_kernel(
                                     }
                                     ++store_iter;
                                 }
-                                tma_store_wait_complete<0>();
-                                const uint32_t tail =
-                                    ag_min<uint32_t>(num_chunks, static_cast<uint32_t>(kStoreDepth));
-                                for (uint32_t t = 0; t < tail; ++t) {
-                                    const uint32_t done_stage =
-                                        (store_iter - tail + t) % static_cast<uint32_t>(kStages);
-                                    mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                if constexpr (kDirectOpt) {
+                                    tma_store_wait<0>();
+                                    const uint32_t tail =
+                                        ag_min<uint32_t>(num_chunks, static_cast<uint32_t>(kStoreDepth));
+                                    for (uint32_t t = 0; t < tail; ++t) {
+                                        const uint32_t done_stage =
+                                            (store_iter - tail + t) % static_cast<uint32_t>(kStages);
+                                        mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                    }
+                                    tma_store_wait_complete<0>();
+                                } else {
+                                    tma_store_wait_complete<0>();
+                                    const uint32_t tail =
+                                        ag_min<uint32_t>(num_chunks, static_cast<uint32_t>(kStoreDepth));
+                                    for (uint32_t t = 0; t < tail; ++t) {
+                                        const uint32_t done_stage =
+                                            (store_iter - tail + t) % static_cast<uint32_t>(kStages);
+                                        mbarrier_arrive(&s_meta[0].empty[done_stage]);
+                                    }
                                 }
                             }
 
@@ -1116,15 +1192,15 @@ pace_ag_tma_ring_kernel(
                             const int bytes = static_cast<int>(
                                 ag_min<size_t>(static_cast<size_t>(kChunkBytes), bytes_local - off));
 
-                            tma_store_output_chunk(smem_slot, src_rank, byte_off_base + off, bytes);
-                            if (will_nvl_fwd) {
-                                tma_store_1d<false>(smem_slot, nvl_fwd_base + off, bytes, /*evict_first=*/true);
-                            }
                             if constexpr (!kSingleNode) {
                                 if (do_rdma_stage) {
                                     tma_store_1d<false>(smem_slot, rdma_send_base + off, bytes, /*evict_first=*/true);
                                 }
                             }
+                            if (will_nvl_fwd) {
+                                tma_store_1d<false>(smem_slot, nvl_fwd_base + off, bytes, /*evict_first=*/true);
+                            }
+                            tma_store_output_chunk(smem_slot, src_rank, byte_off_base + off, bytes);
                             tma_commit_group();
 
                             if (c >= static_cast<uint32_t>(kStoreDepth)) {

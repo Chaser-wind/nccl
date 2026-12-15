@@ -63,9 +63,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
 
         if (eff_num_sms > 0) {
             if (num_nodes == 1 && comm.topo.nvl_local_ranks > comm.topo.num_local_ranks && eff_num_sms <= 32) {
-                // MNNVL hypernode (e.g. 4x4 NVL16): Python only saw num_local_ranks != num_ranks
-                // and picked multinode (unroll=16, rdma_ring=4, sms=16) instead of single-node
-                // Blackwell hypernode (unroll=32, sms=32).
+                // MNNVL hypernode (e.g. 4x4 NVL16): ensure 32 SMs and unroll=32 on Blackwell hypernode.
                 const int mnnvl_sms = parse_env_int("PACE_SG_MNNVL_SMS", -1);
                 if (mnnvl_sms > 0) {
                     eff_num_sms = mnnvl_sms;
@@ -79,8 +77,8 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                     eff_unroll = 32;
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
-                // Hierarchical NVLink + IB (e.g. 2x4 IB): u=8 (512 KiB/put) + R=8 avoids partial-slot
-                // splits at 16M, doubles pipeline depth at 64M, and hides credit RTT at 256M.
+                // Hierarchical NVLink + IB (e.g. 2x4 IB): allocate ring R=8 and enough slot capacity
+                // for adaptive per-size unroll (u=8 for <=64M, u=16/24 via PACE_SG_IB_LARGE_UNROLL for >64M).
                 const int ib_ring = parse_env_int("PACE_SG_IB_RING", -1);
                 if (ib_ring > 0) {
                     eff_rdma_ring = ib_ring;
@@ -90,11 +88,16 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 const int ib_u = parse_env_int("PACE_SG_IB_UNROLL", -1);
                 if (ib_u > 0) {
                     eff_unroll = ib_u;
-                } else if (ib_u < 0 && tma_opt != 0 && eff_unroll == 16 && comm.topo.num_ranks <= 32) {
-                    eff_unroll = 8;
+                } else if (ib_u < 0 && tma_opt != 0 && comm.topo.num_ranks <= 32) {
+                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 16);
+                    const int target_alloc_u = (ib_large_u > 0) ? std::max<int>(8, ib_large_u) : 8;
+                    if (eff_unroll == 16 || eff_unroll == 32) {
+                        eff_unroll = target_alloc_u;
+                    }
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks == 1) {
-                // Pure RDMA (p2p_domain_size=1): allow A/B testing SM budget (e.g. 8 vs 16) & unroll.
+                // Pure RDMA (p2p_domain_size=1): allow A/B testing SM budget (e.g. 16/24/32) & unroll,
+                // and size buffer for adaptive RDMA unroll (u=8 @ 16M, u=16 @ 64M, u=32 @ 256M).
                 const int rdma_sms = parse_env_int("PACE_SG_RDMA_SMS", 0);
                 if (rdma_sms > 0) {
                     eff_num_sms = rdma_sms;
@@ -102,6 +105,14 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 const int rdma_u = parse_env_int("PACE_SG_RDMA_UNROLL", 0);
                 if (rdma_u > 0) {
                     eff_unroll = rdma_u;
+                } else if (tma_opt != 0 && comm.topo.num_ranks <= 32 && eff_num_sms <= 32) {
+                    const int rdma_adaptive = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
+                    if (rdma_adaptive != 0) {
+                        const int rdma_large_u = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
+                        if (rdma_large_u > eff_unroll) {
+                            eff_unroll = rdma_large_u;
+                        }
+                    }
                 }
                 const int rdma_ring_ov = parse_env_int("PACE_SG_RDMA_RING", 0);
                 if (rdma_ring_ov > 0) {
@@ -140,8 +151,17 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                        comm.topo.rank, comm.topo.nvl_local_ranks);
             }
         }
-        comm.transport.gin_sigs = num_nodes * 2 * std::max(1, eff_num_sms);
-        comm.transport.gin_qps = std::max(GIN_QPS, eff_num_sms);
+        comm.transport.gin_sigs = num_nodes * 2 * std::max<int>(1, eff_num_sms);
+        const bool want_split_ctx =
+            (num_nodes > 1 && eff_num_sms > 0 &&
+             parse_env_int("PACE_SG_GIN_SPLIT_CTX", tma_opt ? 1 : 0) != 0);
+        if (want_split_ctx) {
+            comm.transport.gin_allow_shared_ctx = true;
+            comm.transport.gin_qps = static_cast<uint32_t>(std::max<int>(GIN_QPS, 2 * eff_num_sms));
+        } else {
+            comm.transport.gin_allow_shared_ctx = (eff_num_sms > 16);
+            comm.transport.gin_qps = static_cast<uint32_t>(std::max<int>(GIN_QPS, eff_num_sms));
+        }
 
         const size_t nlr = static_cast<size_t>(comm.topo.nvl_local_ranks);
         const size_t nn = static_cast<size_t>(num_nodes);

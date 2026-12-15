@@ -31,19 +31,25 @@ ALL_PACE_SG_ENV_KEYS = (
     "PACE_SG_TMA_CHUNK_KB",
     "PACE_SG_TMA_PIPE_SIG",
     "PACE_SG_GIN_OPT",
+    "PACE_SG_GIN_SPLIT_CTX",
     "PACE_SG_DEFER_SELF",
     "PACE_SG_RDMA_SUBSLOT_KB",
     "PACE_SG_RDMA_ACK_COALESCE",
+    "PACE_SG_RDMA_FAST_FLUSH",
     "PACE_SG_RDMA_PEER_SHARD",
     "PACE_SG_RDMA_SHARD_SLOT_KB",
+    "PACE_SG_RDMA_ADAPTIVE_UNROLL",
+    "PACE_SG_RDMA_LARGE_UNROLL",
     "PACE_SG_L2_HOT",
     "PACE_SG_L2_STAGE_KEEP",
     "PACE_SG_XOR_ORDER",
     "PACE_SG_SIGNAL_BATCH",
     "PACE_SG_MNNVL_SMS",
     "PACE_SG_MNNVL_UNROLL",
+    "PACE_SG_MNNVL_WORK_UNROLL",
     "PACE_SG_IB_RING",
     "PACE_SG_IB_UNROLL",
+    "PACE_SG_IB_LARGE_UNROLL",
     "PACE_SG_RDMA_SMS",
     "PACE_SG_RDMA_UNROLL",
     "PACE_SG_RDMA_RING",
@@ -224,195 +230,240 @@ def _verify_strided_and_multitensor(
 
 
 def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List[dict]:
-    """Return list of Wave 2 candidate specs: {name, num_sms, p2p, env, auto_default?}."""
+    """Return list of Wave 3 candidate specs: {name, num_sms, p2p, env, auto_default?}."""
     if topo == "nvl16":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
             {
-                "name": "w2_sb1",
+                "name": "w2_sb4_ref",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_SIGNAL_BATCH": "1",
-                    "PACE_SG_L2_HOT": "0",
-                    "PACE_SG_XOR_ORDER": "0",
-                },
-            },
-            {
-                "name": "w2_sb2",
-                "num_sms": 32,
-                "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_SIGNAL_BATCH": "2",
-                    "PACE_SG_L2_HOT": "0",
-                    "PACE_SG_XOR_ORDER": "0",
-                },
-            },
-            {
-                "name": "w2_sb4",
-                "num_sms": 32,
-                "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_TMA_CHUNK_KB": "16",
                     "PACE_SG_SIGNAL_BATCH": "4",
+                    "PACE_SG_DEFER_SELF": "0",
                     "PACE_SG_L2_HOT": "0",
                     "PACE_SG_XOR_ORDER": "0",
                 },
             },
             {
-                "name": "w2_l2_hot",
+                "name": "w3_chunk16",
                 "num_sms": 32,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "1", "PACE_SG_XOR_ORDER": "0"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_TMA_CHUNK_KB": "16"},
             },
             {
-                "name": "w2_xor_order",
+                "name": "w3_sb3",
                 "num_sms": 32,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "0", "PACE_SG_XOR_ORDER": "1"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_SIGNAL_BATCH": "3"},
             },
             {
-                "name": "w2_auto_sb1",
+                "name": "w3_sb4_noxor",
                 "num_sms": 32,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_SIGNAL_BATCH": "1"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_XOR_ORDER": "0"},
             },
-            {"name": "w2_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {
+                "name": "w3_ds0",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "0"},
+            },
+            {
+                "name": "w3_ds2",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "2"},
+            },
+            {
+                "name": "w3_l2_off",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "0"},
+            },
+            {
+                "name": "w3_u48",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_MNNVL_UNROLL": "48"},
+            },
+            {
+                "name": "w3_u64",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_MNNVL_UNROLL": "64"},
+            },
+            {
+                "name": "w3_wu8",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_MNNVL_WORK_UNROLL": "8"},
+            },
+            {
+                "name": "w3_wu16",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_MNNVL_WORK_UNROLL": "16"},
+            },
+            {"name": "w3_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     if topo == "nvl4":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
             {
-                "name": "w2_l2_hot",
+                "name": "w3_chunk16",
                 "num_sms": 32,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "1", "PACE_SG_XOR_ORDER": "0"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_TMA_CHUNK_KB": "16"},
             },
             {
-                "name": "w2_xor_order",
+                "name": "w3_ds0",
                 "num_sms": 32,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "0", "PACE_SG_XOR_ORDER": "1"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "0"},
             },
-            {"name": "w2_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w3_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     if topo == "ib2x4":
         return [
             {"name": "baseline_16sm", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
             {
-                "name": "w2_u8_r8_gin_thr",
+                "name": "w2_16sm_ref",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_TMA_CHUNK_KB": "16",
+                    "PACE_SG_GIN_SPLIT_CTX": "0",
                     "PACE_SG_IB_UNROLL": "8",
                     "PACE_SG_IB_RING": "8",
                     "PACE_SG_GIN_OPT": "2",
-                    "PACE_SG_L2_HOT": "0",
-                    "PACE_SG_XOR_ORDER": "0",
                 },
             },
             {
-                "name": "w2_u12_r8_gin_thr",
+                "name": "w3_nosplit",
                 "num_sms": 16,
                 "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_IB_UNROLL": "12",
-                    "PACE_SG_IB_RING": "8",
-                    "PACE_SG_GIN_OPT": "2",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_GIN_SPLIT_CTX": "0"},
             },
             {
-                "name": "w2_u16_r8_gin_thr",
+                "name": "w3_chunk16",
                 "num_sms": 16,
                 "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_IB_UNROLL": "16",
-                    "PACE_SG_IB_RING": "8",
-                    "PACE_SG_GIN_OPT": "2",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_TMA_CHUNK_KB": "16"},
             },
             {
-                "name": "w2_auto_no_l2",
+                "name": "w3_lu24",
                 "num_sms": 16,
                 "p2p": 0,
-                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_L2_HOT": "0"},
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_IB_LARGE_UNROLL": "24"},
             },
-            {"name": "w2_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {
+                "name": "w3_lu32",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_IB_LARGE_UNROLL": "32"},
+            },
+            {
+                "name": "w3_u8_fixed",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_IB_UNROLL": "8"},
+            },
+            {
+                "name": "w3_u16_fixed",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_IB_UNROLL": "16"},
+            },
+            {
+                "name": "w3_ds0",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "0"},
+            },
+            {"name": "w3_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     if topo == "rdma2x4":
         return [
             {"name": "baseline_16sm", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "0"}},
             {
-                "name": "w2_16sm_gin_thr",
+                "name": "w2_16sm_ref",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_TMA_CHUNK_KB": "16",
                     "PACE_SG_GIN_OPT": "2",
+                    "PACE_SG_GIN_SPLIT_CTX": "0",
                     "PACE_SG_RDMA_PEER_SHARD": "0",
-                },
-            },
-            {
-                "name": "w2_ps_u16_s512",
-                "num_sms": 16,
-                "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_PEER_SHARD": "1",
                     "PACE_SG_RDMA_UNROLL": "16",
-                    "PACE_SG_RDMA_SHARD_SLOT_KB": "512",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "64",
                 },
             },
             {
-                "name": "w2_ps_u16_s1024",
+                "name": "w3_nosplit",
                 "num_sms": 16,
                 "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_PEER_SHARD": "1",
-                    "PACE_SG_RDMA_UNROLL": "16",
-                    "PACE_SG_RDMA_SHARD_SLOT_KB": "1024",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_GIN_SPLIT_CTX": "0"},
             },
             {
-                "name": "w2_ps_u32",
+                "name": "w3_chunk16",
                 "num_sms": 16,
                 "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_PEER_SHARD": "1",
-                    "PACE_SG_RDMA_UNROLL": "32",
-                    "PACE_SG_RDMA_SHARD_SLOT_KB": "512",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_TMA_CHUNK_KB": "16"},
             },
             {
-                "name": "w2_ps_u64",
+                "name": "w3_lu16",
                 "num_sms": 16,
                 "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_PEER_SHARD": "1",
-                    "PACE_SG_RDMA_UNROLL": "64",
-                    "PACE_SG_RDMA_SHARD_SLOT_KB": "1024",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_RDMA_LARGE_UNROLL": "16"},
             },
             {
-                "name": "w2_ps_8sm",
-                "num_sms": 8,
+                "name": "w3_u16_fixed",
+                "num_sms": 16,
                 "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_PEER_SHARD": "1",
-                    "PACE_SG_RDMA_UNROLL": "16",
-                    "PACE_SG_RDMA_SHARD_SLOT_KB": "512",
-                },
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_RDMA_UNROLL": "16"},
             },
-            {"name": "w2_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {
+                "name": "w3_u32_fixed",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_RDMA_UNROLL": "32"},
+            },
+            {
+                "name": "w3_exit_flush",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_RDMA_FAST_FLUSH": "0"},
+            },
+            {
+                "name": "w3_ds0",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "0"},
+            },
+            {
+                "name": "w3_ds2",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1", "PACE_SG_DEFER_SELF": "2"},
+            },
+            {
+                "name": "w3_24sm",
+                "num_sms": 24,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1"},
+            },
+            {
+                "name": "w3_32sm",
+                "num_sms": 32,
+                "p2p": 1,
+                "env": {"PACE_SG_TMA_OPT": "1"},
+            },
+            {"name": "w3_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     raise ValueError(f"Unsupported topo: {topo!r} (expected one of nvl16, nvl4, ib2x4, rdma2x4)")
 
@@ -520,7 +571,7 @@ def main() -> None:
             if spec.get("auto_default", False):
                 cfg_nlr = 1 if p2p == 1 else local_world_size
                 rec_cfg = SGComm.get_recommended_config(cfg_nlr, world_size)
-                if args.topo in ("ib2x4", "rdma2x4", "nvl4"):
+                if args.topo in ("nvl16", "ib2x4", "rdma2x4", "nvl4"):
                     assert rec_cfg.num_sms == num_sms, (
                         f"SG default sms={rec_cfg.num_sms} != {num_sms} for topo={args.topo}"
                     )
@@ -543,13 +594,15 @@ def main() -> None:
                 _verify_strided_and_multitensor(comm, group, rank, world_size)
                 for mb in args.sizes:
                     d = bench_data[mb]
-                    # 1. Contiguous s0g1
+                    # 1. Contiguous s0g1 (10x consecutive strict torch.equal stress check)
                     out_s0g1 = torch.empty_like(d["ref_s0g1"])
-                    comm.scatter_gather([d["x_s0g1"]], 0, 1, out=[out_s0g1])
-                    torch.cuda.synchronize()
-                    assert torch.equal(out_s0g1, d["ref_s0g1"]), (
-                        f"[rank {rank}] {name} {mb}MiB s0g1 mismatch!"
-                    )
+                    for rep in range(10):
+                        out_s0g1.zero_()
+                        comm.scatter_gather([d["x_s0g1"]], 0, 1, out=[out_s0g1])
+                        torch.cuda.synchronize()
+                        assert torch.equal(out_s0g1, d["ref_s0g1"]), (
+                            f"[rank {rank}] {name} {mb}MiB s0g1 mismatch at rep={rep}!"
+                        )
                     ms_s0g1 = _bench_ms(
                         lambda c=comm, x=d["x_s0g1"], o=out_s0g1: c.scatter_gather([x], 0, 1, out=[o]),
                         group,
@@ -559,13 +612,15 @@ def main() -> None:
                     bw_s0g1 = _algbw_gbps(d["bytes_s0g1"], ms_s0g1)
                     pct_s0g1 = 100.0 * bw_s0g1 / d["nccl_s0g1_gbps"]
 
-                    # 2. Ulysses-CP strided_H s1g0
+                    # 2. Ulysses-CP strided_H s1g0 (10x consecutive strict torch.equal stress check)
                     out_s1g0 = torch.empty_like(d["ref_s1g0"])
-                    comm.scatter_gather([d["x_s1g0"]], 1, 0, out=[out_s1g0])
-                    torch.cuda.synchronize()
-                    assert torch.equal(out_s1g0, d["ref_s1g0"]), (
-                        f"[rank {rank}] {name} {mb}MiB strided_H s1g0 mismatch!"
-                    )
+                    for rep in range(10):
+                        out_s1g0.zero_()
+                        comm.scatter_gather([d["x_s1g0"]], 1, 0, out=[out_s1g0])
+                        torch.cuda.synchronize()
+                        assert torch.equal(out_s1g0, d["ref_s1g0"]), (
+                            f"[rank {rank}] {name} {mb}MiB strided_H s1g0 mismatch at rep={rep}!"
+                        )
                     ms_s1g0 = _bench_ms(
                         lambda c=comm, x=d["x_s1g0"], o=out_s1g0: c.scatter_gather([x], 1, 0, out=[o]),
                         group,

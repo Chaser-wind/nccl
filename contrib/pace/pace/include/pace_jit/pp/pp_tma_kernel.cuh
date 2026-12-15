@@ -74,7 +74,7 @@ __device__ __forceinline__ PPTmaStoreTask tma_queue_pop(
 
 template <int kStages, int kChunkBytes, bool kIsRecv, bool kUseGinInter, bool kHasOtherDir,
           bool kGinSplitCtx = false, int kGinSharingMode = 0, bool kGinAsyncFlush = false,
-          bool kGinPeerRing = false, bool kL2HotStaging = false>
+          bool kGinPeerRing = false, bool kL2HotStaging = false, bool kGinExitFlush = false>
 __device__ __forceinline__ void run_tma_store_loop(
     PPTmaTaskQueue& q,
     pace_jit::TmaRingMeta<kStages>& meta,
@@ -83,7 +83,7 @@ __device__ __forceinline__ void run_tma_store_loop(
     int sm_id,
     int* s_gin_lock)
 {
-    constexpr int kStoreDepth = (kStages >= 4) ? ((kStages - 1 < 4) ? (kStages - 1) : 4) : 1;
+    constexpr int kStoreDepth = (kStages >= 3) ? ((kStages - 1 < 4) ? (kStages - 1) : 4) : 1;
     constexpr bool kNeedGinLock = kHasOtherDir && !kGinSplitCtx && (kGinSharingMode != 1);
     const int gin_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
         ? (kIsRecv
@@ -197,7 +197,10 @@ __device__ __forceinline__ void run_tma_store_loop(
         }
     }
     if constexpr (!kIsRecv && kUseGinInter && kGinPeerRing && !kGinAsyncFlush) {
-        if (gin_unflushed > 0u) {
+        const bool need_exit_flush =
+            kGinExitFlush ||
+            (params.num_inter_peers * params.inter_ring > params.send_ring_depth);
+        if (need_exit_flush && gin_unflushed > 0u) {
             ncclGin gin{params.dev_comm, gin_ctx,
                         pp_gin_sharing_mode_enum<kGinSharingMode>()};
             if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
@@ -307,7 +310,7 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                 if (elect_one_sync()) {
                     run_tma_store_loop<kStages, kChunkBytes, false, kUseGinInter, kHasRecv,
                                        kGinSplitCtx, kGinSharingMode, kGinAsyncFlush,
-                                       kGinPeerRing, kL2HotStaging>(
+                                       kGinPeerRing, kL2HotStaging, kGinExitFlush>(
                         s_q[kSendDir], s_meta[kSendDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }
@@ -357,7 +360,7 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                 if (elect_one_sync()) {
                     run_tma_store_loop<kStages, kChunkBytes, true, kUseGinInter, kHasSend,
                                        kGinSplitCtx, kGinSharingMode, kGinAsyncFlush,
-                                       kGinPeerRing, kL2HotStaging>(
+                                       kGinPeerRing, kL2HotStaging, kGinExitFlush>(
                         s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }

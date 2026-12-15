@@ -48,6 +48,8 @@ TRACK_D_ENV_KEYS = (
     "PACE_PP_GIN_SHARING_MODE",
     "PACE_PP_GIN_ASYNC_FLUSH",
     "PACE_PP_GIN_PEER_RING",
+    "PACE_PP_GIN_EXIT_FLUSH",
+    "PACE_PP_TMA_CHUNK_KB",
     "PACE_PP_TMA_L2_STAGING",
     "PACE_PP_DIRECT_STREAM",
     "PACE_PP_KERNEL_CACHE",
@@ -140,18 +142,12 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
             ("0sm_ib_verbs", 0, auto_env),
             ("baseline_sm16", num_sms, baseline_env),
             ("auto_default", num_sms, auto_env),
-            # SM count + split-ctx / context scaling sweep
-            ("sm8_ctx16_s1", max(num_sms, 8), {
-                **auto_env, "PACE_PP_GIN_SMS": "8", "PACE_GIN_CTX_COUNT": "16", "PACE_PP_GIN_SPLIT_CTX": "1",
-            }),
-            ("sm12_ctx24_s1", max(num_sms, 12), {
-                **auto_env, "PACE_PP_GIN_SMS": "12", "PACE_GIN_CTX_COUNT": "24", "PACE_PP_GIN_SPLIT_CTX": "1",
-            }),
-            ("sm16_ctx16_s0", max(num_sms, 16), {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_GIN_CTX_COUNT": "16", "PACE_PP_GIN_SPLIT_CTX": "0",
-            }),
+            # Active SM + split-ctx / context scaling sweep (Wave 3)
             ("sm16_ctx32_s1", max(num_sms, 16), {
                 **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "1",
+            }),
+            ("sm24_ctx48_s1", max(num_sms, 24), {
+                **auto_env, "PACE_PP_GIN_SMS": "24", "PACE_GIN_CTX_COUNT": "48", "PACE_PP_GIN_SPLIT_CTX": "1",
             }),
             ("sm24_ctx24_s0", max(num_sms, 24), {
                 **auto_env, "PACE_PP_GIN_SMS": "24", "PACE_GIN_CTX_COUNT": "24", "PACE_PP_GIN_SPLIT_CTX": "0",
@@ -159,24 +155,38 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
             ("sm32_ctx32_s0", max(num_sms, 32), {
                 **auto_env, "PACE_PP_GIN_SMS": "32", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "0",
             }),
-            # Chunk / BDP sweep at ginsms=16
-            ("chunk512k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "512"}),
-            ("chunk1024k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "1024"}),
-            ("chunk2048k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "2048"}),
-            ("chunk_uncap16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "0"}),
-            # Ring depth sweep at ginsms=16
+            # TMA chunk size sweep (16 / 32 / 48 / 64 KiB)
+            ("tma16k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "16"}),
+            ("tma32k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "32"}),
+            ("tma48k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "48"}),
+            ("tma64k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "64"}),
+            # Exit flush A/B in peer-ring mode
+            ("no_exit_flush", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_PEER_RING": "1", "PACE_PP_GIN_EXIT_FLUSH": "0",
+            }),
+            ("exit_flush1", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_PEER_RING": "1", "PACE_PP_GIN_EXIT_FLUSH": "1",
+            }),
+            # Ring depth A/B (L2 working-set fit vs deeper ring)
             ("ring4_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4"}),
-            # Flush mode sweep at ginsms=16
+            ("ring8_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "8"}),
+            # Chunk schedule sweep at ring4 + ginsms=16
+            ("chunk256k_sm16", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "256",
+            }),
+            ("chunk384k_sm16", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "384",
+            }),
+            ("chunk512k_sm16", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "512",
+            }),
+            ("chunk1024k_sm16", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "1024",
+            }),
+            # Flush & L2 staging references
             ("flush_async1", num_sms, {
                 **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "1", "PACE_PP_GIN_PEER_RING": "0",
             }),
-            ("flush_sync0", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "0", "PACE_PP_GIN_PEER_RING": "0",
-            }),
-            ("flush_peer_ring", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "0", "PACE_PP_GIN_PEER_RING": "1",
-            }),
-            # L2 staging cache-hint A/B at ginsms=16
             ("l2_evict_all", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_L2_STAGING": "0"}),
             # SM + ib_verbs reference
             ("sm_ib_verbs", num_sms, {**auto_env, "PACE_PP_SM_INTER_BACKEND": "ib_verbs"}),
@@ -228,6 +238,62 @@ def _verify_onesided_and_async(pp: PPComm, rank: int, nxt: int, prv: int) -> Non
         torch.cuda.synchronize()
         assert torch.equal(r_os, exp_os), f"[rank {rank}] one-sided send/recv mismatch!"
         dist.barrier()
+
+
+def _verify_consecutive_stress(
+    pp: PPComm, rank: int, nxt: int, prv: int, cand_name: str, num_calls: int = 20
+) -> None:
+    """20x consecutive back-to-back calls with rotating non-repeating payloads and zero host sync between calls."""
+    nbytes = 4 << 20  # 4 MiB BF16 per direction -> wraps ring=4 5+ times back-to-back
+    nelems = nbytes // 2
+    idx = torch.arange(nelems, device="cuda", dtype=torch.int32)
+    s_fwds: List[torch.Tensor] = []
+    s_bwds: List[torch.Tensor] = []
+    r_prvs: List[torch.Tensor] = []
+    r_nxts: List[torch.Tensor] = []
+    exp_prvs: List[torch.Tensor] = []
+    exp_nxts: List[torch.Tensor] = []
+    for k in range(num_calls):
+        salt_f = k * 53 + 7
+        salt_b = k * 71 + 11
+        s_fwds.append((((idx + rank * 17 + salt_f) % 251) - 125).to(torch.bfloat16))
+        s_bwds.append((((idx + rank * 31 + salt_b) % 251) - 125).to(torch.bfloat16))
+        exp_prvs.append((((idx + prv * 17 + salt_f) % 251) - 125).to(torch.bfloat16))
+        exp_nxts.append((((idx + nxt * 31 + salt_b) % 251) - 125).to(torch.bfloat16))
+        r_prvs.append(torch.zeros((nelems,), device="cuda", dtype=torch.bfloat16))
+        r_nxts.append(torch.zeros((nelems,), device="cuda", dtype=torch.bfloat16))
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Issue all 20 1F1B calls back-to-back with no host sync between calls,
+    # interleaving single-direction peer switches to verify static dense_peer ring safety.
+    for k in range(num_calls):
+        if k == num_calls // 2:
+            pp.batch_isend_irecv([
+                P2POp("send", s_fwds[k], nxt),
+                P2POp("recv", r_prvs[k], prv),
+            ])
+            pp.batch_isend_irecv([
+                P2POp("send", s_bwds[k], prv),
+                P2POp("recv", r_nxts[k], nxt),
+            ])
+        else:
+            pp.batch_isend_irecv([
+                P2POp("send", s_fwds[k], nxt),
+                P2POp("recv", r_prvs[k], prv),
+                P2POp("send", s_bwds[k], prv),
+                P2POp("recv", r_nxts[k], nxt),
+            ])
+
+    torch.cuda.synchronize()
+    for k in range(num_calls):
+        assert torch.equal(r_prvs[k], exp_prvs[k]), (
+            f"[rank {rank}] {cand_name} stress call {k}/{num_calls} r_prv mismatch!"
+        )
+        assert torch.equal(r_nxts[k], exp_nxts[k]), (
+            f"[rank {rank}] {cand_name} stress call {k}/{num_calls} r_nxt mismatch!"
+        )
+    dist.barrier()
 
 
 def bench_pp_ablation(
@@ -300,11 +366,14 @@ def bench_pp_ablation(
                 if topo == "rdma2x4":
                     assert pp.p2p_domain_size == 1, f"{cand_name}: expected p2p_domain_size=1"
                 _verify_onesided_and_async(pp, rank, nxt, prv)
+                _verify_consecutive_stress(pp, rank, nxt, prv, cand_name, num_calls=20)
 
                 row: Dict[str, Any] = {
                     "env": dict(env_map),
                     "num_sms": cand_sms,
                     "inter_backend": pp.inter_backend_name(),
+                    "inter_ring_size": pp.inter_ring_size,
+                    "inter_buffer_bytes": pp.inter_buffer_bytes,
                     "sizes": {},
                 }
                 parts = []
@@ -371,7 +440,7 @@ def bench_gin_ctx_sweep(
     iters: int,
 ) -> Dict[str, Any]:
     _rank0(rank, f"\n================ PACE_GIN_CTX_COUNT Sweep [{topo}] ================")
-    ctx_counts = (1, 2, 4, 8, 16, 32)
+    ctx_counts = (1, 2, 4, 8, 16, 32, 48)
     p2p_override = 1 if topo == "rdma2x4" else 0
     eff_local = 1 if topo == "rdma2x4" else local_world_size
     nxt, prv = _select_1f1b_peers(topo, rank, world_size, local_world_size)

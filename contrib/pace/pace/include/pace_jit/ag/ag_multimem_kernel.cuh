@@ -60,6 +60,9 @@
 #ifndef PACE_AG_MM_PROD_OUT
 #define PACE_AG_MM_PROD_OUT 1
 #endif
+#ifndef PACE_AG_MM_L2_HOT
+#define PACE_AG_MM_L2_HOT 1
+#endif
 
 namespace pace_jit::ag {
 
@@ -72,6 +75,7 @@ constexpr int kAgMmConsStages = PACE_AG_MM_CONS_STAGES;
 constexpr int kAgMmRingCfg = PACE_AG_MM_RING;
 constexpr int kAgMmGray = PACE_AG_MM_GRAY;
 constexpr int kAgMmProdOut = PACE_AG_MM_PROD_OUT;
+constexpr int kAgMmL2Hot = PACE_AG_MM_L2_HOT;
 constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
 constexpr int kAgMultimemWgThreads = 256;
 constexpr int kAgMultimemProdThreads = 256;
@@ -92,13 +96,21 @@ constexpr int kAgMmLaunchThreads = kAgMmUsePC ? (kAgMmProdT + kAgMmConsT) : kAgM
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 
+template <bool kL2Hot = false>
 __device__ __forceinline__ void ag_mm_tma_store_1d(
     const void* smem_ptr, void* mm_gmem_ptr, int num_bytes) {
     auto smem_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n"
-        :: "l"(mm_gmem_ptr), "r"(smem_int_ptr), "r"(num_bytes)
-        : "memory");
+    if constexpr (kL2Hot) {
+        asm volatile(
+            "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n"
+            :: "l"(mm_gmem_ptr), "r"(smem_int_ptr), "r"(num_bytes), "l"(kEvictNormal)
+            : "memory");
+    } else {
+        asm volatile(
+            "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n"
+            :: "l"(mm_gmem_ptr), "r"(smem_int_ptr), "r"(num_bytes)
+            : "memory");
+    }
 }
 
 template <int kThreads>
@@ -774,7 +786,7 @@ pace_ag_multimem_kernel(
                             const int bytes = static_cast<int>(
                                 ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
 
-                            ag_mm_tma_store_1d(smem_slot, mm_slot_dst + off, bytes);
+                            ag_mm_tma_store_1d<kAgMmL2Hot != 0>(smem_slot, mm_slot_dst + off, bytes);
                             if constexpr (kAgMmProdOut != 0) {
                                 mm_tma_store_output_chunk(smem_slot, local_rank, v_off + off, bytes);
                             }
@@ -919,7 +931,6 @@ pace_ag_multimem_kernel(
                                     ++c_store_iter;
                                 }
                             }
-                            tma_store_gmem_fence<1>();
                         }
                         if constexpr (kConsTmaWGs > 1) {
                             ag_mm_wg_sync<kConsTmaWGs * 32>(2);

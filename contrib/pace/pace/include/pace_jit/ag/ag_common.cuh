@@ -165,14 +165,18 @@ struct SmBufferLayout {
 
 // Signal buffer layout (total SIGNAL_BYTES = 4 MiB, zero-initialized at Connect):
 //   [0, ~128 KiB)       : p2p_ptrs[0..Nlr-1] + Ring NVL sigs / ThreadCopy Direct-Push sigs
-//   [1 MiB, 2 MiB)      : per-SM persistent uint64_t ring_gstart[sm_id]
+//   [1 MiB, 1.5 MiB)    : per-SM persistent uint64_t ring_gstart[sm_id]
+//   [1.5 MiB, 2 MiB)    : Bidirectional Dual-Ring TMA per-SM sigs + gstart (64B/SM)
 //   [2 MiB, 3 MiB)      : AG NVLS Multimem signals (kAgMultimemSigOffset = 2 MiB)
 //   [3 MiB, 4 MiB)      : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
 constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
+constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
+constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
-static_assert(kAgRingGstartOffset < 2ull * 1024ull * 1024ull,
-              "kAgRingGstartOffset must precede kAgMultimemSigOffset (2 MiB)");
+static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
+              && kAgDualRingSigOffset < 2ull * 1024ull * 1024ull,
+              "kAgDualRingSigOffset must lie in (1 MiB, 2 MiB)");
 static_assert(kAgDirectPeerSigOffset > 2ull * 1024ull * 1024ull
               && kAgDirectPeerSigOffset < kAgSignalBufferBytes,
               "kAgDirectPeerSigOffset must lie in (2 MiB, 4 MiB)");
@@ -218,6 +222,13 @@ __device__ __forceinline__ uint64_t* ag_ring_gstart_ptr(void* signal_buffer, uin
     return reinterpret_cast<uint64_t*>(
                reinterpret_cast<uint8_t*>(signal_buffer) + kAgRingGstartOffset)
         + static_cast<size_t>(sm_id);
+}
+
+__device__ __forceinline__ uint64_t* ag_dual_ring_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgDualRingSigOffset
+        + static_cast<size_t>(sm_id) * kAgDualRingSigPerSmBytes);
 }
 
 template <int kNumLocalRanks>

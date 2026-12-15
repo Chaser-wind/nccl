@@ -149,6 +149,9 @@ public:
     int p2p_domain_size() const { return topo.nvl_local_ranks; }
     int num_p2p_domains() const { return topo.n_lsa_teams; }
     int nccl_lsa_team_size() const { return topo.nccl_lsa_team_size; }
+    int gin_ctx_count() const {
+        return transport.gin_active ? static_cast<int>(transport.dev_comm.ginContextCount) : 0;
+    }
 
     // Serialize consecutive calls on the same Comm when the caller switches
     // CUDA streams (e.g. multiple user streams or alternating sync/async calls),
@@ -216,6 +219,7 @@ public:
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    int gin_ctx_count() const { return comm.gin_ctx_count(); }
 
     int out_numel_alignment() const;
 
@@ -243,6 +247,7 @@ public:
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    int gin_ctx_count() const { return comm.gin_ctx_count(); }
 
     bool is_ring_mode() const { return ring_mode; };
     std::string zero_sm_rdma_backend() const { return comm.ZeroSmRdmaBackendName(); };
@@ -284,6 +289,7 @@ public:
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    int gin_ctx_count() const { return comm.gin_ctx_count(); }
     std::string zero_sm_rdma_backend() const { return comm.ZeroSmRdmaBackendName(); };
 
     std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping);

@@ -43,9 +43,12 @@ TRACK_D_ENV_KEYS = (
     "PACE_PP_SM_INTER_BACKEND",
     "PACE_PP_GIN_SMS",
     "PACE_PP_GIN_CHUNK_KB",
+    "PACE_PP_GIN_RING",
     "PACE_PP_GIN_SPLIT_CTX",
     "PACE_PP_GIN_SHARING_MODE",
     "PACE_PP_GIN_ASYNC_FLUSH",
+    "PACE_PP_GIN_PEER_RING",
+    "PACE_PP_TMA_L2_STAGING",
     "PACE_PP_DIRECT_STREAM",
     "PACE_PP_KERNEL_CACHE",
 )
@@ -128,36 +131,62 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
         "PACE_PP_SM_OPT": "0",
         "PACE_EVENT_REUSE": "0",
     }
-    opt_default_env: Dict[str, Optional[str]] = {
+    auto_env: Dict[str, Optional[str]] = {
         "PACE_PP_SM_OPT": "1",
         "PACE_EVENT_REUSE": "1",
     }
-    candidates: List[Tuple[str, int, Dict[str, Optional[str]]]] = [
-        ("baseline_sm16", num_sms, baseline_env),
-        ("opt_default", num_sms, opt_default_env),
-    ]
     if topo in ("rdma2x4", "ib2x4"):
-        candidates.extend([
-            ("opt_ginsms1", num_sms, {**opt_default_env, "PACE_PP_GIN_SMS": "1"}),
-            ("opt_ginsms2", num_sms, {**opt_default_env, "PACE_PP_GIN_SMS": "2"}),
-            ("opt_ginsms4", num_sms, {**opt_default_env, "PACE_PP_GIN_SMS": "4"}),
-            ("opt_ginsms8", num_sms, {**opt_default_env, "PACE_PP_GIN_SMS": "8"}),
-            ("opt_ginsms16", num_sms, {**opt_default_env, "PACE_PP_GIN_SMS": "16"}),
-            ("opt_chunk128k", num_sms, {**opt_default_env, "PACE_PP_GIN_CHUNK_KB": "128"}),
-            ("opt_chunk256k", num_sms, {**opt_default_env, "PACE_PP_GIN_CHUNK_KB": "256"}),
-            ("opt_chunk512k", num_sms, {**opt_default_env, "PACE_PP_GIN_CHUNK_KB": "512"}),
-            ("opt_split0_cta", num_sms, {**opt_default_env, "PACE_PP_GIN_SPLIT_CTX": "0"}),
-            ("opt_sync_flush", num_sms, {**opt_default_env, "PACE_PP_GIN_ASYNC_FLUSH": "0"}),
-            ("opt_kstream", num_sms, {**opt_default_env, "PACE_PP_DIRECT_STREAM": "0"}),
-            ("sm_ib_verbs", num_sms, {**opt_default_env, "PACE_PP_SM_INTER_BACKEND": "ib_verbs"}),
-            ("0sm_ib_verbs", 0, opt_default_env),
-        ])
-    else:
-        candidates.extend([
-            ("opt_kstream", num_sms, {**opt_default_env, "PACE_PP_DIRECT_STREAM": "0"}),
-            ("0sm_ce", 0, opt_default_env),
-        ])
-    return candidates
+        return [
+            ("0sm_ib_verbs", 0, auto_env),
+            ("baseline_sm16", num_sms, baseline_env),
+            ("auto_default", num_sms, auto_env),
+            # SM count + split-ctx / context scaling sweep
+            ("sm8_ctx16_s1", max(num_sms, 8), {
+                **auto_env, "PACE_PP_GIN_SMS": "8", "PACE_GIN_CTX_COUNT": "16", "PACE_PP_GIN_SPLIT_CTX": "1",
+            }),
+            ("sm12_ctx24_s1", max(num_sms, 12), {
+                **auto_env, "PACE_PP_GIN_SMS": "12", "PACE_GIN_CTX_COUNT": "24", "PACE_PP_GIN_SPLIT_CTX": "1",
+            }),
+            ("sm16_ctx16_s0", max(num_sms, 16), {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_GIN_CTX_COUNT": "16", "PACE_PP_GIN_SPLIT_CTX": "0",
+            }),
+            ("sm16_ctx32_s1", max(num_sms, 16), {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "1",
+            }),
+            ("sm24_ctx24_s0", max(num_sms, 24), {
+                **auto_env, "PACE_PP_GIN_SMS": "24", "PACE_GIN_CTX_COUNT": "24", "PACE_PP_GIN_SPLIT_CTX": "0",
+            }),
+            ("sm32_ctx32_s0", max(num_sms, 32), {
+                **auto_env, "PACE_PP_GIN_SMS": "32", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "0",
+            }),
+            # Chunk / BDP sweep at ginsms=16
+            ("chunk512k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "512"}),
+            ("chunk1024k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "1024"}),
+            ("chunk2048k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "2048"}),
+            ("chunk_uncap16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_CHUNK_KB": "0"}),
+            # Ring depth sweep at ginsms=16
+            ("ring4_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4"}),
+            # Flush mode sweep at ginsms=16
+            ("flush_async1", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "1", "PACE_PP_GIN_PEER_RING": "0",
+            }),
+            ("flush_sync0", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "0", "PACE_PP_GIN_PEER_RING": "0",
+            }),
+            ("flush_peer_ring", num_sms, {
+                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "0", "PACE_PP_GIN_PEER_RING": "1",
+            }),
+            # L2 staging cache-hint A/B at ginsms=16
+            ("l2_evict_all", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_L2_STAGING": "0"}),
+            # SM + ib_verbs reference
+            ("sm_ib_verbs", num_sms, {**auto_env, "PACE_PP_SM_INTER_BACKEND": "ib_verbs"}),
+        ]
+    return [
+        ("baseline_sm16", num_sms, baseline_env),
+        ("auto_default", num_sms, auto_env),
+        ("opt_kstream", num_sms, {**auto_env, "PACE_PP_DIRECT_STREAM": "0"}),
+        ("0sm_ce", 0, auto_env),
+    ]
 
 
 def _verify_onesided_and_async(pp: PPComm, rank: int, nxt: int, prv: int) -> None:
@@ -293,14 +322,17 @@ def bench_pp_ablation(
                             P2POp("recv", rn, nxt),
                         ])
 
-                    _pace_1f1b()
-                    torch.cuda.synchronize()
-                    assert torch.equal(r_prv, exp_prv), (
-                        f"[rank {rank}] {cand_name} {mb}MiB r_prv mismatch!"
-                    )
-                    assert torch.equal(r_nxt, exp_nxt), (
-                        f"[rank {rank}] {cand_name} {mb}MiB r_nxt mismatch!"
-                    )
+                    for _chk in range(2):
+                        r_prv.zero_()
+                        r_nxt.zero_()
+                        _pace_1f1b()
+                        torch.cuda.synchronize()
+                        assert torch.equal(r_prv, exp_prv), (
+                            f"[rank {rank}] {cand_name} {mb}MiB r_prv mismatch (chk={_chk})!"
+                        )
+                        assert torch.equal(r_nxt, exp_nxt), (
+                            f"[rank {rank}] {cand_name} {mb}MiB r_nxt mismatch (chk={_chk})!"
+                        )
                     ms = _bench_ms(_pace_1f1b, warmup, iters)
                     bw = _algbw(2 * nbytes, ms)
                     pct = 100.0 * bw / nccl_ref[mb]["algbw_gbps"]
@@ -339,7 +371,7 @@ def bench_gin_ctx_sweep(
     iters: int,
 ) -> Dict[str, Any]:
     _rank0(rank, f"\n================ PACE_GIN_CTX_COUNT Sweep [{topo}] ================")
-    ctx_counts = (1, 2, 4, 8, 16)
+    ctx_counts = (1, 2, 4, 8, 16, 32)
     p2p_override = 1 if topo == "rdma2x4" else 0
     eff_local = 1 if topo == "rdma2x4" else local_world_size
     nxt, prv = _select_1f1b_peers(topo, rank, world_size, local_world_size)
@@ -351,11 +383,12 @@ def bench_gin_ctx_sweep(
     # 1. PPComm GIN context sweep
     pp_tensors = {mb: _make_pp_tensors(mb << 20, rank, nxt, prv) for mb in sizes_mib}
     for ctx in ctx_counts:
+        split_flag = "1" if ctx >= 2 * num_sms else "0"
         env_map = {
             "PACE_PP_SM_OPT": "1",
             "PACE_EVENT_REUSE": "1",
             "PACE_PP_GIN_SMS": str(min(ctx, num_sms)),
-            "PACE_PP_GIN_SPLIT_CTX": "0",
+            "PACE_PP_GIN_SPLIT_CTX": split_flag,
             "PACE_GIN_CTX_COUNT": str(ctx),
         }
         with _scoped_env(env_map):
@@ -401,7 +434,7 @@ def bench_gin_ctx_sweep(
 
     # 2. Shared runtime PACE_GIN_CTX_COUNT sweep on AG / RS / SG (diagnostic)
     for coll_name in ("ag", "rs", "sg"):
-        for ctx in (4, 8, 16):
+        for ctx in (4, 8, 16, 32):
             env_map = {"PACE_GIN_CTX_COUNT": str(ctx), "PACE_EVENT_REUSE": "1"}
             with _scoped_env(env_map):
                 comm_obj = None

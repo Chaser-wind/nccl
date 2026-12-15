@@ -183,7 +183,7 @@ int resolve_nonneg_int_env(const char* name, int default_val) {
 int resolve_pp_gin_sms(bool sm_opt) {
     const char* env = std::getenv("PACE_PP_GIN_SMS");
     if (env == nullptr || env[0] == '\0') {
-        return sm_opt ? 4 : 0;
+        return sm_opt ? 16 : 0;
     }
     std::string raw(env);
     size_t start = 0;
@@ -195,11 +195,11 @@ int resolve_pp_gin_sms(bool sm_opt) {
         --end;
     }
     if (start == end) {
-        return sm_opt ? 4 : 0;
+        return sm_opt ? 16 : 0;
     }
     const std::string trimmed = raw.substr(start, end - start);
     if (trimmed == "auto" || trimmed == "AUTO") {
-        return sm_opt ? 4 : 0;
+        return sm_opt ? 16 : 0;
     }
     errno = 0;
     char* endptr = nullptr;
@@ -209,6 +209,38 @@ int resolve_pp_gin_sms(bool sm_opt) {
             "Invalid PACE_PP_GIN_SMS='" + raw + "'; expected integer > 0 or 'auto'");
     }
     return static_cast<int>(val);
+}
+
+size_t resolve_pp_gin_chunk_target_bytes(bool sm_opt, bool& out_explicit) {
+    out_explicit = false;
+    const char* env = std::getenv("PACE_PP_GIN_CHUNK_KB");
+    if (env == nullptr || env[0] == '\0') {
+        return sm_opt ? (1024ull << 10) : 0u;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return sm_opt ? (1024ull << 10) : 0u;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return sm_opt ? (1024ull << 10) : 0u;
+    }
+    const int chunk_kb = resolve_nonneg_int_env("PACE_PP_GIN_CHUNK_KB", 0);
+    if (chunk_kb <= 0) {
+        return sm_opt ? (1024ull << 10) : 0u;
+    }
+    out_explicit = true;
+    size_t bytes = static_cast<size_t>(chunk_kb) * 1024u;
+    bytes = (bytes / kSlotUnitBytes) * kSlotUnitBytes;
+    return std::max<size_t>(kSlotUnitBytes, bytes);
 }
 
 size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
@@ -241,7 +273,7 @@ size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
     if (bytes < kSlotUnitBytes) {
         bytes = kSlotUnitBytes;
     }
-    return std::min(bytes, max_sub_slot);
+    return std::min<size_t>(bytes, max_sub_slot);
 }
 
 int resolve_pp_gin_sharing_mode(bool sm_opt, bool split_ctx, int nctx, int inter_gin_sms) {
@@ -316,30 +348,27 @@ PPComm::PPComm(int rank,
         HOST_ASSERT(world >= nvl && (world % nvl == 0));
 
         num_inter_peers_ = world - nvl;
-        send_ring_depth_ = (num_inter_peers_ > 0) ? std::max(inter_ring_ * 2, 16) : 0;
-
-        const size_t intra_bytes =
-            static_cast<size_t>(nvl) * static_cast<size_t>(intra_ring_) * slot_bytes_;
-        const size_t inter_recv_bytes =
-            static_cast<size_t>(num_inter_peers_) * static_cast<size_t>(inter_ring_) * slot_bytes_;
-        const size_t inter_send_bytes =
-            static_cast<size_t>(send_ring_depth_) * slot_bytes_;
-
-        inter_recv_base_ = intra_bytes;
-        inter_send_base_ = inter_recv_base_ + inter_recv_bytes;
-        comm.buffer.buffer_bytes = intra_bytes + inter_recv_bytes + inter_send_bytes;
-        comm.buffer.scratch_bytes = 0;
+        if (num_sms_ > 0 && num_inter_peers_ > 0) {
+            const int env_ring = resolve_nonneg_int_env("PACE_PP_GIN_RING", 0);
+            if (env_ring > 0) {
+                inter_ring_ = env_ring;
+            }
+        }
+        send_ring_depth_ = (num_inter_peers_ > 0) ? std::max<int>(inter_ring_ * 2, 16) : 0;
 
         // 0-SM always uses PPInterDomainIbEngine; SM mode (num_sms > 0) requests
         // optional all-to-all GIN unless PACE_PP_SM_INTER_BACKEND=ib_verbs.
         inter_gin_sms_ = 0;
+        inter_slot_bytes_ = slot_bytes_;
         inter_sub_slot_bytes_ = 0;
         inter_eff_sub_slot_bytes_ = 0;
         use_gin_inter_ = false;
         gin_split_ctx_ = false;
         const bool sm_opt = resolve_pp_sm_opt();
         direct_sync_stream_ = resolve_bool_env("PACE_PP_DIRECT_STREAM", sm_opt);
-        gin_async_flush_ = resolve_bool_env("PACE_PP_GIN_ASYNC_FLUSH", sm_opt);
+        gin_async_flush_ = resolve_bool_env("PACE_PP_GIN_ASYNC_FLUSH", false);
+        gin_peer_ring_ = resolve_bool_env("PACE_PP_GIN_PEER_RING", sm_opt && !gin_async_flush_);
+        tma_l2_staging_ = resolve_bool_env("PACE_PP_TMA_L2_STAGING", sm_opt);
         use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
         gin_sharing_mode_ = 0;
         comm.transport.gin_connection_full = false;
@@ -376,19 +405,42 @@ PPComm::PPComm(int rank,
                             false);
                     }
                     if (inter_gin_sms_ > 0) {
+                        bool chunk_explicit = false;
+                        const size_t target_sub =
+                            resolve_pp_gin_chunk_target_bytes(sm_opt, chunk_explicit);
+                        if (target_sub > 0) {
+                            const size_t want_slot = std::max<size_t>(
+                                slot_bytes_,
+                                static_cast<size_t>(inter_gin_sms_) * target_sub);
+                            const size_t total_inter_slots =
+                                static_cast<size_t>(num_inter_peers_) *
+                                    static_cast<size_t>(inter_ring_) +
+                                static_cast<size_t>(send_ring_depth_);
+                            constexpr size_t kDefaultMaxInterBufBytes = 1536ull << 20;
+                            constexpr size_t kExplicitMaxInterBufBytes = 2560ull << 20;
+                            const size_t mem_cap =
+                                chunk_explicit ? kExplicitMaxInterBufBytes : kDefaultMaxInterBufBytes;
+                            const size_t max_slot_by_mem = (total_inter_slots > 0)
+                                ? ((mem_cap / total_inter_slots) & ~size_t(kSlotUnitBytes - 1))
+                                : slot_bytes_;
+                            inter_slot_bytes_ = std::max<size_t>(
+                                slot_bytes_, std::min<size_t>(want_slot, max_slot_by_mem));
+                            inter_sub_slot_bytes_ =
+                                (inter_slot_bytes_ / static_cast<size_t>(inter_gin_sms_)) & ~size_t(31);
+                        }
                         gin_split_ctx_ = can_split;
                         inter_eff_sub_slot_bytes_ = resolve_pp_gin_chunk_bytes(inter_sub_slot_bytes_, sm_opt);
                         comm.transport.gin_connection_full = true;
                         comm.transport.gin_optional = (req_backend == "auto");
                         comm.transport.gin_allow_shared_ctx = true;
-                        if (gin_split_ctx_) {
-                            comm.transport.gin_qps = static_cast<uint32_t>(2 * inter_gin_sms_);
-                            comm.transport.gin_sigs = static_cast<uint32_t>(num_inter_peers_);
-                        } else {
-                            comm.transport.gin_qps = static_cast<uint32_t>(inter_gin_sms_);
-                            comm.transport.gin_sigs = static_cast<uint32_t>(
-                                2 * num_inter_peers_ * inter_gin_sms_);
-                        }
+                        comm.transport.gin_qps = static_cast<uint32_t>(
+                            gin_split_ctx_ ? (2 * inter_gin_sms_) : inter_gin_sms_);
+                        const bool need_shared_ctx_sigs =
+                            (env_ctx > 0 && env_ctx < inter_gin_sms_) || (inter_gin_sms_ > 16);
+                        comm.transport.gin_sigs = static_cast<uint32_t>(
+                            need_shared_ctx_sigs
+                                ? (2 * num_inter_peers_ * inter_gin_sms_)
+                                : (2 * num_inter_peers_));
                     }
                 }
                 if (inter_gin_sms_ == 0 && req_backend == "gin") {
@@ -399,6 +451,18 @@ PPComm::PPComm(int rank,
                 }
             }
         }
+
+        const size_t intra_bytes =
+            static_cast<size_t>(nvl) * static_cast<size_t>(intra_ring_) * slot_bytes_;
+        const size_t inter_recv_bytes =
+            static_cast<size_t>(num_inter_peers_) * static_cast<size_t>(inter_ring_) * inter_slot_bytes_;
+        const size_t inter_send_bytes =
+            static_cast<size_t>(send_ring_depth_) * inter_slot_bytes_;
+
+        inter_recv_base_ = intra_bytes;
+        inter_send_base_ = inter_recv_base_ + inter_recv_bytes;
+        comm.buffer.buffer_bytes = intra_bytes + inter_recv_bytes + inter_send_bytes;
+        comm.buffer.scratch_bytes = 0;
 
         sig_base_offset_ = align_up<size_t>(
             static_cast<size_t>(nvl) * sizeof(void*), kSignalAlignBytes);
@@ -470,7 +534,7 @@ int PPComm::Connect(pybind11::bytearray head_info) {
             cfg.nvl_local_ranks = comm.topo.nvl_local_ranks;
             cfg.inter_ring = inter_ring_;
             cfg.send_ring_depth = send_ring_depth_;
-            cfg.slot_bytes = slot_bytes_;
+            cfg.slot_bytes = inter_slot_bytes_;
             cfg.inter_recv_base = inter_recv_base_;
             cfg.inter_send_base = inter_send_base_;
             try {
@@ -605,13 +669,13 @@ void* PPComm::inter_recv_slot_ptr(int dense_src, size_t slot) const {
     HOST_ASSERT(slot < static_cast<size_t>(inter_ring_));
     const size_t offset =
         inter_recv_base_ +
-        (static_cast<size_t>(dense_src) * static_cast<size_t>(inter_ring_) + slot) * slot_bytes_;
+        (static_cast<size_t>(dense_src) * static_cast<size_t>(inter_ring_) + slot) * inter_slot_bytes_;
     return reinterpret_cast<uint8_t*>(comm.buffer.data_buffer) + offset;
 }
 
 void* PPComm::inter_send_slot_ptr(size_t local_slot) const {
     HOST_ASSERT(local_slot < static_cast<size_t>(send_ring_depth_));
-    const size_t offset = inter_send_base_ + local_slot * slot_bytes_;
+    const size_t offset = inter_send_base_ + local_slot * inter_slot_bytes_;
     return reinterpret_cast<uint8_t*>(comm.buffer.data_buffer) + offset;
 }
 
@@ -756,7 +820,7 @@ void PPComm::enqueue_inter_sends(const std::vector<P2POpDesc>& sends, cudaStream
             if (q.empty()) continue;
             progress = true;
             auto& cur = q.front();
-            const size_t chunk = std::min(cur.remaining, slot_bytes_);
+            const size_t chunk = std::min<size_t>(cur.remaining, inter_slot_bytes_);
             const uint64_t send_seq = ++inter_send_seq_[static_cast<size_t>(dense_dst)];
             const size_t remote_slot =
                 static_cast<size_t>((send_seq - 1) % static_cast<uint64_t>(inter_ring_));
@@ -838,7 +902,7 @@ void PPComm::enqueue_inter_recvs(const std::vector<P2POpDesc>& recvs, cudaStream
             if (q.empty()) continue;
             progress = true;
             auto& cur = q.front();
-            const size_t chunk = std::min(cur.remaining, slot_bytes_);
+            const size_t chunk = std::min<size_t>(cur.remaining, inter_slot_bytes_);
             const uint64_t recv_seq = ++inter_recv_seq_[static_cast<size_t>(dense_src)];
             const size_t slot =
                 static_cast<size_t>((recv_seq - 1) % static_cast<uint64_t>(inter_ring_));
@@ -1003,9 +1067,12 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.use_gin_inter = use_gin_inter_;
             sm_in.gin_split_ctx = gin_split_ctx_;
             sm_in.gin_async_flush = gin_async_flush_;
+            sm_in.gin_peer_ring = gin_peer_ring_;
+            sm_in.tma_l2_staging = tma_l2_staging_;
             sm_in.use_kernel_cache = use_kernel_cache_;
             sm_in.gin_sharing_mode = gin_sharing_mode_;
             sm_in.slot_bytes = slot_bytes_;
+            sm_in.inter_slot_bytes = inter_slot_bytes_;
             sm_in.sub_slot_bytes = sub_slot_bytes_;
             sm_in.inter_sub_slot_bytes = inter_sub_slot_bytes_;
             sm_in.inter_eff_sub_slot_bytes = inter_eff_sub_slot_bytes_;

@@ -178,6 +178,7 @@ struct PPBatchParams {
     int32_t use_inline_gin_recv = 0;
     uint64_t* gin_req_buf = nullptr;
     uint64_t inter_eff_sub_slot_bytes = 0;
+    uint64_t inter_slot_bytes = 0;
 };
 
 // Compute SM intra-domain sub-slot layout ensuring sub_slot_bytes is 32B-aligned,
@@ -219,10 +220,13 @@ struct PPSmBatchInput {
     bool use_gin_inter = false;
     bool gin_split_ctx = false;
     bool gin_async_flush = false;
+    bool gin_peer_ring = false;
+    bool tma_l2_staging = false;
     bool use_kernel_cache = false;
     int gin_sharing_mode = 0;
 
     size_t slot_bytes = 0;
+    size_t inter_slot_bytes = 0;
     size_t sub_slot_bytes = 0;
     size_t inter_sub_slot_bytes = 0;
     size_t inter_eff_sub_slot_bytes = 0;

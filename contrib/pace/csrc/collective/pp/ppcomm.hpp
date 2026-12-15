@@ -60,6 +60,7 @@ public:
     int p2p_domain_size() const { return comm.p2p_domain_size(); }
     int num_p2p_domains() const { return comm.num_p2p_domains(); }
     int nccl_lsa_team_size() const { return comm.nccl_lsa_team_size(); }
+    int gin_ctx_count() const { return comm.gin_ctx_count(); }
     int num_sms() const { return num_sms_; }
     std::string kernel_backend_name() const;
     size_t slot_bytes() const { return slot_bytes_; }
@@ -72,7 +73,8 @@ public:
             return static_cast<size_t>(inter_ring_) *
                    static_cast<size_t>(inter_gin_sms_) * inter_sub_slot_bytes_;
         }
-        return static_cast<size_t>(inter_ring_) * slot_bytes_;
+        return static_cast<size_t>(inter_ring_) *
+               (inter_slot_bytes_ > 0 ? inter_slot_bytes_ : slot_bytes_);
     }
     std::string inter_backend_name() const;
 
@@ -116,6 +118,7 @@ private:
     int num_inter_peers_ = 0;
     int send_ring_depth_ = 0;
     size_t slot_bytes_ = 0;
+    size_t inter_slot_bytes_ = 0;
     size_t sub_slot_bytes_ = 0;
     size_t inter_sub_slot_bytes_ = 0;
     size_t inter_eff_sub_slot_bytes_ = 0;
@@ -126,6 +129,8 @@ private:
     bool use_gin_inter_ = false;
     bool gin_split_ctx_ = false;
     bool gin_async_flush_ = false;
+    bool gin_peer_ring_ = false;
+    bool tma_l2_staging_ = false;
     bool direct_sync_stream_ = false;
     bool use_kernel_cache_ = false;
     int gin_sharing_mode_ = 0;

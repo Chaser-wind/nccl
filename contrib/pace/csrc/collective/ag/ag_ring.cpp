@@ -156,7 +156,7 @@ uint64_t compute_ag_direct_eff_slot_f4(
     if (!env_is_auto(env) && !env_is_true(env)) {
         const int kb = parse_env_int(env, 0);
         if (kb > 0) {
-            const size_t req_bytes = std::min(static_cast<size_t>(kb) * 1024ull, direct_slot_bytes);
+            const size_t req_bytes = std::min<size_t>(static_cast<size_t>(kb) * size_t{1024}, direct_slot_bytes);
             const uint64_t req_f4 = std::max<uint64_t>(16ull, (req_bytes / sizeof(int4)) & ~uint64_t(1));
             return std::min(req_f4, direct_slot_f4);
         }
@@ -387,7 +387,7 @@ AgMmConfig resolve_ag_mm_config(
     } else if (std::strcmp(sub_env, "0") != 0) {
         const int kb = parse_env_int(sub_env, 0);
         if (kb > 0) {
-            const size_t req = std::min(ksub_bytes, static_cast<size_t>(kb) * 1024ull);
+            const size_t req = std::min<size_t>(ksub_bytes, static_cast<size_t>(kb) * size_t{1024});
             if (req >= 256ull) {
                 cfg.eff_sub_bytes = static_cast<uint64_t>(req & ~size_t(15));
             }

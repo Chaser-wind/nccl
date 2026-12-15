@@ -25,6 +25,8 @@ class SGComm(BaseComm):
         else:
             self.config = copy.deepcopy(config)
         super().__init__(group, num_local_ranks)
+        if config is None:
+            self.config.num_sms = self.runtime.num_sms()
 
     def _build_runtime(self, topo_key):
         c = self.config
@@ -53,9 +55,9 @@ class SGComm(BaseComm):
           SM-resident (num_sms > 0 or None):
               Pure RDMA (num_local_ranks == 1, multinode):
                   unroll=16, nvl_ring=1, rdma_ring=8, num_sms=16.
-              Multinode / MNNVL hypernode (num_local_ranks > 1, num_local_ranks != num_ranks):
-                  unroll=16 (Blackwell) / 4 (Hopper), nvl_ring=4, rdma_ring=4, num_sms=32.
-              Intranode (num_local_ranks == num_ranks):
+              Multinode NVLink + IB (num_local_ranks > 1, num_local_ranks != num_ranks):
+                  unroll=16 (Blackwell) / 4 (Hopper), nvl_ring=4, rdma_ring=4, num_sms=16 (matches NCCL's 16-SM IB budget; MNNVL hypernodes auto-upgrade to 32 SMs in Connect()).
+              Intranode / MNNVL hypernode (num_local_ranks == num_ranks):
                   num_sms defaults to 32 (matches NCCL's 32-SM budget), unroll=32 on Blackwell / 4 on Hopper.
         """
         is_multinode = (num_local_ranks != num_ranks)
@@ -76,12 +78,13 @@ class SGComm(BaseComm):
         except Exception:
             cc_major = 9  # Assume H100.
         is_blackwell = cc_major >= 10
-        sms = 32 if num_sms is None else num_sms
 
         if is_multinode:
+            sms = 16 if num_sms is None else num_sms
             unroll = 16 if (is_blackwell and sms <= 32) else 4
             return CommConfig(unroll, 4, 4, sms)
 
+        sms = 32 if num_sms is None else num_sms
         if is_blackwell:
             unroll = 32 if sms <= 32 else 16
             return CommConfig(unroll, 4, 2, sms)

@@ -64,7 +64,14 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         if (eff_num_sms > 0) {
             if (num_nodes == 1 && comm.topo.nvl_local_ranks > comm.topo.num_local_ranks && eff_num_sms <= 32) {
                 // MNNVL hypernode (e.g. 4x4 NVL16): Python only saw num_local_ranks != num_ranks
-                // and picked multinode unroll=16 instead of single-node Blackwell unroll=32.
+                // and picked multinode (unroll=16, rdma_ring=4, sms=16) instead of single-node
+                // Blackwell hypernode (unroll=32, sms=32).
+                const int mnnvl_sms = parse_env_int("PACE_SG_MNNVL_SMS", -1);
+                if (mnnvl_sms > 0) {
+                    eff_num_sms = mnnvl_sms;
+                } else if (mnnvl_sms < 0 && eff_num_sms == 16 && eff_unroll == 16 && eff_rdma_ring == 4) {
+                    eff_num_sms = 32;
+                }
                 const int mnnvl_u = parse_env_int("PACE_SG_MNNVL_UNROLL", -1);
                 if (mnnvl_u > 0) {
                     eff_unroll = mnnvl_u;
@@ -72,16 +79,19 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                     eff_unroll = 32;
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
-                // Hierarchical NVLink + IB (e.g. 2x4 IB): deeper RDMA ring hides credit RTT at 256M.
+                // Hierarchical NVLink + IB (e.g. 2x4 IB): u=8 (512 KiB/put) + R=8 avoids partial-slot
+                // splits at 16M, doubles pipeline depth at 64M, and hides credit RTT at 256M.
                 const int ib_ring = parse_env_int("PACE_SG_IB_RING", -1);
                 if (ib_ring > 0) {
                     eff_rdma_ring = ib_ring;
                 } else if (ib_ring < 0 && tma_opt != 0 && eff_rdma_ring == 4 && comm.topo.num_ranks <= 32) {
                     eff_rdma_ring = 8;
                 }
-                const int ib_u = parse_env_int("PACE_SG_IB_UNROLL", 0);
+                const int ib_u = parse_env_int("PACE_SG_IB_UNROLL", -1);
                 if (ib_u > 0) {
                     eff_unroll = ib_u;
+                } else if (ib_u < 0 && tma_opt != 0 && eff_unroll == 16 && comm.topo.num_ranks <= 32) {
+                    eff_unroll = 8;
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks == 1) {
                 // Pure RDMA (p2p_domain_size=1): allow A/B testing SM budget (e.g. 8 vs 16) & unroll.

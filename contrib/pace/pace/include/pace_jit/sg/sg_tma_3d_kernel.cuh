@@ -28,6 +28,27 @@
 #ifndef PACE_SG_TMA3D_SIGNAL_BATCH
 #define PACE_SG_TMA3D_SIGNAL_BATCH 0
 #endif
+#ifndef PACE_SG_TMA3D_CHUNK_BYTES
+#define PACE_SG_TMA3D_CHUNK_BYTES 16384
+#endif
+#ifndef PACE_SG_TMA3D_PIPE_SIG
+#define PACE_SG_TMA3D_PIPE_SIG 0
+#endif
+#ifndef PACE_SG_TMA3D_GIN_OPT
+#define PACE_SG_TMA3D_GIN_OPT 0
+#endif
+#ifndef PACE_SG_TMA3D_DEFER_SELF
+#define PACE_SG_TMA3D_DEFER_SELF 0
+#endif
+#ifndef PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES
+#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES 131072
+#endif
+#ifndef PACE_SG_TMA3D_RDMA_ACK_COALESCE
+#define PACE_SG_TMA3D_RDMA_ACK_COALESCE 0
+#endif
+#ifndef PACE_SG_TMA3D_L2_STAGE_KEEP
+#define PACE_SG_TMA3D_L2_STAGE_KEEP 0
+#endif
 
 namespace pace_sg_tma3d {
 
@@ -41,7 +62,13 @@ constexpr bool kOutUse3D = (PACE_SG_TMA3D_OUT_USE_3D != 0);
 constexpr int kStages = PACE_SG_TMA3D_STAGES;
 constexpr int kStoreDepth = (kStages >= 7) ? 5 : ((kStages >= 6) ? 4 : ((kStages >= 5) ? 3 : ((kStages >= 3) ? 2 : 1)));
 constexpr int kSignalBatchOverride = PACE_SG_TMA3D_SIGNAL_BATCH;
-constexpr int kChunkBytes = 16384;
+constexpr int kChunkBytes = PACE_SG_TMA3D_CHUNK_BYTES;
+constexpr bool kPipeSig = (PACE_SG_TMA3D_PIPE_SIG != 0);
+constexpr int kGinOpt = PACE_SG_TMA3D_GIN_OPT;
+constexpr bool kDeferSelf = (PACE_SG_TMA3D_DEFER_SELF != 0);
+constexpr size_t kRdmaSubSlotBytes = static_cast<size_t>(PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES);
+constexpr int kRdmaAckCoalesce = PACE_SG_TMA3D_RDMA_ACK_COALESCE;
+constexpr bool kStageEvictFirst = (PACE_SG_TMA3D_L2_STAGE_KEEP == 0);
 constexpr bool kMultiNodeHier = (kNumNodes > 1 && kNlr >= 2);
 // Exact 1-warp-per-role specialization:
 //   Regimes A/B/C: 4 warps (128 threads, 1:1 with the 4 SM sub-cores/warp schedulers;
@@ -68,8 +95,10 @@ static_assert(kStoreDepth >= 1 && kStoreDepth < kStages, "kStoreDepth must satis
 constexpr size_t kMetaStride = align_up(sizeof(pace_jit::TmaRingMeta<kStages>), static_cast<size_t>(64));
 constexpr size_t kPeerRingOff = 2 * kMetaStride;
 constexpr size_t kAckProgOff = align_up(kPeerRingOff + static_cast<size_t>(kStages) * sizeof(int), static_cast<size_t>(16));
-constexpr size_t kAckProgBytes = kMultiNodeHier ? (static_cast<size_t>(kNumNodes) * sizeof(uint32_t)) : 0;
-constexpr size_t kMetaPadBytes = align_up(kAckProgOff + kAckProgBytes, static_cast<size_t>(1024));
+constexpr size_t kAckProgBytes = (kNumNodes > 1) ? (static_cast<size_t>(kNumNodes) * sizeof(uint32_t)) : 0;
+constexpr size_t kRecvAckOff = align_up(kAckProgOff + kAckProgBytes, static_cast<size_t>(16));
+constexpr size_t kRecvAckBytes = (kNumNodes > 1) ? (static_cast<size_t>(kNumNodes) * sizeof(uint32_t)) : 0;
+constexpr size_t kMetaPadBytes = align_up(kRecvAckOff + kRecvAckBytes, static_cast<size_t>(1024));
 
 __device__ __forceinline__ void tma_global_fence() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -81,6 +110,45 @@ __device__ __forceinline__ void fence_release_sys() {
 
 __device__ __forceinline__ void st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
     asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+template <int kMaxWait>
+__device__ __forceinline__ void tma_store_wait_complete_n(int n) {
+    if (n <= 0) {
+        tma_store_wait_complete<0>();
+    } else if (n == 1) {
+        tma_store_wait_complete<1>();
+    } else if (kMaxWait >= 2 && n == 2) {
+        if constexpr (kMaxWait >= 2) tma_store_wait_complete<2>();
+    } else if (kMaxWait >= 3 && n == 3) {
+        if constexpr (kMaxWait >= 3) tma_store_wait_complete<3>();
+    } else if (kMaxWait >= 4 && n == 4) {
+        if constexpr (kMaxWait >= 4) tma_store_wait_complete<4>();
+    } else {
+        tma_store_wait_complete<kMaxWait>();
+    }
+}
+
+__device__ __forceinline__ ncclGin make_gin(const ncclDevComm& dev_comm, uint32_t sm_id) {
+    if constexpr (kGinOpt == 1) {
+        return ncclGin{dev_comm, static_cast<int>(sm_id), NCCL_GIN_RESOURCE_SHARING_CTA};
+    } else if constexpr (kGinOpt == 2) {
+        return ncclGin{dev_comm, static_cast<int>(sm_id), NCCL_GIN_RESOURCE_SHARING_THREAD};
+    } else {
+        return ncclGin{dev_comm, static_cast<int>(sm_id)};
+    }
+}
+
+__device__ __forceinline__ void gin_lock_opt(int* lock_ptr) {
+    if constexpr (kGinOpt != 1) {
+        pace_sg::sg_gin_lock(lock_ptr);
+    }
+}
+
+__device__ __forceinline__ void gin_unlock_opt(int* lock_ptr) {
+    if constexpr (kGinOpt != 1) {
+        pace_sg::sg_gin_unlock(lock_ptr);
+    }
 }
 
 __device__ __forceinline__ void wait_sig_geq(
@@ -142,15 +210,15 @@ __device__ __forceinline__ int select_signal_batch(int seg_batch, size_t nt) {
         // per batch, batching 8 peers for small/medium tiles (nt <= 4) and 4 peers for
         // large tiles (nt > 4) amortizes the ~10 us NVSwitch .sys release drain while
         // keeping recv pipelining overlapping with send.
-        const int b = (nt <= 4) ? 8 : 4;
+        const int large_b = (kPipeSig && kNlr > 8) ? 5 : 4;
+        const int b = (nt <= 4) ? 8 : large_b;
         return (b < kMaxPeers) ? b : kMaxPeers;
     }
 }
 
 __device__ __forceinline__ size_t select_rdma_eff_tiles_per_slot(
     size_t sm_tiles, size_t tiles_per_slot, size_t tile_bytes) {
-    constexpr size_t kMinSubSlotBytes = 131072;
-    const size_t min_sub_tiles = ceil_div(kMinSubSlotBytes, tile_bytes);
+    const size_t min_sub_tiles = ceil_div(kRdmaSubSlotBytes, tile_bytes);
     size_t eff = tiles_per_slot;
     if (sm_tiles >= 2 * min_sub_tiles && tiles_per_slot > min_sub_tiles) {
         const size_t target_slots = (sm_tiles >= 4 * min_sub_tiles)
@@ -275,6 +343,7 @@ pace_sg_tma_3d_kernel(
     uint8_t* dyn_smem = dyn_smem_aligned[0].bytes;
     __shared__ int s_gin_lock;
     __shared__ uint64_t s_ack_sig;
+    __shared__ int s_rdma_started;
     (void)out_tmap;
     (void)gin_win;
     (void)dev_comm;
@@ -363,6 +432,9 @@ pace_sg_tma_3d_kernel(
     auto& recv_meta = *reinterpret_cast<pace_jit::TmaRingMeta<kStages>*>(dyn_smem + kMetaStride);
     volatile int* recv_peer_ring = reinterpret_cast<volatile int*>(dyn_smem + kPeerRingOff);
     uint32_t* ack_prog = reinterpret_cast<uint32_t*>(dyn_smem + kAckProgOff);
+    uint32_t* recv_ack_pending = reinterpret_cast<uint32_t*>(dyn_smem + kRecvAckOff);
+    (void)ack_prog;
+    (void)recv_ack_pending;
 
     uint8_t* send_smem = dyn_smem + kMetaPadBytes;
     uint8_t* recv_smem = send_smem + static_cast<size_t>(kStages) * kChunkBytes;
@@ -372,10 +444,16 @@ pace_sg_tma_3d_kernel(
         pace_jit::tma_ring_init(recv_meta);
         s_gin_lock = 0;
         s_ack_sig = 0;
+        s_rdma_started = 0;
     }
-    if constexpr (kMultiNodeHier) {
+    if constexpr (kNumNodes > 1) {
         for (int i = static_cast<int>(threadIdx.x); i < kNumNodes; i += blockDim.x) {
-            ack_prog[i] = 0;
+            if constexpr (kMultiNodeHier) {
+                ack_prog[i] = 0;
+            }
+            if constexpr (kRdmaAckCoalesce > 1) {
+                recv_ack_pending[i] = 0;
+            }
         }
     }
     __syncthreads();
@@ -445,40 +523,127 @@ pace_sg_tma_3d_kernel(
                 const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                 const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
                 const int batch_sz = select_signal_batch(seg_batch, nt);
-                for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
-                    const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
-                    if (lane_id == 0) {
-                        if (gslot >= static_cast<size_t>(R)) {
-                            for (int p = b_start; p < b_end; ++p) {
-                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                                wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), gslot + 1 - static_cast<size_t>(R),
-                                             rank, sm_id, dst_peer, "c1_picked");
+                if constexpr (kPipeSig) {
+                    bool has_pending = false;
+                    int pend_start = 0;
+                    int pend_end = 0;
+                    for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
+                        const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+                        const size_t total_batch_tiles = static_cast<size_t>(b_end - b_start) * nt;
+                        const size_t first_phase = (static_cast<size_t>(kStoreDepth) < total_batch_tiles)
+                            ? static_cast<size_t>(kStoreDepth)
+                            : total_batch_tiles;
+                        if (lane_id == 0) {
+                            if (gslot >= static_cast<size_t>(R)) {
+                                for (int p = b_start; p < b_end; ++p) {
+                                    const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                    wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                                 rank, sm_id, dst_peer, "c1_picked");
+                                }
                             }
-                        }
-                        const uint32_t batch_base_iter = send_iter;
-                        uint32_t batch_local_iter = 0;
-                        for (int p = b_start; p < b_end; ++p) {
-                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                            uint8_t* dst_base = peer_send_st_ptr(0, gslot, dst_peer);
-                            for (size_t k = 0; k < nt; ++k) {
+                            for (size_t idx = 0; idx < first_phase; ++idx) {
+                                const int p = b_start + static_cast<int>(idx / nt);
+                                const size_t k = idx - static_cast<size_t>(p - b_start) * nt;
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                uint8_t* dst_base = peer_send_st_ptr(0, gslot, dst_peer);
                                 const size_t ti = t0 + k;
                                 const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
                                 const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
                                 const int step = static_cast<int>(valid_s * tile_row_bytes);
                                 pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
                                     send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
-                                    send_iter++, batch_local_iter++);
+                                    send_iter, send_iter, kStageEvictFirst);
+                                ++send_iter;
+                            }
+                            if (has_pending) {
+                                tma_store_wait_complete_n<kStoreDepth>(static_cast<int>(first_phase));
+                                tma_global_fence();
+                                fence_release_sys();
                             }
                         }
-                        drain_store_ring_and_fence<kStages, kStoreDepth>(send_meta, batch_base_iter, batch_local_iter);
-                        fence_release_sys();
+                        __syncwarp();
+                        if (has_pending) {
+                            for (int p = pend_start + lane_id; p < pend_end; p += 32) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                            }
+                            __syncwarp();
+                            has_pending = false;
+                        }
+                        if (lane_id == 0) {
+                            for (size_t idx = first_phase; idx < total_batch_tiles; ++idx) {
+                                const int p = b_start + static_cast<int>(idx / nt);
+                                const size_t k = idx - static_cast<size_t>(p - b_start) * nt;
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                uint8_t* dst_base = peer_send_st_ptr(0, gslot, dst_peer);
+                                const size_t ti = t0 + k;
+                                const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
+                                const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
+                                const int step = static_cast<int>(valid_s * tile_row_bytes);
+                                pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
+                                    send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
+                                    send_iter, send_iter, kStageEvictFirst);
+                                ++send_iter;
+                            }
+                        }
+                        has_pending = true;
+                        pend_start = b_start;
+                        pend_end = b_end;
                     }
-                    __syncwarp();
-                    for (int p = b_start + lane_id; p < b_end; p += 32) {
-                        const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
-                        st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                    if (has_pending) {
+                        if (lane_id == 0) {
+                            tma_store_wait_complete<0>();
+                            tma_global_fence();
+                            fence_release_sys();
+                        }
+                        __syncwarp();
+                        for (int p = pend_start + lane_id; p < pend_end; p += 32) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                        }
+                        __syncwarp();
                     }
-                    __syncwarp();
+                } else {
+                    for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
+                        const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+                        if (lane_id == 0) {
+                            if (gslot >= static_cast<size_t>(R)) {
+                                for (int p = b_start; p < b_end; ++p) {
+                                    const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                    wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), gslot + 1 - static_cast<size_t>(R),
+                                                 rank, sm_id, dst_peer, "c1_picked");
+                                }
+                            }
+                            const uint32_t batch_base_iter = send_iter;
+                            uint32_t batch_local_iter = 0;
+                            for (int p = b_start; p < b_end; ++p) {
+                                const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                                uint8_t* dst_base = peer_send_st_ptr(0, gslot, dst_peer);
+                                for (size_t k = 0; k < nt; ++k) {
+                                    const size_t ti = t0 + k;
+                                    const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
+                                    const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
+                                    const int step = static_cast<int>(valid_s * tile_row_bytes);
+                                    pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
+                                        send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
+                                        send_iter++, batch_local_iter++, kStageEvictFirst);
+                                }
+                            }
+                            drain_store_ring_and_fence<kStages, kStoreDepth>(send_meta, batch_base_iter, batch_local_iter);
+                            fence_release_sys();
+                        }
+                        __syncwarp();
+                        for (int p = b_start + lane_id; p < b_end; p += 32) {
+                            const int dst_peer = (local_rank + 1 + ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
+                            st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                        }
+                        __syncwarp();
+                    }
+                }
+            }
+            if constexpr (kPipeSig) {
+                if (lane_id == 0) {
+                    drain_recv_store_ring<kStages, kStoreDepth>(send_meta, send_iter);
                 }
             }
         } else if (warp_id == 2) {
@@ -594,7 +759,7 @@ pace_sg_tma_3d_kernel(
         }
     } else if constexpr (kNumNodes > 1 && kNlr == 1) {
         // Regime C: Pure-RDMA Multi-Node 3D TMA (p2p_domain_size=1, 4 warps = 128 threads)
-        ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+        ncclGin gin = make_gin(dev_comm, sm_id);
         ncclTeam world = ncclTeamWorld(dev_comm);
 
         if (warp_id == 0) {
@@ -627,6 +792,31 @@ pace_sg_tma_3d_kernel(
         } else if (warp_id == 1) {
             if (lane_id == 0) {
                 uint32_t send_iter = 0;
+                bool rdma_started_signaled = false;
+                (void)rdma_started_signaled;
+                auto issue_rdma_put = [&](int target_node, size_t gslot_v, size_t nbytes) {
+                    gin_lock_opt(&s_gin_lock);
+                    if constexpr (kGinOpt != 0) {
+                        gin.put(world, target_node, gin_win, rdma_recv_offset(node_id, gslot_v),
+                                gin_win, rdma_send_offset(target_node, gslot_v),
+                                nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()},
+                                ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                cuda::thread_scope_system, cuda::thread_scope_device,
+                                ncclGinOptFlagsDefault);
+                    } else {
+                        gin.put(world, target_node, gin_win, rdma_recv_offset(node_id, gslot_v),
+                                gin_win, rdma_send_offset(target_node, gslot_v),
+                                nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                    }
+                    gin_unlock_opt(&s_gin_lock);
+                    if constexpr (kDeferSelf) {
+                        if (!rdma_started_signaled) {
+                            __threadfence_block();
+                            *reinterpret_cast<volatile int*>(&s_rdma_started) = 1;
+                            rdma_started_signaled = true;
+                        }
+                    }
+                };
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
@@ -636,32 +826,80 @@ pace_sg_tma_3d_kernel(
                     const size_t last_valid_s = (box_S < S_chunk - last_s_off) ? box_S : (S_chunk - last_s_off);
                     const size_t valid_slot_bytes = (nt - 1) * tile_bytes + last_valid_s * tile_row_bytes;
 
-                    for (int n = 0; n < kNumNodes - 1; ++n) {
-                        const int dst_node = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes;
-                        if (gslot >= static_cast<size_t>(R)) {
-                            const uint64_t wait_val = gslot + 1 - static_cast<size_t>(R);
-                            LOOP_READ_GIN_SIGNAL_64GE(wait_val, gin.readSignal(rdma_picked_sig_r_index(dst_node)),
-                                                      dst_node, static_cast<int>(sm_id));
+                    if constexpr (kPipeSig) {
+                        bool has_pending = false;
+                        int pending_dst = -1;
+                        for (int n = 0; n < kNumNodes - 1; ++n) {
+                            const int dst_node = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes;
+                            if (gslot >= static_cast<size_t>(R)) {
+                                const uint64_t wait_val = gslot + 1 - static_cast<size_t>(R);
+                                if (has_pending && gin.readSignal(rdma_picked_sig_r_index(dst_node)) < wait_val) {
+                                    tma_store_wait_complete<0>();
+                                    tma_global_fence();
+                                    fence_release_sys();
+                                    issue_rdma_put(pending_dst, gslot, valid_slot_bytes);
+                                    has_pending = false;
+                                }
+                                LOOP_READ_GIN_SIGNAL_64GE(wait_val, gin.readSignal(rdma_picked_sig_r_index(dst_node)),
+                                                          dst_node, static_cast<int>(sm_id));
+                            }
+                            uint8_t* dst_base = reinterpret_cast<uint8_t*>(gin_win_ptr) + rdma_send_offset(dst_node, gslot);
+                            const size_t flush_at = (static_cast<size_t>(kStoreDepth) < nt)
+                                ? static_cast<size_t>(kStoreDepth)
+                                : nt;
+                            for (size_t k = 0; k < nt; ++k) {
+                                const size_t ti = t0 + k;
+                                const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
+                                const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
+                                const int step = static_cast<int>(valid_s * tile_row_bytes);
+                                pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
+                                    send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
+                                    send_iter, send_iter, kStageEvictFirst);
+                                ++send_iter;
+                                if (has_pending && (k + 1 == flush_at)) {
+                                    tma_store_wait_complete_n<kStoreDepth>(static_cast<int>(flush_at));
+                                    tma_global_fence();
+                                    fence_release_sys();
+                                    issue_rdma_put(pending_dst, gslot, valid_slot_bytes);
+                                    has_pending = false;
+                                }
+                            }
+                            has_pending = true;
+                            pending_dst = dst_node;
                         }
-                        uint8_t* dst_base = reinterpret_cast<uint8_t*>(gin_win_ptr) + rdma_send_offset(dst_node, gslot);
-                        const uint32_t peer_base_iter = send_iter;
-                        uint32_t peer_local_iter = 0;
-                        for (size_t k = 0; k < nt; ++k) {
-                            const size_t ti = t0 + k;
-                            const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
-                            const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
-                            const int step = static_cast<int>(valid_s * tile_row_bytes);
-                            pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
-                                send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
-                                send_iter++, peer_local_iter++);
+                        if (has_pending) {
+                            tma_store_wait_complete<0>();
+                            tma_global_fence();
+                            fence_release_sys();
+                            issue_rdma_put(pending_dst, gslot, valid_slot_bytes);
                         }
-                        drain_store_ring_and_fence<kStages, kStoreDepth, true>(send_meta, peer_base_iter, peer_local_iter);
-                        pace_sg::sg_gin_lock(&s_gin_lock);
-                        gin.put(world, dst_node, gin_win, rdma_recv_offset(node_id, gslot),
-                                gin_win, rdma_send_offset(dst_node, gslot),
-                                valid_slot_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
-                        pace_sg::sg_gin_unlock(&s_gin_lock);
+                    } else {
+                        for (int n = 0; n < kNumNodes - 1; ++n) {
+                            const int dst_node = (node_id + 1 + ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes;
+                            if (gslot >= static_cast<size_t>(R)) {
+                                const uint64_t wait_val = gslot + 1 - static_cast<size_t>(R);
+                                LOOP_READ_GIN_SIGNAL_64GE(wait_val, gin.readSignal(rdma_picked_sig_r_index(dst_node)),
+                                                          dst_node, static_cast<int>(sm_id));
+                            }
+                            uint8_t* dst_base = reinterpret_cast<uint8_t*>(gin_win_ptr) + rdma_send_offset(dst_node, gslot);
+                            const uint32_t peer_base_iter = send_iter;
+                            uint32_t peer_local_iter = 0;
+                            for (size_t k = 0; k < nt; ++k) {
+                                const size_t ti = t0 + k;
+                                const size_t s_off = ((num_h_tiles == 1) ? ti : (ti / num_h_tiles)) * box_S;
+                                const size_t valid_s = (box_S < S_chunk - s_off) ? box_S : (S_chunk - s_off);
+                                const int step = static_cast<int>(valid_s * tile_row_bytes);
+                                pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
+                                    send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
+                                    send_iter++, peer_local_iter++, kStageEvictFirst);
+                            }
+                            drain_store_ring_and_fence<kStages, kStoreDepth, true>(send_meta, peer_base_iter, peer_local_iter);
+                            issue_rdma_put(dst_node, gslot, valid_slot_bytes);
+                        }
                     }
+                }
+                if constexpr (kPipeSig) {
+                    drain_recv_store_ring<kStages, kStoreDepth>(send_meta, send_iter);
                 }
                 if (seg_batch > 0) {
                     // No network wait at kernel exit: my_rdma_send_st_ptr is persistent
@@ -682,6 +920,11 @@ pace_sg_tma_3d_kernel(
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                     const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                    if constexpr (kDeferSelf) {
+                        if (slot_idx == 0) {
+                            while (*reinterpret_cast<volatile int*>(&s_rdma_started) == 0) {}
+                        }
+                    }
                     emit_self_load_tiles(recv_meta, recv_smem, in_tmap, rank, t0, nt,
                                          num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_bytes_i32, recv_iter);
                     pace_sg::SgBitset<kNodeWords> done_bits;
@@ -727,6 +970,10 @@ pace_sg_tma_3d_kernel(
         } else if (warp_id == 3) {
             if (lane_id == 0) {
                 uint32_t recv_iter = 0;
+                const uint32_t eff_coalesce = (kRdmaAckCoalesce > 1)
+                    ? static_cast<uint32_t>((kRdmaAckCoalesce < (R / 2)) ? kRdmaAckCoalesce : ((R / 2) > 1 ? (R / 2) : 1))
+                    : 1u;
+                (void)eff_coalesce;
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                     const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
@@ -747,9 +994,22 @@ pace_sg_tma_3d_kernel(
                                 src_node = recv_peer_ring[stage];
                             }
                             if (k + 1 == nt) {
-                                pace_sg::sg_gin_lock(&s_gin_lock);
-                                gin.signal(world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
-                                pace_sg::sg_gin_unlock(&s_gin_lock);
+                                if constexpr (kRdmaAckCoalesce > 1) {
+                                    const uint32_t cnt = recv_ack_pending[src_node] + 1u;
+                                    if (cnt >= eff_coalesce || (slot_idx + 1 == seg_batch)) {
+                                        gin_lock_opt(&s_gin_lock);
+                                        gin.signal(world, src_node,
+                                                   ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                        gin_unlock_opt(&s_gin_lock);
+                                        recv_ack_pending[src_node] = 0u;
+                                    } else {
+                                        recv_ack_pending[src_node] = cnt;
+                                    }
+                                } else {
+                                    gin_lock_opt(&s_gin_lock);
+                                    gin.signal(world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                    gin_unlock_opt(&s_gin_lock);
+                                }
                             }
                             const void* smem_slot = recv_smem + static_cast<size_t>(stage) * kChunkBytes;
                             if constexpr (kOutUse3D) {
@@ -780,8 +1040,17 @@ pace_sg_tma_3d_kernel(
         }
     } else {
         // Regime D: Hierarchical Multi-Node NVLink + RDMA 3D TMA (6 warps = 192 threads)
-        ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+        ncclGin gin = make_gin(dev_comm, sm_id);
         ncclTeam world = ncclTeamWorld(dev_comm);
+        auto pick_dst_node = [&](int n) -> int {
+            if constexpr (kPipeSig) {
+                return (n < kNumNodes - 1)
+                    ? ((node_id + 1 + ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes)
+                    : node_id;
+            } else {
+                return (node_id + ((n + static_cast<int>(sm_id)) % kNumNodes)) % kNumNodes;
+            }
+        };
 
         if (warp_id == 0) {
             if (lane_id == 0) {
@@ -790,7 +1059,7 @@ pace_sg_tma_3d_kernel(
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                     const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
                     for (int n = 0; n < kNumNodes; ++n) {
-                        const int dst_node = (node_id + ((n + static_cast<int>(sm_id)) % kNumNodes)) % kNumNodes;
+                        const int dst_node = pick_dst_node(n);
                         for (int p = 0; p < kNlr; ++p) {
                             const int dst_local = (local_rank + ((p + static_cast<int>(sm_id)) % kNlr)) % kNlr;
                             if (dst_node == node_id && dst_local == local_rank) continue;
@@ -826,7 +1095,7 @@ pace_sg_tma_3d_kernel(
                 const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                 const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
                 for (int n = 0; n < kNumNodes; ++n) {
-                    const int dst_node = (node_id + ((n + static_cast<int>(sm_id)) % kNumNodes)) % kNumNodes;
+                    const int dst_node = pick_dst_node(n);
                     for (int b_start = 0; b_start < kNlr; b_start += batch_sz) {
                         const int b_end = (b_start + batch_sz < kNlr) ? (b_start + batch_sz) : kNlr;
                         if (lane_id == 0) {
@@ -851,7 +1120,7 @@ pace_sg_tma_3d_kernel(
                                     const int step = static_cast<int>(valid_s * tile_row_bytes);
                                     pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
                                         send_meta, send_smem, kChunkBytes, dst_base + k * tile_bytes, step,
-                                        send_iter++, batch_local_iter++);
+                                        send_iter++, batch_local_iter++, kStageEvictFirst);
                                 }
                             }
                             if (batch_local_iter > 0) {
@@ -866,6 +1135,12 @@ pace_sg_tma_3d_kernel(
                             st_relaxed_sys_global(c1_done_st_ptr(dst_node, dst_local), gslot + 1);
                         }
                         __syncwarp();
+                    }
+                    if constexpr (kDeferSelf) {
+                        if (slot_idx == 0 && n == 0 && lane_id == 0) {
+                            __threadfence_block();
+                            *reinterpret_cast<volatile int*>(&s_rdma_started) = 1;
+                        }
                     }
                 }
             }
@@ -907,29 +1182,58 @@ pace_sg_tma_3d_kernel(
                                 LOOP_READ_GIN_SIGNAL_64GE(wait_val, gin.readSignal(rdma_picked_sig_r_index(dst_node)),
                                                           dst_node * kNlr + local_rank, static_cast<int>(sm_id));
                             }
-                            __threadfence_system();
+                            if constexpr (kGinOpt != 0) {
+                                fence_release_sys();
+                            } else {
+                                __threadfence_system();
+                            }
                             const int target = dst_node * kNlr + local_rank;
                             const uint64_t dst_base = rdma_recv_offset(node_id, gslot);
                             const uint64_t src_base = rdma_send_offset(dst_node, gslot);
-                            pace_sg::sg_gin_lock(&s_gin_lock);
+                            gin_lock_opt(&s_gin_lock);
                             if (valid_sub_bytes >= slot_bytes) {
                                 const size_t batch_bytes = slot_bytes * static_cast<size_t>(kNlr);
-                                gin.put(world, target, gin_win, dst_base, gin_win, src_base,
-                                        batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                if constexpr (kGinOpt != 0) {
+                                    gin.put(world, target, gin_win, dst_base, gin_win, src_base,
+                                            batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()},
+                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                            cuda::thread_scope_system, cuda::thread_scope_device,
+                                            ncclGinOptFlagsDefault);
+                                } else {
+                                    gin.put(world, target, gin_win, dst_base, gin_win, src_base,
+                                            batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                }
                             } else {
                                 for (int s = 0; s < kNlr; ++s) {
                                     const uint64_t sub_off = static_cast<uint64_t>(s) * slot_bytes;
                                     if (s < kNlr - 1) {
-                                        gin.put(world, target, gin_win, dst_base + sub_off,
-                                                gin_win, src_base + sub_off, valid_sub_bytes, ncclGin_None{});
+                                        if constexpr (kGinOpt != 0) {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes,
+                                                    ncclGin_None{}, ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                                    cuda::thread_scope_system, cuda::thread_scope_device,
+                                                    ncclGinOptFlagsAggregateRequests);
+                                        } else {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes, ncclGin_None{});
+                                        }
                                     } else {
-                                        gin.put(world, target, gin_win, dst_base + sub_off,
-                                                gin_win, src_base + sub_off, valid_sub_bytes,
-                                                ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                        if constexpr (kGinOpt != 0) {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes,
+                                                    ncclGin_SignalInc{rdma_ready_sig_w_index()},
+                                                    ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                                    cuda::thread_scope_system, cuda::thread_scope_device,
+                                                    ncclGinOptFlagsDefault);
+                                        } else {
+                                            gin.put(world, target, gin_win, dst_base + sub_off,
+                                                    gin_win, src_base + sub_off, valid_sub_bytes,
+                                                    ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                        }
                                     }
                                 }
                             }
-                            pace_sg::sg_gin_unlock(&s_gin_lock);
+                            gin_unlock_opt(&s_gin_lock);
                         }
                         __syncwarp();
                     }
@@ -1000,6 +1304,11 @@ pace_sg_tma_3d_kernel(
                     const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                     const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
                     const size_t nt = (tiles_per_slot < tile_end - t0) ? tiles_per_slot : (tile_end - t0);
+                    if constexpr (kDeferSelf) {
+                        if (slot_idx == 0) {
+                            while (*reinterpret_cast<volatile int*>(&s_rdma_started) == 0) {}
+                        }
+                    }
                     emit_self_load_tiles(recv_meta, recv_smem, in_tmap, rank, t0, nt,
                                          num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_bytes_i32, recv_iter);
                     pace_sg::SgBitset<kNlrWords> nvl_done;
@@ -1009,15 +1318,15 @@ pace_sg_tma_3d_kernel(
                     int nvl_cnt = 0;
                     int rdma_cnt = 0;
                     auto bt = clock64();
-                    while (nvl_cnt < kNlr - 1 || rdma_cnt < kNumNodes - 1) {
-                        bool progressed = false;
+                    auto poll_nvl = [&]() -> bool {
+                        bool got = false;
                         for (int p = 0; p < kNlr - 1; ++p) {
                             const int src_local = (local_rank + kNlr - 1 - ((p + static_cast<int>(sm_id)) % (kNlr - 1))) % kNlr;
                             if (nvl_done.test(src_local)) continue;
                             if (ld_acquire_sys_global(c2_got_ld_ptr(node_id, src_local)) < gslot + 1) continue;
                             nvl_done.set(src_local);
                             ++nvl_cnt;
-                            progressed = true;
+                            got = true;
                             const uint8_t* src_base = my_send_ld_ptr(gslot, src_local);
                             const int src_rank = node_id * kNlr + src_local;
                             for (size_t k = 0; k < nt; ++k) {
@@ -1035,13 +1344,17 @@ pace_sg_tma_3d_kernel(
                                 ++recv_iter;
                             }
                         }
+                        return got;
+                    };
+                    auto poll_rdma = [&]() -> bool {
+                        bool got = false;
                         for (int n = 0; n < kNumNodes - 1; ++n) {
                             const int src_node = (node_id + kNumNodes - 1 - ((n + static_cast<int>(sm_id)) % (kNumNodes - 1))) % kNumNodes;
                             if (rdma_done.test(src_node)) continue;
                             if (gin.readSignal(rdma_ready_sig_r_index(src_node)) < gslot + 1) continue;
                             rdma_done.set(src_node);
                             ++rdma_cnt;
-                            progressed = true;
+                            got = true;
                             for (int p = 0; p < kNlr; ++p) {
                                 const int src_local = (local_rank + ((p + static_cast<int>(sm_id)) % kNlr)) % kNlr;
                                 const uint8_t* src_base = my_recv_ptr(src_node, src_local, gslot);
@@ -1063,6 +1376,17 @@ pace_sg_tma_3d_kernel(
                                 }
                             }
                         }
+                        return got;
+                    };
+                    while (nvl_cnt < kNlr - 1 || rdma_cnt < kNumNodes - 1) {
+                        bool progressed = false;
+                        if constexpr (kPipeSig) {
+                            if (rdma_cnt < kNumNodes - 1 && poll_rdma()) progressed = true;
+                            if (nvl_cnt < kNlr - 1 && poll_nvl()) progressed = true;
+                        } else {
+                            if (poll_nvl()) progressed = true;
+                            if (poll_rdma()) progressed = true;
+                        }
                         if (progressed) {
                             bt = clock64();
                         } else if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
@@ -1077,6 +1401,10 @@ pace_sg_tma_3d_kernel(
         } else if (warp_id == 5) {
             // Recv 3D/1D TMA Store + batched local c2_ack / remote GIN rdma_picked ack
             uint32_t recv_iter = 0;
+            const uint32_t eff_coalesce = (kRdmaAckCoalesce > 1)
+                ? static_cast<uint32_t>((kRdmaAckCoalesce < (R / 2)) ? kRdmaAckCoalesce : ((R / 2) > 1 ? (R / 2) : 1))
+                : 1u;
+            (void)eff_coalesce;
             for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
                 const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
                 const size_t t0 = tile_start + static_cast<size_t>(slot_idx) * tiles_per_slot;
@@ -1104,10 +1432,23 @@ pace_sg_tma_3d_kernel(
                             if (k + 1 == nt) {
                                 const int src_node = src_rank / kNlr;
                                 if (src_node != node_id && is_last_rdma_sub) {
-                                    pace_sg::sg_gin_lock(&s_gin_lock);
-                                    gin.signal(world, src_node * kNlr + local_rank,
-                                               ncclGin_SignalInc{rdma_picked_sig_w_index()});
-                                    pace_sg::sg_gin_unlock(&s_gin_lock);
+                                    if constexpr (kRdmaAckCoalesce > 1) {
+                                        const uint32_t cnt = recv_ack_pending[src_node] + 1u;
+                                        if (cnt >= eff_coalesce || (slot_idx + 1 == seg_batch)) {
+                                            gin_lock_opt(&s_gin_lock);
+                                            gin.signal(world, src_node * kNlr + local_rank,
+                                                       ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                            gin_unlock_opt(&s_gin_lock);
+                                            recv_ack_pending[src_node] = 0u;
+                                        } else {
+                                            recv_ack_pending[src_node] = cnt;
+                                        }
+                                    } else {
+                                        gin_lock_opt(&s_gin_lock);
+                                        gin.signal(world, src_node * kNlr + local_rank,
+                                                   ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                        gin_unlock_opt(&s_gin_lock);
+                                    }
                                 }
                             }
                             const void* smem_slot = recv_smem + static_cast<size_t>(stage) * kChunkBytes;

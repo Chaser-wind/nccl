@@ -48,24 +48,81 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
+        auto parse_env_int = [](const char* name, int default_val) -> int {
+            if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0') {
+                return std::atoi(v);
+            }
+            return default_val;
+        };
+        const int tma_opt = parse_env_int("PACE_SG_TMA_OPT", 1);
+
+        int eff_unroll = unroll;
+        int eff_nvl_ring = nvl_ring;
+        int eff_rdma_ring = rdma_ring;
+        int eff_num_sms = num_sms;
+
+        if (eff_num_sms > 0) {
+            if (num_nodes == 1 && comm.topo.nvl_local_ranks > comm.topo.num_local_ranks && eff_num_sms <= 32) {
+                // MNNVL hypernode (e.g. 4x4 NVL16): Python only saw num_local_ranks != num_ranks
+                // and picked multinode unroll=16 instead of single-node Blackwell unroll=32.
+                const int mnnvl_u = parse_env_int("PACE_SG_MNNVL_UNROLL", -1);
+                if (mnnvl_u > 0) {
+                    eff_unroll = mnnvl_u;
+                } else if (mnnvl_u < 0 && tma_opt != 0 && eff_unroll == 16 && comm.topo.nvl_local_ranks <= 36) {
+                    eff_unroll = 32;
+                }
+            } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
+                // Hierarchical NVLink + IB (e.g. 2x4 IB): deeper RDMA ring hides credit RTT at 256M.
+                const int ib_ring = parse_env_int("PACE_SG_IB_RING", -1);
+                if (ib_ring > 0) {
+                    eff_rdma_ring = ib_ring;
+                } else if (ib_ring < 0 && tma_opt != 0 && eff_rdma_ring == 4 && comm.topo.num_ranks <= 32) {
+                    eff_rdma_ring = 8;
+                }
+                const int ib_u = parse_env_int("PACE_SG_IB_UNROLL", 0);
+                if (ib_u > 0) {
+                    eff_unroll = ib_u;
+                }
+            } else if (num_nodes > 1 && comm.topo.nvl_local_ranks == 1) {
+                // Pure RDMA (p2p_domain_size=1): allow A/B testing SM budget (e.g. 8 vs 16) & unroll.
+                const int rdma_sms = parse_env_int("PACE_SG_RDMA_SMS", 0);
+                if (rdma_sms > 0) {
+                    eff_num_sms = rdma_sms;
+                }
+                const int rdma_u = parse_env_int("PACE_SG_RDMA_UNROLL", 0);
+                if (rdma_u > 0) {
+                    eff_unroll = rdma_u;
+                }
+                const int rdma_ring_ov = parse_env_int("PACE_SG_RDMA_RING", 0);
+                if (rdma_ring_ov > 0) {
+                    eff_rdma_ring = rdma_ring_ov;
+                }
+            }
+        }
+
+        comm.launch.unroll = eff_unroll;
+        comm.launch.nvl_ring = eff_nvl_ring;
+        comm.launch.rdma_ring = eff_rdma_ring;
+        comm.launch.num_sms = eff_num_sms;
+
         // R = max(nvl_ring, rdma_ring) is the actual ring depth used by the
         // push-based SG p2p protocol (slot % R). The send_area must be sized
         // for R slots, not nvl_ring, otherwise rdma_ring > nvl_ring would
         // overflow the send buffer.
-        const int R = std::max(1, std::max(nvl_ring, rdma_ring));
+        const int R = std::max(1, std::max(eff_nvl_ring, eff_rdma_ring));
         if (comm.launch.nvl_ring == 0 && comm.launch.rdma_ring == 0) {
             comm.launch.rdma_ring = R;
         }
-        const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * unroll * std::max(num_sms, 1);
+        const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * eff_unroll * std::max(eff_num_sms, 1);
         const size_t batch_slot_bytes = slot_bytes * comm.topo.nvl_local_ranks;
         const size_t send_area = batch_slot_bytes * R * num_nodes;
         const size_t recv_area = (num_nodes == 1) ? 0 : batch_slot_bytes * R * num_nodes;
         comm.buffer.buffer_bytes = send_area + recv_area;
-        if (num_sms == 0) {
+        if (eff_num_sms == 0) {
             comm.transport.host_cord_mode = ZeroSmHostCordMode::SG;
             comm.transport.host_cord_slot_bytes = slot_bytes;
         }
-        if (num_sms == 0 && d2d_over_p2p) {
+        if (eff_num_sms == 0 && d2d_over_p2p) {
             if (comm.topo.nvl_local_ranks > 1) {
                 comm.buffer.scratch_bytes = slot_bytes;
             } else if (comm.topo.rank == 0) {
@@ -73,13 +130,13 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                        comm.topo.rank, comm.topo.nvl_local_ranks);
             }
         }
-        comm.transport.gin_sigs = num_nodes * 2 * std::max(1, num_sms);
-        comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
+        comm.transport.gin_sigs = num_nodes * 2 * std::max(1, eff_num_sms);
+        comm.transport.gin_qps = std::max(GIN_QPS, eff_num_sms);
 
         const size_t nlr = static_cast<size_t>(comm.topo.nvl_local_ranks);
         const size_t nn = static_cast<size_t>(num_nodes);
-        if (num_sms > 0) {
-            const size_t sms = static_cast<size_t>(num_sms);
+        if (eff_num_sms > 0) {
+            const size_t sms = static_cast<size_t>(eff_num_sms);
             const size_t p2p_bytes = align_up(nlr * sizeof(void*), static_cast<size_t>(128));
             const size_t sig_base_off = (p2p_bytes > 1024) ? p2p_bytes : 1024;
             const size_t sig_u64s =

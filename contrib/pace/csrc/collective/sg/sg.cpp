@@ -1757,11 +1757,19 @@ void scattergather_kernel_func(
         (in_D_bytes % 16) == 0 &&
         (in_D_bytes / 8) <= 256 &&
         rdma_unroll >= 1) {
-        constexpr size_t kTma3dChunkBytes = 16384;
+        auto parse_env_int = [](const char* name, int default_val) -> int {
+            if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0') {
+                return std::atoi(v);
+            }
+            return default_val;
+        };
+        const int tma_opt = parse_env_int("PACE_SG_TMA_OPT", 1);
         const size_t slot_bytes = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
+        const int chunk_kb_req = parse_env_int("PACE_SG_TMA_CHUNK_KB", 16);
+        const size_t kTma3dChunkBytes = (chunk_kb_req == 32 && slot_bytes >= 32768) ? 32768 : 16384;
         const int device_smem = pace::jit::get_device_smem_bytes();
-        const int ack_prog_bytes = (num_nodes > 1 && num_local_ranks >= 2)
-            ? (num_nodes * static_cast<int>(sizeof(uint32_t)))
+        const int ack_prog_bytes = (num_nodes > 1)
+            ? (2 * num_nodes * static_cast<int>(sizeof(uint32_t)))
             : 0;
         const int meta_pad_bytes = static_cast<int>(
             align_up(static_cast<size_t>(512 + ack_prog_bytes), static_cast<size_t>(1024)));
@@ -1770,7 +1778,7 @@ void scattergather_kernel_func(
         // freeing 32 KiB SMEM so Hopper/Blackwell reaches kStages=7 (224 KiB + 1 KiB meta <= 227 KiB).
         int tma3d_stages = 0;
         int smem_bytes = 0;
-        for (int cand : {7, 6, 5, 4, 2}) {
+        for (int cand : {7, 6, 5, 4, 3, 2}) {
             const int need = meta_pad_bytes + (2 * cand) * static_cast<int>(kTma3dChunkBytes);
             if (need <= device_smem) {
                 tma3d_stages = cand;
@@ -1929,11 +1937,16 @@ void scattergather_kernel_func(
             if (all_tma3d_ok) {
                 const unsigned block_threads = (num_nodes > 1 && num_local_ranks >= 2) ? 192u : 128u;
                 int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
-                int signal_batch_override = 0;
-                if (const char* env_sb = std::getenv("PACE_SG_SIGNAL_BATCH"); env_sb != nullptr && env_sb[0] != '\0') {
-                    const int parsed = std::atoi(env_sb);
-                    if (parsed > 0) signal_batch_override = parsed;
-                }
+                const int signal_batch_override = std::max(0, parse_env_int("PACE_SG_SIGNAL_BATCH", 0));
+                const int pipe_sig = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+                const int gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 1 : 0);
+                const int gin_opt = (gin_opt_raw == 1 || gin_opt_raw == 2) ? gin_opt_raw : 0;
+                const int defer_self = (parse_env_int("PACE_SG_DEFER_SELF", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+                const int subslot_kb_raw = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", tma_opt ? 64 : 0);
+                const int subslot_bytes = (subslot_kb_raw > 0) ? (subslot_kb_raw * 1024) : 131072;
+                const int ack_coalesce_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 0);
+                const int ack_coalesce = (ack_coalesce_raw > 1) ? ack_coalesce_raw : 0;
+                const int l2_stage_keep = (parse_env_int("PACE_SG_L2_STAGE_KEEP", 0) != 0) ? 1 : 0;
                 for (int i = 0; i < num_tensors; ++i) {
                     const auto& plan = plans[static_cast<size_t>(i)];
                     if (plan.empty) continue;
@@ -1944,8 +1957,29 @@ void scattergather_kernel_func(
                         << "_sd" << scatter_dim
                         << "_o3d" << (plan.out_use_3d ? 1 : 0)
                         << "_s" << tma3d_stages;
+                    if (kTma3dChunkBytes != 16384) {
+                        tag << "_cb" << kTma3dChunkBytes;
+                    }
                     if (signal_batch_override > 0) {
                         tag << "_sb" << signal_batch_override;
+                    }
+                    if (pipe_sig != 0) {
+                        tag << "_ps" << pipe_sig;
+                    }
+                    if (gin_opt != 0) {
+                        tag << "_go" << gin_opt;
+                    }
+                    if (defer_self != 0) {
+                        tag << "_ds" << defer_self;
+                    }
+                    if (subslot_bytes != 131072) {
+                        tag << "_ss" << (subslot_bytes / 1024);
+                    }
+                    if (ack_coalesce > 1) {
+                        tag << "_ac" << ack_coalesce;
+                    }
+                    if (l2_stage_keep != 0) {
+                        tag << "_l2" << l2_stage_keep;
                     }
                     std::ostringstream src;
                     src << "#define PACE_SG_TMA3D_NLR " << num_local_ranks << "\n"
@@ -1953,7 +1987,14 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_SCATTER_DIM " << scatter_dim << "\n"
                         << "#define PACE_SG_TMA3D_OUT_USE_3D " << (plan.out_use_3d ? 1 : 0) << "\n"
                         << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
+                        << "#define PACE_SG_TMA3D_CHUNK_BYTES " << kTma3dChunkBytes << "\n"
                         << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_override << "\n"
+                        << "#define PACE_SG_TMA3D_PIPE_SIG " << pipe_sig << "\n"
+                        << "#define PACE_SG_TMA3D_GIN_OPT " << gin_opt << "\n"
+                        << "#define PACE_SG_TMA3D_DEFER_SELF " << defer_self << "\n"
+                        << "#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES " << subslot_bytes << "\n"
+                        << "#define PACE_SG_TMA3D_RDMA_ACK_COALESCE " << ack_coalesce << "\n"
+                        << "#define PACE_SG_TMA3D_L2_STAGE_KEEP " << l2_stage_keep << "\n"
                         << "#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n";
 
                     const auto kernel = rt.compile(tag.str(), src.str());

@@ -118,12 +118,19 @@ private:
     size_t slot_bytes_ = 0;
     size_t sub_slot_bytes_ = 0;
     size_t inter_sub_slot_bytes_ = 0;
+    size_t inter_eff_sub_slot_bytes_ = 0;
     size_t inter_recv_base_ = 0;
     size_t inter_send_base_ = 0;
     size_t sig_base_offset_ = 0;
     bool allow_nccl_comm_ = true;
     bool use_gin_inter_ = false;
+    bool gin_split_ctx_ = false;
+    bool gin_async_flush_ = false;
+    bool direct_sync_stream_ = false;
+    bool use_kernel_cache_ = false;
+    int gin_sharing_mode_ = 0;
     uint64_t* gin_seq_buf_ = nullptr;
+    uint64_t* gin_req_buf_ = nullptr;
 
     std::vector<uint64_t> send_seq_;
     std::vector<uint64_t> recv_seq_;

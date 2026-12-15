@@ -129,10 +129,30 @@ std::string resolve_pp_sm_inter_backend() {
         "'; expected 'auto', 'gin', or 'ib_verbs'");
 }
 
-int resolve_pp_gin_sms() {
-    const char* env = std::getenv("PACE_PP_GIN_SMS");
+bool resolve_bool_env(const char* name, bool default_val) {
+    const char* env = std::getenv(name);
     if (env == nullptr || env[0] == '\0') {
-        return 0;
+        return default_val;
+    }
+    std::string val(env);
+    for (char& c : val) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (val == "auto") return default_val;
+    if (val == "1" || val == "true" || val == "on") return true;
+    if (val == "0" || val == "false" || val == "off") return false;
+    throw std::invalid_argument(
+        std::string("Invalid ") + name + "='" + env + "'; expected '0', '1', or 'auto'");
+}
+
+bool resolve_pp_sm_opt() {
+    return resolve_bool_env("PACE_PP_SM_OPT", true);
+}
+
+int resolve_nonneg_int_env(const char* name, int default_val) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return default_val;
     }
     std::string raw(env);
     size_t start = 0;
@@ -144,17 +164,107 @@ int resolve_pp_gin_sms() {
         --end;
     }
     if (start == end) {
-        return 0;
+        return default_val;
     }
     const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return default_val;
+    }
+    errno = 0;
+    char* endptr = nullptr;
+    const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val < 0 || val > INT_MAX) {
+        throw std::invalid_argument(
+            std::string("Invalid ") + name + "='" + raw + "'; expected integer >= 0 or 'auto'");
+    }
+    return static_cast<int>(val);
+}
+
+int resolve_pp_gin_sms(bool sm_opt) {
+    const char* env = std::getenv("PACE_PP_GIN_SMS");
+    if (env == nullptr || env[0] == '\0') {
+        return sm_opt ? 4 : 0;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return sm_opt ? 4 : 0;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return sm_opt ? 4 : 0;
+    }
     errno = 0;
     char* endptr = nullptr;
     const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
     if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val <= 0 || val > INT_MAX) {
         throw std::invalid_argument(
-            "Invalid PACE_PP_GIN_SMS='" + raw + "'; expected integer > 0");
+            "Invalid PACE_PP_GIN_SMS='" + raw + "'; expected integer > 0 or 'auto'");
     }
     return static_cast<int>(val);
+}
+
+size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
+    const char* env = std::getenv("PACE_PP_GIN_CHUNK_KB");
+    if (env == nullptr || env[0] == '\0') {
+        return sm_opt ? 1u : max_sub_slot;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return sm_opt ? 1u : max_sub_slot;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return sm_opt ? 1u : max_sub_slot;
+    }
+    const int chunk_kb = resolve_nonneg_int_env("PACE_PP_GIN_CHUNK_KB", 0);
+    if (chunk_kb <= 0 || max_sub_slot <= kSlotUnitBytes) {
+        return max_sub_slot;
+    }
+    size_t bytes = static_cast<size_t>(chunk_kb) * 1024u;
+    bytes = (bytes / kSlotUnitBytes) * kSlotUnitBytes;
+    if (bytes < kSlotUnitBytes) {
+        bytes = kSlotUnitBytes;
+    }
+    return std::min(bytes, max_sub_slot);
+}
+
+int resolve_pp_gin_sharing_mode(bool sm_opt, bool split_ctx, int nctx, int inter_gin_sms) {
+    if (nctx < inter_gin_sms) {
+        return 0;  // Cross-SM shared context requires GPU-scope sharing mode.
+    }
+    const char* env = std::getenv("PACE_PP_GIN_SHARING_MODE");
+    if (env != nullptr && env[0] != '\0') {
+        std::string val(env);
+        for (char& c : val) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (val == "gpu") return 0;
+        if (val == "cta") return 1;
+        if (val == "thread") return 2;
+        if (val != "auto") {
+            throw std::invalid_argument(
+                "Invalid PACE_PP_GIN_SHARING_MODE='" + std::string(env) +
+                "'; expected 'auto', 'gpu', 'cta', or 'thread'");
+        }
+    }
+    if (!sm_opt) return 0;
+    return split_ctx ? 2 : 1;
 }
 
 }  // namespace
@@ -224,30 +334,64 @@ PPComm::PPComm(int rank,
         // optional all-to-all GIN unless PACE_PP_SM_INTER_BACKEND=ib_verbs.
         inter_gin_sms_ = 0;
         inter_sub_slot_bytes_ = 0;
+        inter_eff_sub_slot_bytes_ = 0;
         use_gin_inter_ = false;
+        gin_split_ctx_ = false;
+        const bool sm_opt = resolve_pp_sm_opt();
+        direct_sync_stream_ = resolve_bool_env("PACE_PP_DIRECT_STREAM", sm_opt);
+        gin_async_flush_ = resolve_bool_env("PACE_PP_GIN_ASYNC_FLUSH", sm_opt);
+        use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
+        gin_sharing_mode_ = 0;
         comm.transport.gin_connection_full = false;
         comm.transport.gin_optional = false;
+        comm.transport.gin_allow_shared_ctx = false;
         comm.transport.gin_sigs = 0;
         comm.transport.gin_qps = 0;
 
         if (num_sms_ > 0 && num_inter_peers_ > 0) {
             const std::string req_backend = resolve_pp_sm_inter_backend();
             if (req_backend != "ib_verbs") {
-                const int req_gin_sms = resolve_pp_gin_sms();
+                const int req_gin_sms = resolve_pp_gin_sms(sm_opt);
+                const bool want_split_ctx = resolve_bool_env("PACE_PP_GIN_SPLIT_CTX", sm_opt);
+                const int env_ctx = resolve_nonneg_int_env("PACE_GIN_CTX_COUNT", 0);
                 compute_pp_gin_layout(
                     num_sms_,
                     req_gin_sms,
                     num_inter_peers_,
                     slot_bytes_,
                     inter_gin_sms_,
-                    inter_sub_slot_bytes_);
+                    inter_sub_slot_bytes_,
+                    want_split_ctx);
                 if (inter_gin_sms_ > 0) {
-                    comm.transport.gin_connection_full = true;
-                    comm.transport.gin_optional = (req_backend == "auto");
-                    comm.transport.gin_qps = static_cast<uint32_t>(inter_gin_sms_);
-                    comm.transport.gin_sigs = static_cast<uint32_t>(
-                        2 * num_inter_peers_ * inter_gin_sms_);
-                } else if (req_backend == "gin") {
+                    const bool can_split = want_split_ctx &&
+                                           (env_ctx == 0 || env_ctx >= 2 * inter_gin_sms_);
+                    if (!can_split && want_split_ctx) {
+                        compute_pp_gin_layout(
+                            num_sms_,
+                            req_gin_sms,
+                            num_inter_peers_,
+                            slot_bytes_,
+                            inter_gin_sms_,
+                            inter_sub_slot_bytes_,
+                            false);
+                    }
+                    if (inter_gin_sms_ > 0) {
+                        gin_split_ctx_ = can_split;
+                        inter_eff_sub_slot_bytes_ = resolve_pp_gin_chunk_bytes(inter_sub_slot_bytes_, sm_opt);
+                        comm.transport.gin_connection_full = true;
+                        comm.transport.gin_optional = (req_backend == "auto");
+                        comm.transport.gin_allow_shared_ctx = true;
+                        if (gin_split_ctx_) {
+                            comm.transport.gin_qps = static_cast<uint32_t>(2 * inter_gin_sms_);
+                            comm.transport.gin_sigs = static_cast<uint32_t>(num_inter_peers_);
+                        } else {
+                            comm.transport.gin_qps = static_cast<uint32_t>(inter_gin_sms_);
+                            comm.transport.gin_sigs = static_cast<uint32_t>(
+                                2 * num_inter_peers_ * inter_gin_sms_);
+                        }
+                    }
+                }
+                if (inter_gin_sms_ == 0 && req_backend == "gin") {
                     throw std::runtime_error(
                         "[PACE PPComm] PACE_PP_SM_INTER_BACKEND=gin requested, but "
                         "num_inter_peers=" + std::to_string(num_inter_peers_) +
@@ -290,18 +434,30 @@ int PPComm::Connect(pybind11::bytearray head_info) {
     if (num_inter_peers_ > 0) {
         if (num_sms_ > 0 && inter_gin_sms_ > 0 && comm.transport.gin_active) {
             use_gin_inter_ = true;
+            const int nctx = static_cast<int>(comm.transport.dev_comm.ginContextCount);
+            if (gin_split_ctx_ && nctx < 2 * inter_gin_sms_) {
+                gin_split_ctx_ = false;
+            }
+            gin_sharing_mode_ = resolve_pp_gin_sharing_mode(
+                resolve_pp_sm_opt(), gin_split_ctx_, nctx, inter_gin_sms_);
             const size_t seq_entries =
                 static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(num_inter_peers_) * 2 +
                 static_cast<size_t>(inter_gin_sms_);
-            const size_t seq_bytes = seq_entries * sizeof(uint64_t);
+            const size_t req_offset_u64 = (seq_entries + 1u) & ~size_t(1u);
+            const size_t req_entries_u64 =
+                static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(send_ring_depth_) * 2u;
+            const size_t seq_bytes = (req_offset_u64 + req_entries_u64) * sizeof(uint64_t);
             try {
                 CUDACHECK(cudaMalloc(&gin_seq_buf_, seq_bytes));
+                gin_req_buf_ = gin_seq_buf_ + req_offset_u64;
                 CUDACHECK(cudaMemsetAsync(gin_seq_buf_, 0, seq_bytes, comm.launch.kstream.stream()));
+                CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
             } catch (...) {
                 if (gin_seq_buf_ != nullptr) {
                     cudaFree(gin_seq_buf_);
                     gin_seq_buf_ = nullptr;
                 }
+                gin_req_buf_ = nullptr;
                 use_gin_inter_ = false;
                 comm.Destroy();
                 throw;
@@ -349,6 +505,11 @@ int PPComm::ConnectNccl(pybind11::bytearray head_info) {
 }
 
 void PPComm::Destroy() {
+    if (comm.launch.last_launch_event.has_value()) {
+        comm.launch.last_launch_event->host_wait();
+        comm.launch.last_launch_event.reset();
+        comm.launch.last_launch_stream = nullptr;
+    }
     if (sm_executor_) {
         if (comm.transport.active) {
             CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
@@ -361,6 +522,7 @@ void PPComm::Destroy() {
         }
         CUDACHECK(cudaFree(gin_seq_buf_));
         gin_seq_buf_ = nullptr;
+        gin_req_buf_ = nullptr;
     }
     use_gin_inter_ = false;
     if (inter_ib_engine_ || inter_ib_transport_ || inter_recv_stream_ != nullptr) {
@@ -790,37 +952,39 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
     auto intra_recv_stream = comm.launch.c2_stream;
     auto inter_send_stream = comm.launch.c3_stream;
 
-    EventHandle entry_evt(user_stream);
     const bool has_intra_sends = !intra_sends.empty();
     const bool has_intra_recvs = !intra_recvs.empty();
     const bool has_inter_sends = !inter_sends.empty();
     const bool has_inter_recvs = !inter_recvs.empty();
     const bool has_self = !self_sends.empty();
 
-    if (has_self) {
-        stream_wait(join_stream, entry_evt);
-        for (size_t i = 0; i < self_sends.size(); ++i) {
-            if (self_sends[i].nbytes > 0 && self_sends[i].ptr != self_recvs[i].ptr) {
-                CUDACHECK(cudaMemcpyAsync(
-                    self_recvs[i].ptr,
-                    self_sends[i].ptr,
-                    self_sends[i].nbytes,
-                    cudaMemcpyDeviceToDevice,
-                    join_stream.stream()));
-            }
-        }
-    }
-
     if (num_sms_ > 0) {
-        if (!has_self && !has_intra_sends && !has_intra_recvs &&
-            !has_inter_sends && !has_inter_recvs) {
-            return entry_evt;
+        const bool has_sm_work =
+            has_intra_sends || has_intra_recvs || has_inter_sends || has_inter_recvs;
+        if (!has_self && !has_sm_work) {
+            return EventHandle(user_stream);
         }
-        if (has_intra_sends || has_intra_recvs || has_inter_sends || has_inter_recvs) {
-            HOST_ASSERT(sm_executor_ != nullptr);
-            if (!has_self) {
-                stream_wait(join_stream, entry_evt);
+        const bool use_direct = direct_sync_stream_ && !async_op;
+        auto launch_stream = use_direct ? user_stream : join_stream;
+        if (!use_direct) {
+            EventHandle entry_evt(user_stream);
+            stream_wait(launch_stream, entry_evt);
+        }
+        comm.SerializeCrossStream(launch_stream);
+        if (has_self) {
+            for (size_t i = 0; i < self_sends.size(); ++i) {
+                if (self_sends[i].nbytes > 0 && self_sends[i].ptr != self_recvs[i].ptr) {
+                    CUDACHECK(cudaMemcpyAsync(
+                        self_recvs[i].ptr,
+                        self_sends[i].ptr,
+                        self_sends[i].nbytes,
+                        cudaMemcpyDeviceToDevice,
+                        launch_stream.stream()));
+                }
             }
+        }
+        if (has_sm_work) {
+            HOST_ASSERT(sm_executor_ != nullptr);
             PPSmBatchInput sm_in{};
             sm_in.intra_sends = &intra_sends;
             sm_in.intra_recvs = &intra_recvs;
@@ -837,9 +1001,14 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.inter_gin_sms = inter_gin_sms_;
             sm_in.kernel_backend = comm.launch.kernel_backend;
             sm_in.use_gin_inter = use_gin_inter_;
+            sm_in.gin_split_ctx = gin_split_ctx_;
+            sm_in.gin_async_flush = gin_async_flush_;
+            sm_in.use_kernel_cache = use_kernel_cache_;
+            sm_in.gin_sharing_mode = gin_sharing_mode_;
             sm_in.slot_bytes = slot_bytes_;
             sm_in.sub_slot_bytes = sub_slot_bytes_;
             sm_in.inter_sub_slot_bytes = inter_sub_slot_bytes_;
+            sm_in.inter_eff_sub_slot_bytes = inter_eff_sub_slot_bytes_;
             sm_in.buffer_bytes = comm.buffer.buffer_bytes;
             sm_in.sig_base_offset = sig_base_offset_;
             sm_in.inter_recv_base = inter_recv_base_;
@@ -849,17 +1018,37 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.dev_comm = comm.transport.dev_comm;
             sm_in.gin_win = comm.buffer.gin_win;
             sm_in.gin_seq_buf = gin_seq_buf_;
+            sm_in.gin_req_buf = gin_req_buf_;
             sm_in.inter_send_seq = &inter_send_seq_;
             sm_in.inter_recv_seq = &inter_recv_seq_;
             sm_in.local_send_cursor = &local_send_cursor_;
             sm_in.inter_ib_engine = inter_ib_engine_.get();
-            sm_executor_->launch_batch(sm_in, join_stream);
+            sm_executor_->launch_batch(sm_in, launch_stream);
         }
-        EventHandle done_evt(join_stream);
+        comm.RecordLaunchStream(launch_stream);
+        if (use_direct) {
+            return *comm.launch.last_launch_event;
+        }
+        EventHandle done_evt(launch_stream);
         if (!async_op) {
             stream_wait(user_stream, done_evt);
         }
         return done_evt;
+    }
+
+    EventHandle entry_evt(user_stream);
+    if (has_self) {
+        stream_wait(join_stream, entry_evt);
+        for (size_t i = 0; i < self_sends.size(); ++i) {
+            if (self_sends[i].nbytes > 0 && self_sends[i].ptr != self_recvs[i].ptr) {
+                CUDACHECK(cudaMemcpyAsync(
+                    self_recvs[i].ptr,
+                    self_sends[i].ptr,
+                    self_sends[i].nbytes,
+                    cudaMemcpyDeviceToDevice,
+                    join_stream.stream()));
+            }
+        }
     }
 
     if (has_intra_sends) {

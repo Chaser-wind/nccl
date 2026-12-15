@@ -33,6 +33,9 @@ namespace pace_rs_cfg {
 #ifndef PACE_RS_HAS_MM_OPT
 constexpr int kMmOpt = 0;
 #endif
+#ifndef PACE_RS_HAS_GIN_OPT
+constexpr int kGinOpt = 0;
+#endif
 }  // namespace pace_rs_cfg
 
 namespace pace_rs {
@@ -54,7 +57,11 @@ constexpr int kRsMultimemProdThreads =
     !kRsMmUsePc ? 256 :
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
     kRsMmUseTmaStage ? 64 :
-    (pace_rs_cfg::kMmOpt == 3 && pace_rs_cfg::kNumNodes == 1 && pace_rs_cfg::kNumLocalRanks > 4) ? 256 : 128;
+    (pace_rs_cfg::kNumNodes == 1)
+        ? ((pace_rs_cfg::kNumLocalRanks > 4)
+               ? 256
+               : ((pace_rs_cfg::kMmOpt == 3) ? 256 : 128))
+        : ((pace_rs_cfg::kMmOpt == 2) ? 256 : 128);
 constexpr int kRsMultimemConsThreads =
     !kRsMmUsePc ? 256 :
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
@@ -62,8 +69,8 @@ constexpr int kRsMultimemConsThreads =
     (pace_rs_cfg::kNumNodes == 1)
         ? ((pace_rs_cfg::kNumLocalRanks > 4)
                ? ((pace_rs_cfg::kMmOpt == 3) ? 256 : 384)
-               : ((pace_rs_cfg::kMmOpt == 3) ? 128 : 256))
-        : ((pace_rs_cfg::kMmOpt == 2) ? 256 : 128);
+               : 256)
+        : ((pace_rs_cfg::kMmOpt == 3) ? 384 : 256);
 constexpr int kRsMultimemLaunchThreads =
     kRsMmUsePc ? (kRsMultimemProdThreads + kRsMultimemConsThreads) : kRsMultimemWgThreads;
 constexpr int kRsMultimemThreads = 256;
@@ -415,7 +422,8 @@ __device__ __forceinline__ size_t rs_mm_reduce_bf16_pass(
             } else if constexpr (kIsFinalOut && kNeedFinalScale) {
                 out_v = rs_bf16x8_scale(out_v, post_scale);
             }
-            rs_mm_st_cs_i4(dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
+            rs_mm_st_stage_i4<(pace_rs_cfg::kMmOpt >= 1 && !kIsFinalOut)>(
+                dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
         }
     }
     return start_u + n_iters * kGroupChunk;
@@ -467,7 +475,8 @@ __device__ __forceinline__ size_t rs_mm_reduce_f4_pass(
             if constexpr (kIsFinalOut && kNeedFinalScale) {
                 out_v = rs_f4_scale(out_v, post_scale);
             }
-            rs_mm_st_cs_f4(dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
+            rs_mm_st_stage_f4<(pace_rs_cfg::kMmOpt >= 1 && !kIsFinalOut)>(
+                dst_v + base + static_cast<size_t>(u) * kWarp, out_v);
         }
     }
     return start_u + n_iters * kGroupChunk;
@@ -520,7 +529,7 @@ __device__ __forceinline__ void rs_mm_reduce_store(
             } else if constexpr (kIsFinalOut && kNeedFinalScale) {
                 out_v = rs_bf16x8_scale(out_v, post_scale);
             }
-            rs_mm_st_cs_i4(dst_v + idx, out_v);
+            rs_mm_st_stage_i4<(kOpt && !kIsFinalOut)>(dst_v + idx, out_v);
         }
     } else if constexpr (!kOutIsBF16 || !kIsFinalOut) {
         // FP32 wire -> FP32 dst (final FP32 out OR intermediate FP32 rdma_send)
@@ -549,7 +558,7 @@ __device__ __forceinline__ void rs_mm_reduce_store(
             if constexpr (kIsFinalOut && kNeedFinalScale) {
                 out_v = rs_f4_scale(out_v, post_scale);
             }
-            rs_mm_st_cs_f4(dst_v + idx, out_v);
+            rs_mm_st_stage_f4<(kOpt && !kIsFinalOut)>(dst_v + idx, out_v);
         }
     } else {
         // FP32 wire -> final BF16 out (2 float4 wire -> 1 int4 = 8 BF16 out per unit)
@@ -649,7 +658,7 @@ pace_reduce_scatter_multimem(
 
     constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
     constexpr bool kFoldSlot =
-        (kMmOpt >= 1) && (kNumNodes == 1) && (kNumLocalRanks > 8) && (kNvlRing >= 4) && ((kNvlRing & 1) == 0);
+        (kMmOpt >= 1) && (kMmOpt != 4) && (kNumNodes == 1) && (kNumLocalRanks > 8) && (kNvlRing >= 4) && ((kNvlRing & 1) == 0);
     constexpr int kMmNvlRing = kFoldSlot ? (kNvlRing / 2) : kNvlRing;
     constexpr size_t kBaseFullSlotBytes = kWgStride * kSlotBytes;
     constexpr size_t kFullSlotBytes = kFoldSlot ? (kBaseFullSlotBytes * 2ULL) : kBaseFullSlotBytes;
@@ -729,15 +738,15 @@ pace_reduce_scatter_multimem(
         size_t cap_bytes = kSubBytes;
         if constexpr (kNumNodes == 1) {
             if constexpr (kNumLocalRanks > 8) {
-                cap_bytes = (sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
+                cap_bytes = (kMmOpt == 4 || sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
             } else if constexpr (kNumLocalRanks <= 4) {
-                cap_bytes = (kMmOpt == 3 || sm_wire_bytes <= 524288ULL) ? 65536ULL : 131072ULL;
+                cap_bytes = (kMmOpt == 4 || sm_wire_bytes <= 524288ULL) ? 65536ULL : 131072ULL;
             } else {
-                cap_bytes = (sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
+                cap_bytes = (kMmOpt == 4 || sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
             }
         } else {
             // Multi-node NVLS: keep >= 64 KiB RDMA floor; sub-slot 64M (256K/SM -> 4x64K) and 256M (1M/SM -> 8x128K or 16x64K).
-            cap_bytes = (kMmOpt == 3 || sm_wire_bytes <= 524288ULL) ? 65536ULL : 131072ULL;
+            cap_bytes = (kMmOpt == 4 || sm_wire_bytes <= 524288ULL) ? 65536ULL : 131072ULL;
         }
         const size_t cap_units = cap_bytes / kWireUnitBytes;
         if (cap_units >= 16ULL && cap_units < eff_sub_units) {
@@ -1146,7 +1155,7 @@ pace_reduce_scatter_multimem(
                     });
             } else {
                 uint64_t c_step = init_nvl_step;
-                ncclGin gin{devComm, sm_id};
+                ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
                 ncclTeam world = ncclTeamWorld(devComm);
                 rs_for_each_sn<kNumNodes, kRdmaRing>(
                     init_rdma_gstart, sm_segs,
@@ -1233,6 +1242,14 @@ pace_reduce_scatter_multimem(
                 rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
                     local_ack_sig + last_m, ack_target, "mm_final_ack",
                     devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                {
+                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+                    const uint64_t final_rdma_ack =
+                        (init_rdma_gstart + static_cast<uint64_t>(sm_segs)) * static_cast<uint64_t>(kNumNodes - 1);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
                 st_na_global(local_state_ptr + 0, init_nvl_step + total_steps);
                 st_na_global(local_state_ptr + 1, init_rdma_gstart + static_cast<uint64_t>(sm_segs));
             }
@@ -1273,7 +1290,7 @@ pace_reduce_scatter_multimem(
             }
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_out && rdma_push_seq >= static_cast<uint64_t>(kRdmaRing)) {
-                    ncclGin gin{devComm, sm_id};
+                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
                         gin, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
                         rank, rdma_next_peer, cuda_device_id, "mm_rdma_ack", _n,
@@ -1304,7 +1321,7 @@ pace_reduce_scatter_multimem(
                 devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_in) {
-                    ncclGin gin{devComm, sm_id};
+                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
                         gin, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
                         cuda_device_id, "mm_rdma_data", _n,
@@ -1350,7 +1367,7 @@ pace_reduce_scatter_multimem(
             rs_mm_red_release_sys_add_u32(mm_ack_sig + m);
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_in || has_rdma_out) {
-                    ncclGin gin{devComm, sm_id};
+                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
                     ncclTeam world = ncclTeamWorld(devComm);
                     if (has_rdma_in) {
                         gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});

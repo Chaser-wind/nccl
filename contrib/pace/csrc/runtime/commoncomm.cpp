@@ -727,14 +727,17 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 HOST_ASSERT(transport.gin_sigs > 0);
                 signal_count = transport.gin_sigs;
                 const int env_ctx = resolve_positive_int_env("PACE_GIN_CTX_COUNT", 0);
+                const int min_default_ctx = (launch.num_sms > 0 && topo.n_lsa_teams > 1)
+                    ? std::max<int>(16, launch.num_sms)
+                    : GIN_QPS;
                 if (env_ctx > 0) {
                     gin_context_count = transport.gin_allow_shared_ctx
                         ? env_ctx
-                        : std::max(env_ctx, int(transport.gin_qps));
+                        : std::max<int>(env_ctx, int(transport.gin_qps));
                 } else if (transport.gin_allow_shared_ctx && transport.gin_qps > 0) {
                     gin_context_count = int(transport.gin_qps);
                 } else {
-                    gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+                    gin_context_count = std::max<int>(int(transport.gin_qps), min_default_ctx);
                 }
                 const int queue_depth = resolve_positive_int_env("PACE_GIN_QUEUE_DEPTH", 1024);
                 reqs.ginSignalCount = signal_count;
@@ -757,7 +760,29 @@ int Comm::Connect(pybind11::bytearray head_info) {
                     throw;
                 }
             }
-            const ncclResult_t dev_res = ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm);
+            ncclResult_t dev_res = ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm);
+            if (dev_res != ncclSuccess && create_gin) {
+                const int min_required_ctx = transport.gin_allow_shared_ctx
+                    ? 1
+                    : std::max<int>(int(transport.gin_qps), GIN_QPS);
+                const int fallback_caps[] = {32, 16, min_required_ctx};
+                for (int cap : fallback_caps) {
+                    if (dev_res == ncclSuccess) {
+                        break;
+                    }
+                    if (cap >= gin_context_count || cap < min_required_ctx) {
+                        continue;
+                    }
+                    if (topo.rank == 0 && comm_debug_enabled()) {
+                        printf("[rank %d]: PACE GIN DevCommCreate(ctx=%d) returned %d; retrying with ctx=%d\n",
+                               topo.rank, gin_context_count, static_cast<int>(dev_res), cap);
+                    }
+                    gin_context_count = cap;
+                    reqs.ginContextCount = gin_context_count;
+                    reqs.ginExclusiveContexts = (gin_context_count >= int(transport.gin_qps));
+                    dev_res = ncclDevCommCreate(transport.global_comm, &reqs, &transport.dev_comm);
+                }
+            }
             if (dev_res != ncclSuccess && create_gin && transport.gin_optional && !wants_multimem) {
                 if (topo.rank == 0 && comm_debug_enabled()) {
                     printf("[rank %d]: PACE optional GIN DevCommCreate returned %d; falling back\n",

@@ -1939,20 +1939,34 @@ void scattergather_kernel_func(
                 int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
                 const int signal_batch_override = std::max(0, parse_env_int("PACE_SG_SIGNAL_BATCH", 0));
                 const int pipe_sig = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
-                const int gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 1 : 0);
+                const int gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 2 : 0);
                 const int gin_opt = (gin_opt_raw == 1 || gin_opt_raw == 2) ? gin_opt_raw : 0;
                 const int defer_self = (parse_env_int("PACE_SG_DEFER_SELF", tma_opt ? 1 : 0) != 0) ? 1 : 0;
-                const int subslot_kb_raw = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", tma_opt ? 64 : 0);
+                const int rdma_peer_shard_req = (parse_env_int("PACE_SG_RDMA_PEER_SHARD", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+                const int rdma_peer_shard =
+                    (num_nodes > 1 && num_local_ranks == 1 && rdma_peer_shard_req != 0 &&
+                     num_sms >= num_nodes && (num_sms % num_nodes) == 0)
+                        ? 1
+                        : 0;
+                const int rdma_shard_slot_kb_raw = parse_env_int("PACE_SG_RDMA_SHARD_SLOT_KB", 512);
+                const int rdma_shard_slot_kb = (rdma_shard_slot_kb_raw > 0) ? rdma_shard_slot_kb_raw : 512;
+                const int rdma_shard_slot_bytes = rdma_shard_slot_kb * 1024;
+                const int default_subslot_kb = rdma_peer_shard ? 256 : (tma_opt ? 64 : 0);
+                const int subslot_kb_raw = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", default_subslot_kb);
                 const int subslot_bytes = (subslot_kb_raw > 0) ? (subslot_kb_raw * 1024) : 131072;
                 const int ack_coalesce_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 0);
                 const int ack_coalesce = (ack_coalesce_raw > 1) ? ack_coalesce_raw : 0;
-                const int l2_stage_keep = (parse_env_int("PACE_SG_L2_STAGE_KEEP", 0) != 0) ? 1 : 0;
+                const int l2_hot_raw = (std::getenv("PACE_SG_L2_HOT") != nullptr && std::getenv("PACE_SG_L2_HOT")[0] != '\0')
+                    ? parse_env_int("PACE_SG_L2_HOT", tma_opt ? 1 : 0)
+                    : parse_env_int("PACE_SG_L2_STAGE_KEEP", tma_opt ? 1 : 0);
+                const int l2_stage_keep = (l2_hot_raw != 0) ? 1 : 0;
+                const int xor_order = (parse_env_int("PACE_SG_XOR_ORDER", tma_opt ? 1 : 0) != 0) ? 1 : 0;
                 for (int i = 0; i < num_tensors; ++i) {
                     const auto& plan = plans[static_cast<size_t>(i)];
                     if (plan.empty) continue;
 
                     std::ostringstream tag;
-                    tag << "pace_sg_tma3d_4w_nlr" << num_local_ranks
+                    tag << "pace_sg_tma3d_w2_nlr" << num_local_ranks
                         << "_nn" << num_nodes
                         << "_sd" << scatter_dim
                         << "_o3d" << (plan.out_use_3d ? 1 : 0)
@@ -1981,6 +1995,15 @@ void scattergather_kernel_func(
                     if (l2_stage_keep != 0) {
                         tag << "_l2" << l2_stage_keep;
                     }
+                    if (xor_order != 0) {
+                        tag << "_xo" << xor_order;
+                    }
+                    if (rdma_peer_shard != 0) {
+                        tag << "_rps" << rdma_peer_shard;
+                        if (rdma_shard_slot_kb != 512) {
+                            tag << "_rsk" << rdma_shard_slot_kb;
+                        }
+                    }
                     std::ostringstream src;
                     src << "#define PACE_SG_TMA3D_NLR " << num_local_ranks << "\n"
                         << "#define PACE_SG_TMA3D_NUM_NODES " << num_nodes << "\n"
@@ -1995,6 +2018,9 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES " << subslot_bytes << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_ACK_COALESCE " << ack_coalesce << "\n"
                         << "#define PACE_SG_TMA3D_L2_STAGE_KEEP " << l2_stage_keep << "\n"
+                        << "#define PACE_SG_TMA3D_XOR_ORDER " << xor_order << "\n"
+                        << "#define PACE_SG_TMA3D_RDMA_PEER_SHARD " << rdma_peer_shard << "\n"
+                        << "#define PACE_SG_TMA3D_RDMA_SHARD_SLOT_BYTES " << rdma_shard_slot_bytes << "\n"
                         << "#include <pace_jit/sg/sg_tma_3d_kernel.cuh>\n";
 
                     const auto kernel = rt.compile(tag.str(), src.str());

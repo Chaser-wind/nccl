@@ -160,6 +160,39 @@ __device__ __forceinline__ uint64_t* rs_peer_direct_gstart_ptr(
         + static_cast<size_t>(sm_id);
 }
 
+constexpr size_t kRsBidirSigOffset = 3ULL * 1024ULL * 1024ULL;
+
+__device__ __forceinline__ uint8_t* rs_bidir_sig_area_ptr(
+    int peer_local, int local_rank, int* gmem_barrier, void* gin_win_ptr) {
+    if (peer_local == local_rank) {
+        return reinterpret_cast<uint8_t*>(gmem_barrier) + kRsBidirSigOffset;
+    }
+    const uintptr_t peer_base = __ldg(reinterpret_cast<const uint64_t*>(gmem_barrier) + peer_local);
+    const ptrdiff_t barrier_off = reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr);
+    return reinterpret_cast<uint8_t*>(peer_base) + barrier_off + kRsBidirSigOffset;
+}
+
+__device__ __forceinline__ uint64_t* rs_bidir_data_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int sm_id, int ch) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_bidir_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(sm_id) * 3ULL + static_cast<size_t>(ch);
+}
+
+__device__ __forceinline__ uint64_t* rs_bidir_ack_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id, int ch) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_bidir_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(alloc_sms + sm_id) * 3ULL + static_cast<size_t>(ch);
+}
+
+__device__ __forceinline__ uint64_t* rs_bidir_gstart_ptr(
+    int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_bidir_sig_area_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr));
+    return base + 6ULL * static_cast<size_t>(alloc_sms) + static_cast<size_t>(sm_id);
+}
+
 __device__ __forceinline__ uint8_t* rs_peer_data_ptr(
     int peer_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, const void* local_ptr) {
     if (peer_local == local_rank) {
@@ -357,6 +390,40 @@ __device__ __forceinline__ void rs_gin_lock(int* lock_ptr) {
 __device__ __forceinline__ void rs_gin_unlock(int* lock_ptr) {
     __threadfence_block();
     atomicExch_block(lock_ptr, 0);
+}
+
+template <int kGinOpt>
+__device__ __forceinline__ ncclGin rs_make_gin(const ncclDevComm& devComm, int sm_id) {
+    const uint32_t n_ctx = devComm.ginContextCount;
+    const int ctx_id = (n_ctx > 0u) ? (sm_id % static_cast<int>(n_ctx)) : sm_id;
+    const bool exclusive_cta = (n_ctx >= static_cast<uint32_t>(gridDim.x));
+    if constexpr (kGinOpt == 2) {
+        return ncclGin{devComm, ctx_id,
+                       exclusive_cta ? NCCL_GIN_RESOURCE_SHARING_THREAD : NCCL_GIN_RESOURCE_SHARING_GPU};
+    } else if constexpr (kGinOpt == 1) {
+        return ncclGin{devComm, ctx_id,
+                       exclusive_cta ? NCCL_GIN_RESOURCE_SHARING_CTA : NCCL_GIN_RESOURCE_SHARING_GPU};
+    } else {
+        return ncclGin{devComm, ctx_id, NCCL_GIN_RESOURCE_SHARING_GPU};
+    }
+}
+
+template <int kGinOpt, bool kMultiWg>
+__device__ __forceinline__ void rs_gin_lock_opt(int* lock_ptr) {
+    if constexpr (kMultiWg && kGinOpt != 1) {
+        rs_gin_lock(lock_ptr);
+    } else {
+        (void)lock_ptr;
+    }
+}
+
+template <int kGinOpt, bool kMultiWg>
+__device__ __forceinline__ void rs_gin_unlock_opt(int* lock_ptr) {
+    if constexpr (kMultiWg && kGinOpt != 1) {
+        rs_gin_unlock(lock_ptr);
+    } else {
+        (void)lock_ptr;
+    }
 }
 
 // Unified (s_idx, _n) lead-ahead / windowed RDMA ring traversal for Mode 4:
@@ -559,6 +626,63 @@ __device__ __forceinline__ int4 rs_bf16x8_reduce(
             fa.y *= extra_mul;
         }
         float2 sum = make_float2(fa.x + fb.x, fa.y + fb.y);
+        if constexpr (kPostScale) {
+            sum.x *= post_scale;
+            sum.y *= post_scale;
+        }
+        o[i] = __float22bfloat162_rn(sum);
+    }
+    return out;
+}
+
+__device__ __forceinline__ int4 rs_ld_cg_i4(const int4* ptr) {
+    int4 v;
+    asm volatile("ld.global.cg.v4.s32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float4 rs_ld_cg_f4(const float4* ptr) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+template <bool kMul, bool kPostScale>
+__device__ __forceinline__ float4 rs_f4_reduce3(
+    float4 a, float4 b, float4 c, float extra_mul, float post_scale) {
+    if constexpr (kMul) {
+        a = rs_f4_scale(a, extra_mul);
+    }
+    float4 r = make_float4((a.x + b.x) + c.x, (a.y + b.y) + c.y,
+                           (a.z + b.z) + c.z, (a.w + b.w) + c.w);
+    if constexpr (kPostScale) {
+        r = rs_f4_scale(r, post_scale);
+    }
+    return r;
+}
+
+template <bool kMul, bool kPostScale>
+__device__ __forceinline__ int4 rs_bf16x8_reduce3(
+    int4 a_raw, int4 b_raw, int4 c_raw, float extra_mul, float post_scale) {
+    const auto* a = reinterpret_cast<const __nv_bfloat162*>(&a_raw);
+    const auto* b = reinterpret_cast<const __nv_bfloat162*>(&b_raw);
+    const auto* c = reinterpret_cast<const __nv_bfloat162*>(&c_raw);
+    int4 out;
+    auto* o = reinterpret_cast<__nv_bfloat162*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fa = __bfloat1622float2(a[i]);
+        const float2 fb = __bfloat1622float2(b[i]);
+        const float2 fc = __bfloat1622float2(c[i]);
+        if constexpr (kMul) {
+            fa.x *= extra_mul;
+            fa.y *= extra_mul;
+        }
+        float2 sum = make_float2((fa.x + fb.x) + fc.x, (fa.y + fb.y) + fc.y);
         if constexpr (kPostScale) {
             sum.x *= post_scale;
             sum.y *= post_scale;

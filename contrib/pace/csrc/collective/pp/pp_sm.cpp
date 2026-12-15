@@ -33,7 +33,7 @@ constexpr int kThreadGroupSize = 256;
 constexpr size_t kMinSubSlotBytes = 16384;  // 16 KiB minimum per-SM intra sub-slot
 constexpr size_t kSigBlockBytes = 64;       // 8 * uint64_t (1 cache line per peer x SM)
 constexpr size_t kDescAlignBytes = 64;
-constexpr int kMaxPPGinSms = 16;
+constexpr int kMaxPPGinSms = 32;
 constexpr int kMaxPPGinSignals = 4096;
 
 struct InterPeerOpState {
@@ -64,7 +64,9 @@ std::string build_pp_tma_source(
     bool use_gin_inter,
     bool gin_split_ctx,
     int gin_sharing_mode,
-    bool gin_async_flush)
+    bool gin_async_flush,
+    bool gin_peer_ring,
+    bool l2_hot_staging)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -78,6 +80,8 @@ std::string build_pp_tma_source(
         "constexpr bool kGinSplitCtx = {};\n"
         "constexpr int kGinSharingMode = {};\n"
         "constexpr bool kGinAsyncFlush = {};\n"
+        "constexpr bool kGinPeerRing = {};\n"
+        "constexpr bool kL2HotStaging = {};\n"
         "#include <pace_jit/pp/pp_tma_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
@@ -88,7 +92,9 @@ std::string build_pp_tma_source(
         use_gin_inter ? "true" : "false",
         gin_split_ctx ? "true" : "false",
         gin_sharing_mode,
-        gin_async_flush ? "true" : "false");
+        gin_async_flush ? "true" : "false",
+        gin_peer_ring ? "true" : "false",
+        l2_hot_staging ? "true" : "false");
 }
 
 std::string build_pp_thread_source(
@@ -101,7 +107,8 @@ std::string build_pp_thread_source(
     bool use_gin_inter,
     bool gin_split_ctx,
     int gin_sharing_mode,
-    bool gin_async_flush)
+    bool gin_async_flush,
+    bool gin_peer_ring)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -115,6 +122,7 @@ std::string build_pp_thread_source(
         "constexpr bool kGinSplitCtx = {};\n"
         "constexpr int kGinSharingMode = {};\n"
         "constexpr bool kGinAsyncFlush = {};\n"
+        "constexpr bool kGinPeerRing = {};\n"
         "#include <pace_jit/pp/pp_thread_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
@@ -125,7 +133,8 @@ std::string build_pp_thread_source(
         use_gin_inter ? "true" : "false",
         gin_split_ctx ? "true" : "false",
         gin_sharing_mode,
-        gin_async_flush ? "true" : "false");
+        gin_async_flush ? "true" : "false",
+        gin_peer_ring ? "true" : "false");
 }
 
 struct PPKernelCacheKey {
@@ -134,7 +143,7 @@ struct PPKernelCacheKey {
     int intra_ring = 0;
     int stages = 0;
     int gin_sharing_mode = 0;
-    uint8_t flags = 0;
+    uint16_t flags = 0;
 
     bool operator==(const PPKernelCacheKey&) const = default;
 };
@@ -448,6 +457,9 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const bool use_inline_send = (in.intra_sends->size() == 1);
     const bool use_inline_recv = (in.intra_recvs->size() == 1);
 
+    const size_t eff_inter_slot_bytes =
+        (in.inter_slot_bytes > 0) ? in.inter_slot_bytes : in.slot_bytes;
+
     PPBatchParams params{};
     params.data_buffer = in.data_buffer;
     params.signal_buffer = in.signal_buffer;
@@ -455,6 +467,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     params.sig_base_offset = static_cast<uint64_t>(in.sig_base_offset);
     params.slot_bytes = static_cast<uint64_t>(in.slot_bytes);
     params.sub_slot_bytes = static_cast<uint64_t>(in.sub_slot_bytes);
+    params.inter_slot_bytes = static_cast<uint64_t>(eff_inter_slot_bytes);
     params.rank = static_cast<int32_t>(in.rank);
     params.intra_active_sms = static_cast<int32_t>(in.intra_active_sms);
 
@@ -584,7 +597,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                 if (q.empty()) continue;
                 progress = true;
                 auto& cur = q.front();
-                const size_t chunk = std::min(cur.remaining, in.slot_bytes);
+                const size_t chunk = std::min<size_t>(cur.remaining, eff_inter_slot_bytes);
                 const uint64_t send_seq = ++(*in.inter_send_seq)[static_cast<size_t>(dense_dst)];
                 const size_t remote_slot =
                     static_cast<size_t>((send_seq - 1) % static_cast<uint64_t>(in.inter_ring));
@@ -595,7 +608,7 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                     (local_ticket - 1) / static_cast<uint64_t>(in.send_ring_depth) + 1;
 
                 uint8_t* stage_dst = reinterpret_cast<uint8_t*>(in.data_buffer) +
-                                     in.inter_send_base + local_slot * in.slot_bytes;
+                                     in.inter_send_base + local_slot * eff_inter_slot_bytes;
 
                 const int want_stripes =
                     (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
@@ -705,14 +718,14 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
 
             for (auto cur : by_peer[static_cast<size_t>(dense_src)]) {
                 while (cur.remaining > 0) {
-                    const size_t chunk = std::min(cur.remaining, in.slot_bytes);
+                    const size_t chunk = std::min<size_t>(cur.remaining, eff_inter_slot_bytes);
                     const uint64_t recv_seq = ++(*in.inter_recv_seq)[static_cast<size_t>(dense_src)];
                     const size_t slot =
                         static_cast<size_t>((recv_seq - 1) % static_cast<uint64_t>(in.inter_ring));
                     uint8_t* stage_src =
                         reinterpret_cast<uint8_t*>(in.data_buffer) + in.inter_recv_base +
                         (static_cast<size_t>(dense_src) * static_cast<size_t>(in.inter_ring) + slot) *
-                            in.slot_bytes;
+                            eff_inter_slot_bytes;
 
                     const int want_stripes =
                         (chunk >= 2 * kMinInterStripeBytes && grid_sms > 1)
@@ -893,6 +906,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const bool eff_split_ctx = use_gin_inter && in.gin_split_ctx;
     const int eff_sharing_mode = use_gin_inter ? in.gin_sharing_mode : 0;
     const bool eff_async_flush = use_gin_inter && in.gin_async_flush && (in.gin_req_buf != nullptr);
+    const bool eff_peer_ring = use_gin_inter && in.gin_peer_ring && !eff_async_flush;
+    const bool eff_l2_staging = use_gin_inter && in.tma_l2_staging;
 
     int cuda_dev = 0;
     CUDACHECK(cudaGetDevice(&cuda_dev));
@@ -906,23 +921,26 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             in.intra_ring,
             stages,
             eff_sharing_mode,
-            static_cast<uint8_t>(
+            static_cast<uint16_t>(
                 (1u << 0) |
                 ((has_send ? 1u : 0u) << 1) |
                 ((has_recv ? 1u : 0u) << 2) |
                 ((use_gin_inter ? 1u : 0u) << 5) |
                 ((eff_split_ctx ? 1u : 0u) << 6) |
-                ((eff_async_flush ? 1u : 0u) << 7)),
+                ((eff_async_flush ? 1u : 0u) << 7) |
+                ((eff_peer_ring ? 1u : 0u) << 8) |
+                ((eff_l2_staging ? 1u : 0u) << 9)),
         };
         const auto kernel = lookup_or_compile_pp_kernel(in.use_kernel_cache, cache_key, [&] {
             const std::string tag = std::format(
-                "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}_gin{}_sc{}_sm{}_af{}",
+                "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}_gin{}_sc{}_sm{}_af{}_pr{}_l2{}",
                 nvl, in.intra_ring, stages, has_send ? 1 : 0, has_recv ? 1 : 0,
                 use_gin_inter ? 1 : 0, eff_split_ctx ? 1 : 0, eff_sharing_mode,
-                eff_async_flush ? 1 : 0);
+                eff_async_flush ? 1 : 0, eff_peer_ring ? 1 : 0, eff_l2_staging ? 1 : 0);
             const std::string src = build_pp_tma_source(
                 nvl, in.intra_ring, kTmaChunkBytes, stages, has_send, has_recv,
-                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush);
+                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush,
+                eff_peer_ring, eff_l2_staging);
             return rt.compile(tag, src);
         });
         rt.launch(
@@ -943,24 +961,27 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             in.intra_ring,
             0,
             eff_sharing_mode,
-            static_cast<uint8_t>(
+            static_cast<uint16_t>(
                 ((has_send ? 1u : 0u) << 1) |
                 ((has_recv ? 1u : 0u) << 2) |
                 ((all_aligned16 ? 1u : 0u) << 3) |
                 ((use_f8 ? 1u : 0u) << 4) |
                 ((use_gin_inter ? 1u : 0u) << 5) |
                 ((eff_split_ctx ? 1u : 0u) << 6) |
-                ((eff_async_flush ? 1u : 0u) << 7)),
+                ((eff_async_flush ? 1u : 0u) << 7) |
+                ((eff_peer_ring ? 1u : 0u) << 8)),
         };
         const auto kernel = lookup_or_compile_pp_kernel(in.use_kernel_cache, cache_key, [&] {
             const std::string tag = std::format(
-                "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}_sc{}_sm{}_af{}",
+                "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}_sc{}_sm{}_af{}_pr{}",
                 nvl, in.intra_ring, has_send ? 1 : 0, has_recv ? 1 : 0,
                 all_aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_gin_inter ? 1 : 0,
-                eff_split_ctx ? 1 : 0, eff_sharing_mode, eff_async_flush ? 1 : 0);
+                eff_split_ctx ? 1 : 0, eff_sharing_mode, eff_async_flush ? 1 : 0,
+                eff_peer_ring ? 1 : 0);
             const std::string src = build_pp_thread_source(
                 nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8,
-                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush);
+                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush,
+                eff_peer_ring);
             return rt.compile(tag, src);
         });
         rt.launch(

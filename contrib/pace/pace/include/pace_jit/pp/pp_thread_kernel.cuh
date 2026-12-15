@@ -162,7 +162,10 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
     if constexpr (kHasSend) {
         if (dir == kSendDir) {
             constexpr bool kNeedGinLock = kHasRecv && !kGinSplitCtx && (kGinSharingMode != 1);
-            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush> sched;
+            const int gin_send_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
+                ? pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id)
+                : 0;
+            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing> sched;
             uint32_t gin_unflushed = 0u;
             if (wg_tid == 0) {
                 PPBucketState* gin_send_state = s_gin_send_state;
@@ -186,16 +189,14 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                                 const uint32_t lslot = (item.flags >> kTaskGinSlotShift) & kTaskGinSlotMask;
                                 ncclGinRequest_t req = *pp_gin_req_ptr(
                                     params.gin_req_buf, sm_id, params.send_ring_depth, lslot);
-                                ncclGin gin{params.dev_comm,
-                                            pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                                ncclGin gin{params.dev_comm, gin_send_ctx,
                                             pp_gin_sharing_mode_enum<kGinSharingMode>()};
                                 if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
                                 gin.wait(req, ncclCoopThread{}, ncclGin_None{}, cuda::memory_order_acquire);
                                 if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
                             }
                         } else if ((item.flags & kTaskGinFlushBefore) != 0u) {
-                            ncclGin gin{params.dev_comm,
-                                        pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                            ncclGin gin{params.dev_comm, gin_send_ctx,
                                         pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
                             gin.flush(ncclCoopThread());
@@ -208,7 +209,17 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 pp_wg_sync<1, kSingleGroup>();
                 const PPWorkItem task = s_cur[kSendDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
+                    if constexpr (kUseGinInter && kGinPeerRing && !kGinAsyncFlush) {
+                        if (wg_tid == 0 && gin_unflushed > 0u) {
+                            ncclGin gin{params.dev_comm, gin_send_ctx,
+                                        pp_gin_sharing_mode_enum<kGinSharingMode>()};
+                            if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
+                            gin.flush(ncclCoopThread());
+                            if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
+                        }
+                    }
                     (void)gin_unflushed;
+                    (void)gin_send_ctx;
                     break;
                 }
                 pp_group_copy<kAligned16, kUseF8>(
@@ -223,8 +234,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 if (wg_tid == 0) {
                     if constexpr (kUseGinInter) {
                         if ((task.flags & kTaskGinSend) != 0u) {
-                            ncclGin gin{params.dev_comm,
-                                        pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                            ncclGin gin{params.dev_comm, gin_send_ctx,
                                         pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             ncclTeam world = ncclTeamWorld(params.dev_comm);
                             if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);

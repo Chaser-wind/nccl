@@ -73,7 +73,8 @@ __device__ __forceinline__ PPTmaStoreTask tma_queue_pop(
 }
 
 template <int kStages, int kChunkBytes, bool kIsRecv, bool kUseGinInter, bool kHasOtherDir,
-          bool kGinSplitCtx = false, int kGinSharingMode = 0, bool kGinAsyncFlush = false>
+          bool kGinSplitCtx = false, int kGinSharingMode = 0, bool kGinAsyncFlush = false,
+          bool kGinPeerRing = false, bool kL2HotStaging = false>
 __device__ __forceinline__ void run_tma_store_loop(
     PPTmaTaskQueue& q,
     pace_jit::TmaRingMeta<kStages>& meta,
@@ -84,6 +85,11 @@ __device__ __forceinline__ void run_tma_store_loop(
 {
     constexpr int kStoreDepth = (kStages >= 4) ? ((kStages - 1 < 4) ? (kStages - 1) : 4) : 1;
     constexpr bool kNeedGinLock = kHasOtherDir && !kGinSplitCtx && (kGinSharingMode != 1);
+    const int gin_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
+        ? (kIsRecv
+               ? pp_gin_ack_ctx<kGinSplitCtx>(params.dev_comm, sm_id, params.inter_gin_sms)
+               : pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id))
+        : 0;
     uint32_t local_tail = 0u;
     uint32_t store_iter = 0u;
     uint32_t gin_unflushed = 0u;
@@ -98,16 +104,14 @@ __device__ __forceinline__ void run_tma_store_loop(
                     const uint32_t lslot = (task.flags >> kTaskGinSlotShift) & kTaskGinSlotMask;
                     ncclGinRequest_t req = *pp_gin_req_ptr(
                         params.gin_req_buf, sm_id, params.send_ring_depth, lslot);
-                    ncclGin gin{params.dev_comm,
-                                pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                    ncclGin gin{params.dev_comm, gin_ctx,
                                 pp_gin_sharing_mode_enum<kGinSharingMode>()};
                     if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
                     gin.wait(req, ncclCoopThread{}, ncclGin_None{}, cuda::memory_order_acquire);
                     if constexpr (kNeedGinLock) pp_gin_unlock(s_gin_lock);
                 }
             } else if ((task.flags & kTaskGinFlushBefore) != 0u) {
-                ncclGin gin{params.dev_comm,
-                            pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                ncclGin gin{params.dev_comm, gin_ctx,
                             pp_gin_sharing_mode_enum<kGinSharingMode>()};
                 if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
                 gin.flush(ncclCoopThread());
@@ -132,8 +136,7 @@ __device__ __forceinline__ void run_tma_store_loop(
             if constexpr (kUseGinInter) {
                 if ((task.flags & kTaskGinRecv) != 0u) {
                     // TMA Load from inter_recv -> SMEM already completed via mbarrier_wait_parity(&full).
-                    ncclGin gin{params.dev_comm,
-                                pp_gin_ack_ctx<kGinSplitCtx>(params.dev_comm, sm_id, params.inter_gin_sms),
+                    ncclGin gin{params.dev_comm, gin_ctx,
                                 pp_gin_sharing_mode_enum<kGinSharingMode>()};
                     ncclTeam world = ncclTeamWorld(params.dev_comm);
                     if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
@@ -153,12 +156,14 @@ __device__ __forceinline__ void run_tma_store_loop(
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         } else {
             const uint32_t base_iter = store_iter;
+            const bool store_evict_first =
+                !(kL2HotStaging && kUseGinInter && ((task.flags & kTaskGinSend) != 0u));
             for (uint32_t c = 0u; c < num_chunks; ++c) {
                 const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
                 const int bytes = static_cast<int>(
                     pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), task.nbytes - off));
                 pace_jit::tma_ring_store_chunk<kStages, kStoreDepth>(
-                    meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, c, /*evict_first=*/true);
+                    meta, ring_buf, kChunkBytes, dst_ptr + off, bytes, store_iter, c, store_evict_first);
                 ++store_iter;
             }
             if ((task.flags & kTaskSysScope) != 0u) {
@@ -168,8 +173,7 @@ __device__ __forceinline__ void run_tma_store_loop(
             }
             if constexpr (kUseGinInter) {
                 if ((task.flags & kTaskGinSend) != 0u) {
-                    ncclGin gin{params.dev_comm,
-                                pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                    ncclGin gin{params.dev_comm, gin_ctx,
                                 pp_gin_sharing_mode_enum<kGinSharingMode>()};
                     ncclTeam world = ncclTeamWorld(params.dev_comm);
                     if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
@@ -192,7 +196,17 @@ __device__ __forceinline__ void run_tma_store_loop(
             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
         }
     }
+    if constexpr (!kIsRecv && kUseGinInter && kGinPeerRing && !kGinAsyncFlush) {
+        if (gin_unflushed > 0u) {
+            ncclGin gin{params.dev_comm, gin_ctx,
+                        pp_gin_sharing_mode_enum<kGinSharingMode>()};
+            if constexpr (kNeedGinLock) pp_gin_lock(s_gin_lock);
+            gin.flush(ncclCoopThread());
+            if constexpr (kNeedGinLock) pp_gin_unlock(s_gin_lock);
+        }
+    }
     (void)gin_unflushed;
+    (void)gin_ctx;
     if constexpr (kIsRecv) {
         if (store_iter > 0u) {
             pace_jit::tma_ring_drain_and_fence<false>();
@@ -264,7 +278,7 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                                 static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_send_buckets);
                         }
                     }
-                    PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush> sched;
+                    PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing> sched;
                     sched.init(params, s_p2p, s_send_state, gin_send_state, my_local, sm_id);
                     uint32_t local_head = 0u;
                     uint32_t load_iter = 0u;
@@ -292,7 +306,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
             } else {
                 if (elect_one_sync()) {
                     run_tma_store_loop<kStages, kChunkBytes, false, kUseGinInter, kHasRecv,
-                                       kGinSplitCtx, kGinSharingMode, kGinAsyncFlush>(
+                                       kGinSplitCtx, kGinSharingMode, kGinAsyncFlush,
+                                       kGinPeerRing, kL2HotStaging>(
                         s_q[kSendDir], s_meta[kSendDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }
@@ -324,13 +339,15 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                         const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(item.src_addr);
                         const uint32_t num_chunks =
                             ceil_div<uint32_t>(item.nbytes, static_cast<uint32_t>(kChunkBytes));
+                        const bool load_evict_first =
+                            !(kL2HotStaging && kUseGinInter && ((item.flags & kTaskGinRecv) != 0u));
                         for (uint32_t c = 0u; c < num_chunks; ++c) {
                             const uint32_t off = c * static_cast<uint32_t>(kChunkBytes);
                             const int bytes = static_cast<int>(
                                 pp_min<uint32_t>(static_cast<uint32_t>(kChunkBytes), item.nbytes - off));
                             pace_jit::tma_ring_load_chunk<kStages>(
                                 s_meta[kRecvDir], dir_ring_buf, kChunkBytes,
-                                src_ptr + off, bytes, load_iter++, /*evict_first=*/true);
+                                src_ptr + off, bytes, load_iter++, load_evict_first);
                         }
                     }
                     PPTmaStoreTask sentinel{0ull, 0ull, 0ull, 0ull, 0u, kTaskSentinel, 1u, 0u};
@@ -339,7 +356,8 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
             } else {
                 if (elect_one_sync()) {
                     run_tma_store_loop<kStages, kChunkBytes, true, kUseGinInter, kHasSend,
-                                       kGinSplitCtx, kGinSharingMode, kGinAsyncFlush>(
+                                       kGinSplitCtx, kGinSharingMode, kGinAsyncFlush,
+                                       kGinPeerRing, kL2HotStaging>(
                         s_q[kRecvDir], s_meta[kRecvDir], dir_ring_buf, params, sm_id, &s_gin_lock);
                 }
             }

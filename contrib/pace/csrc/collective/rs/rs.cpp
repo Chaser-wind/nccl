@@ -48,22 +48,46 @@ bool resolve_rs_multimem(
     }
     const char* env = std::getenv("PACE_RS_MULTIMEM");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        if (num_local_ranks >= 8) {
+        if (num_nodes == 1 && num_local_ranks >= 8) {
+            const int nvl16_ring_mb =
+                resolve_rs_int_env("PACE_RS_NVL16_RING_THRESH_MB", /*default_val=*/128, /*max_val=*/4096);
+            if (nvl16_ring_mb > 0) {
+                return total_in_bytes <= (static_cast<size_t>(nvl16_ring_mb) * 1024ULL * 1024ULL);
+            }
             return true;
         }
         if (num_nodes > 1 && num_local_ranks >= 4) {
-            const int ib_auto = resolve_rs_int_env("PACE_RS_IB_MM_AUTO", /*default_val=*/1, /*max_val=*/2);
+            const int ib_auto = resolve_rs_int_env("PACE_RS_IB_MM_AUTO", /*default_val=*/2, /*max_val=*/2);
             if (ib_auto == 1) {
                 return true;
             }
             if (ib_auto == 2) {
-                return total_in_bytes <= (128ULL * 1024ULL * 1024ULL);
+                const int ib_ring_mb =
+                    resolve_rs_int_env("PACE_RS_IB_RING_THRESH_MB", /*default_val=*/128, /*max_val=*/4096);
+                if (ib_ring_mb > 0) {
+                    return total_in_bytes <= (static_cast<size_t>(ib_ring_mb) * 1024ULL * 1024ULL);
+                }
+                return true;
+            }
+        }
+        if (num_nodes == 1 && num_local_ranks >= 2 && num_local_ranks < 8) {
+            const int nvl4_mm_mb =
+                resolve_rs_int_env("PACE_RS_NVL4_MM_THRESH_MB", /*default_val=*/16, /*max_val=*/4096);
+            if (nvl4_mm_mb > 0) {
+                return total_in_bytes <= (static_cast<size_t>(nvl4_mm_mb) * 1024ULL * 1024ULL);
             }
         }
         return false;
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
         || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        if (num_nodes == 1 && num_local_ranks < 8) {
+            const int nvl4_mm_mb =
+                resolve_rs_int_env("PACE_RS_NVL4_MM_THRESH_MB", /*default_val=*/0, /*max_val=*/4096);
+            if (nvl4_mm_mb > 0) {
+                return total_in_bytes <= (static_cast<size_t>(nvl4_mm_mb) * 1024ULL * 1024ULL);
+            }
+        }
         return true;
     }
     return false;
@@ -80,16 +104,16 @@ bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_rin
     if (need_scratch_acc && nvl_ring < 2) {
         return false;
     }
-    // Default policy when unset or "auto": auto-enable 1-hop per-peer Direct-Push
-    // for single-node hypernodes (num_local_ranks > 8) and (when PACE_RS_DIRECT_NLR4 != 0)
-    // for single-node TMA NVLink domains (2 <= num_local_ranks <= 8).
+    // Default policy when unset or "auto": disabled by default so single-node NVLink
+    // (1x4 and NVL16 large-size ring fallback) uses L2-hot pipelined Ring-TMA / Bidir Ring;
+    // Direct-Push remains available via PACE_RS_HYPERNODE_DIRECT=1 or PACE_RS_DIRECT_NLR4/NVL16=1.
     const char* env = std::getenv("PACE_RS_HYPERNODE_DIRECT");
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
         if (num_nodes == 1 && num_local_ranks > 8) {
-            return true;
+            return resolve_rs_int_env("PACE_RS_DIRECT_NVL16", /*default_val=*/0, /*max_val=*/1) != 0;
         }
         if (num_nodes == 1 && tma_eligible && num_local_ranks >= 2 && num_local_ranks <= 8) {
-            return resolve_rs_int_env("PACE_RS_DIRECT_NLR4", /*default_val=*/1, /*max_val=*/1) != 0;
+            return resolve_rs_int_env("PACE_RS_DIRECT_NLR4", /*default_val=*/0, /*max_val=*/1) != 0;
         }
         return false;
     }
@@ -125,7 +149,10 @@ std::string build_rs_cfg_preamble(
     int alloc_sms,
     int tma_opt = 0,
     int mm_opt = 0,
-    int rdma_opt = 0) {
+    int rdma_opt = 0,
+    int gin_opt = 0,
+    int ring_sub_kb = 0,
+    bool ring_bidir = false) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
@@ -135,6 +162,9 @@ std::string build_rs_cfg_preamble(
         "#define PACE_RS_HAS_TMA_OPT 1\n"
         "#define PACE_RS_HAS_MM_OPT 1\n"
         "#define PACE_RS_HAS_RDMA_OPT 1\n"
+        "#define PACE_RS_HAS_GIN_OPT 1\n"
+        "#define PACE_RS_HAS_RING_SUB_KB 1\n"
+        "#define PACE_RS_HAS_RING_BIDIR 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -161,6 +191,9 @@ std::string build_rs_cfg_preamble(
         "constexpr int kTmaOpt = {};\n"
         "constexpr int kMmOpt = {};\n"
         "constexpr int kRdmaOpt = {};\n"
+        "constexpr int kGinOpt = {};\n"
+        "constexpr int kRingSubKb = {};\n"
+        "constexpr bool kRingBidir = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -186,7 +219,10 @@ std::string build_rs_cfg_preamble(
         alloc_sms,
         tma_opt,
         mm_opt,
-        rdma_opt);
+        rdma_opt,
+        gin_opt,
+        ring_sub_kb,
+        ring_bidir ? "true" : "false");
 }
 
 }  // namespace
@@ -317,7 +353,10 @@ void reduce_scatter_func(const int& type, const int& red_op,
         (buffer_bytes > 0);
 
     if (use_multimem) {
-        int mm_opt = resolve_rs_int_env("PACE_RS_MM_OPT", /*default_val=*/1, /*max_val=*/3);
+        int mm_opt = resolve_rs_int_env("PACE_RS_MM_OPT", /*default_val=*/1, /*max_val=*/4);
+        const int gin_opt = (num_nodes > 1)
+                                ? resolve_rs_int_env("PACE_RS_GIN_OPT", /*default_val=*/1, /*max_val=*/2)
+                                : 0;
         const bool mm_use_tma_stage_req =
             (mm_opt == 2) && (num_nodes == 1) && (nvl_ring >= 2) && wire_bf16 && (!use_mul);
         constexpr int kRsMmTmaSmemBytes = 256 + 6 * 16384;
@@ -332,7 +371,11 @@ void reduce_scatter_func(const int& type, const int& red_op,
             !mm_use_pc ? 256 :
             (mm_opt == 0) ? (mm_compact_pc ? 128 : 256) :
             mm_use_tma_stage ? 64 :
-            (mm_opt == 3 && num_nodes == 1 && num_local_ranks > 4) ? 256 : 128;
+            (num_nodes == 1)
+                ? ((num_local_ranks > 4)
+                       ? 256
+                       : ((mm_opt == 3) ? 256 : 128))
+                : ((mm_opt == 2) ? 256 : 128);
         const int mm_cons_threads =
             !mm_use_pc ? 256 :
             (mm_opt == 0) ? (mm_compact_pc ? 128 : 256) :
@@ -340,18 +383,18 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (num_nodes == 1)
                 ? ((num_local_ranks > 4)
                        ? ((mm_opt == 3) ? 256 : 384)
-                       : ((mm_opt == 3) ? 128 : 256))
-                : ((mm_opt == 2) ? 256 : 128);
+                       : 256)
+                : ((mm_opt == 3) ? 384 : 256);
         const unsigned int rs_mm_threads = mm_use_pc
             ? static_cast<unsigned int>(mm_prod_threads + mm_cons_threads)
             : static_cast<unsigned int>(kRsMultimemThreads);
         const int rs_mm_smem_bytes = mm_use_tma_stage ? kRsMmTmaSmemBytes : 0;
 
         const std::string tag = std::format(
-            "pace_rs_mm_v4_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_mo{}",
+            "pace_rs_mm_v5_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_mo{}_go{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0,
-            nvl_ring, rdma_ring, slot_bytes, mm_opt);
+            nvl_ring, rdma_ring, slot_bytes, mm_opt, gin_opt);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
@@ -360,7 +403,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             use_wg, kRSRingWarpGroups, /*active_wg=*/1, /*tma_wg=*/1, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, /*stages=*/0,
             /*use_f8=*/false, /*direct16=*/false, /*use_hypernode_direct=*/false, num_sms,
-            /*tma_opt=*/0, mm_opt, /*rdma_opt=*/0);
+            /*tma_opt=*/0, mm_opt, /*rdma_opt=*/0, gin_opt, /*ring_sub_kb=*/0, /*ring_bidir=*/false);
         source += "#include <pace_jit/rs/rs_multimem_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -419,10 +462,15 @@ void reduce_scatter_func(const int& type, const int& red_op,
 
     if (tma_eligible) {
         const int tma_opt = resolve_rs_int_env("PACE_RS_TMA_OPT", /*default_val=*/1, /*max_val=*/3);
-        const int rdma_opt = resolve_rs_int_env("PACE_RS_RDMA_OPT", /*default_val=*/1, /*max_val=*/3);
+        const int rdma_opt = resolve_rs_int_env("PACE_RS_RDMA_OPT", /*default_val=*/1, /*max_val=*/4);
+        const int gin_opt = (num_nodes > 1)
+                                ? resolve_rs_int_env("PACE_RS_GIN_OPT", /*default_val=*/1, /*max_val=*/2)
+                                : 0;
+        const int ring_sub_kb = resolve_rs_int_env("PACE_RS_RING_SUB_KB", /*default_val=*/0, /*max_val=*/512);
         const bool is_pure_rdma = (num_nodes > 1) && (num_local_ranks == 1);
+        const bool tma_ultra_comp = (!is_pure_rdma) && (tma_opt == 2);
         const bool tma_wide_comp = (tma_opt >= 1) || (is_pure_rdma && rdma_opt >= 1);
-        const int tma_wg_threads = tma_wide_comp ? 192 : kTmaWgThreads;
+        const int tma_wg_threads = tma_ultra_comp ? 320 : (tma_wide_comp ? 192 : kTmaWgThreads);
 
         const int device_smem = pace::jit::get_device_smem_bytes();
         const bool direct_active = use_hypernode_direct && (num_local_ranks >= 2);
@@ -446,16 +494,26 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const int stages = std::max(2, std::min(target_stages, max_stages));
         const int smem_bytes = tma_num_wg * (256 + stages * stage_bytes);
         const int tma_cta_threads = tma_num_wg * tma_wg_threads;
-        const int tma_active_sms = (is_pure_rdma && (rdma_opt == 1 || rdma_opt == 3))
+        const int tma_active_sms = (is_pure_rdma && (rdma_opt == 4))
                                        ? std::min(active_sms, 8)
                                        : active_sms;
 
+        const bool ring_bidir =
+            (num_nodes == 1) && (num_local_ranks >= 2) && (!use_hypernode_direct) &&
+            (tma_num_wg == 2) && use_wg && (kRSRingWarpGroups >= 3) && (nvl_ring >= 2) &&
+            (resolve_rs_int_env("PACE_RS_RING_BIDIR", /*default_val=*/0, /*max_val=*/1) != 0);
+        if (ring_bidir) {
+            const size_t bidir_need_bytes =
+                (static_cast<size_t>(num_sms) * 6ULL + static_cast<size_t>(num_sms)) * sizeof(uint64_t);
+            HOST_ASSERT(bidir_need_bytes <= 1ULL * 1024ULL * 1024ULL);
+        }
+
         const std::string tag = std::format(
-            "pace_rs_tma_v2_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}_hd{}_nsm{}_to{}_ro{}",
+            "pace_rs_tma_v3_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_twg{}_nvr{}_rr{}_sb{}_st{}_hd{}_nsm{}_to{}_ro{}_go{}_sub{}_bd{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0, tma_num_wg,
             nvl_ring, rdma_ring, slot_bytes, stages, use_hypernode_direct ? 1 : 0, num_sms,
-            tma_opt, is_pure_rdma ? rdma_opt : 0);
+            tma_opt, is_pure_rdma ? rdma_opt : 0, gin_opt, ring_sub_kb, ring_bidir ? 1 : 0);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
@@ -464,7 +522,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             use_wg, kRSRingWarpGroups, active_wg, tma_num_wg, nvl_ring, rdma_ring,
             slot_bytes, kChunkBytes, stages,
             /*use_f8=*/false, /*direct16=*/false, use_hypernode_direct, num_sms,
-            tma_opt, /*mm_opt=*/0, is_pure_rdma ? rdma_opt : 0);
+            tma_opt, /*mm_opt=*/0, is_pure_rdma ? rdma_opt : 0, gin_opt, ring_sub_kb, ring_bidir);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -526,12 +584,18 @@ void reduce_scatter_func(const int& type, const int& red_op,
         ((single_in_per_rank_bytes % v16_in_align) == 0) &&
         ((single_out_per_rank_bytes % v16_out_align) == 0);
 
+    const int thr_tma_opt = resolve_rs_int_env("PACE_RS_TMA_OPT", /*default_val=*/1, /*max_val=*/3);
+    const int thr_gin_opt = (num_nodes > 1)
+                                ? resolve_rs_int_env("PACE_RS_GIN_OPT", /*default_val=*/1, /*max_val=*/2)
+                                : 0;
+    const int thr_ring_sub_kb = resolve_rs_int_env("PACE_RS_RING_SUB_KB", /*default_val=*/0, /*max_val=*/512);
+
     const std::string tag = std::format(
-        "pace_rs_thr_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_awg{}_nvr{}_rr{}_sb{}_hd{}_nsm{}",
+        "pace_rs_thr_v2_in{}_w{}_m{}_o{}_a{}_s{}_f8{}_d16{}_nl{}_nr{}_wg{}_awg{}_nvr{}_rr{}_sb{}_hd{}_nsm{}_to{}_go{}_sub{}",
         in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
         data_aligned ? 1 : 0, single_tensor ? 1 : 0, use_f8 ? 1 : 0, direct16 ? 1 : 0,
         num_local_ranks, num_ranks, use_wg ? 1 : 0, active_wg, nvl_ring, rdma_ring, slot_bytes,
-        use_hypernode_direct ? 1 : 0, num_sms);
+        use_hypernode_direct ? 1 : 0, num_sms, thr_tma_opt, thr_gin_opt, thr_ring_sub_kb);
 
     std::string source = build_rs_cfg_preamble(
         in_is_bf16, wire_bf16, use_mul, out_mode,
@@ -539,7 +603,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
         num_local_ranks, num_ranks, num_nodes,
         use_wg, kRSRingWarpGroups, active_wg, /*tma_wg=*/1, nvl_ring, rdma_ring,
         slot_bytes, kChunkBytes, /*stages=*/0,
-        use_f8, direct16, use_hypernode_direct, num_sms);
+        use_f8, direct16, use_hypernode_direct, num_sms,
+        thr_tma_opt, /*mm_opt=*/0, /*rdma_opt=*/0, thr_gin_opt, thr_ring_sub_kb, /*ring_bidir=*/false);
     source += "#include <pace_jit/rs/rs_thread_ring_kernel.cuh>\n";
 
     const auto kernel = rt.compile(tag, source);

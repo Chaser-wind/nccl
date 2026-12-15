@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 2 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -21,13 +21,21 @@ VALID_TOPOS = ("nvl4", "nvl16", "ib2x4", "rdma2x4")
 SIZES_MIB = (16, 64, 256)
 
 MANAGED_ENV_VARS = (
+    "PACE_KERNEL_BACKEND",
     "PACE_RS_MULTIMEM",
     "PACE_RS_HYPERNODE_DIRECT",
     "PACE_RS_DIRECT_NLR4",
+    "PACE_RS_DIRECT_NVL16",
     "PACE_RS_TMA_OPT",
     "PACE_RS_MM_OPT",
     "PACE_RS_IB_MM_AUTO",
+    "PACE_RS_IB_RING_THRESH_MB",
+    "PACE_RS_NVL16_RING_THRESH_MB",
+    "PACE_RS_NVL4_MM_THRESH_MB",
     "PACE_RS_RDMA_OPT",
+    "PACE_RS_GIN_OPT",
+    "PACE_RS_RING_SUB_KB",
+    "PACE_RS_RING_BIDIR",
 )
 
 
@@ -49,36 +57,93 @@ def pace_env(overrides: Dict[str, str]):
                 os.environ[k] = v
 
 
+def needs_multimem_comm(topo: str, env_cfg: Dict[str, str]) -> bool:
+    if topo != "nvl4":
+        return False
+    val = str(env_cfg.get("PACE_RS_MULTIMEM", "")).lower()
+    return val in ("1", "true", "on")
+
+
 def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "Baseline (Ring-TMA)",
+                "Baseline (Ring-TMA W1 evict_first)",
                 {"PACE_RS_MULTIMEM": "0", "PACE_RS_DIRECT_NLR4": "0", "PACE_RS_TMA_OPT": "0"},
             ),
             (
-                "B1-A Default: Direct-Push Opt1 (64K/128K 8W L2)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_DIRECT_NLR4": "1", "PACE_RS_TMA_OPT": "1"},
+                "W2-1A Default (Ring-TMA L2-hot dyn sub-slot 4W)",
+                {},
             ),
             (
-                "B1-B Direct-Push Opt2 (128K 8W L2)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_DIRECT_NLR4": "1", "PACE_RS_TMA_OPT": "2"},
+                "W2-1B Ring-TMA L2-hot sub=64K 4W",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1", "PACE_RS_RING_SUB_KB": "64"},
             ),
             (
-                "B1-C Direct-Push Opt3 (64K 8W L2)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_DIRECT_NLR4": "1", "PACE_RS_TMA_OPT": "3"},
+                "W2-1C Ring-TMA L2-hot 8W compute",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "2"},
             ),
             (
-                "B1-D Ring-TMA Opt1 (dyn sub-slot 4W)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_DIRECT_NLR4": "0", "PACE_RS_TMA_OPT": "1"},
+                "W2-1D Ring-TMA L2-hot 128K cap 4W",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "3"},
             ),
             (
-                "B1-E NVLS Opt1 (128P+256C u16 L2)",
+                "W2-1E Bidir Dual-Ring L2-hot auto",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1", "PACE_RS_RING_BIDIR": "1"},
+            ),
+            (
+                "W2-1F Bidir Dual-Ring L2-hot sub=64K",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_TMA_OPT": "1",
+                    "PACE_RS_RING_BIDIR": "1",
+                    "PACE_RS_RING_SUB_KB": "64",
+                },
+            ),
+            (
+                "W2-1G ThreadCopy Ring dyn sub-slot",
+                {"PACE_RS_MULTIMEM": "0", "PACE_KERNEL_BACKEND": "thread", "PACE_RS_TMA_OPT": "1"},
+            ),
+            (
+                "W2-1H ThreadCopy Ring sub=64K",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_KERNEL_BACKEND": "thread",
+                    "PACE_RS_RING_SUB_KB": "64",
+                },
+            ),
+            (
+                "W2-1I NVLS Opt1 (128P+256C u16 L2)",
                 {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "1"},
             ),
             (
-                "B1-F NVLS Opt2 (64P-TMA+256C u16 L2)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "2"},
+                "W2-1J Hybrid NVLS<=16M + Ring-TMA",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_NVL4_MM_THRESH_MB": "16",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_RS_TMA_OPT": "1",
+                },
+            ),
+            (
+                "W2-1K Hybrid NVLS<=16M + Bidir Ring",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_NVL4_MM_THRESH_MB": "16",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_RS_TMA_OPT": "1",
+                    "PACE_RS_RING_BIDIR": "1",
+                },
+            ),
+            (
+                "W2-1L Hybrid NVLS<=16M + ThreadCopy",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_NVL4_MM_THRESH_MB": "16",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_KERNEL_BACKEND": "thread",
+                    "PACE_RS_TMA_OPT": "1",
+                },
             ),
         ]
     if topo == "nvl16":
@@ -88,71 +153,134 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "0"},
             ),
             (
-                "B2-A Default: NVLS Opt1 (128P+384C u16/u8 L2)",
+                "W2-2A Default (Hybrid NVLS640T<=128M + Ring-TMA>128M)",
+                {},
+            ),
+            (
+                "W2-2B NVLS-only Opt1 (256P+384C 640T u16 L2)",
                 {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "1"},
             ),
             (
-                "B2-B NVLS Opt2 (64P-TMA+384C u16/u8 L2)",
+                "W2-2C NVLS-only Opt2 (64P-TMA+384C u16 L2)",
                 {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "2"},
             ),
             (
-                "B2-C NVLS Opt3 (256P+256C u16 L2)",
+                "W2-2D NVLS-only Opt3 (256P+256C 512T u16 L2)",
                 {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "3"},
+            ),
+            (
+                "W2-2E NVLS-only Opt4 (640T 4-ring 64K L2)",
+                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "4"},
+            ),
+            (
+                "W2-2F Hybrid NVLS640T<=128M + Bidir Dual-Ring",
+                {
+                    "PACE_RS_NVL16_RING_THRESH_MB": "128",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_RS_TMA_OPT": "1",
+                    "PACE_RS_RING_BIDIR": "1",
+                },
+            ),
+            (
+                "W2-2G Hybrid NVLS640T<=128M + Bidir Ring 64K",
+                {
+                    "PACE_RS_NVL16_RING_THRESH_MB": "128",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_RS_TMA_OPT": "1",
+                    "PACE_RS_RING_BIDIR": "1",
+                    "PACE_RS_RING_SUB_KB": "64",
+                },
+            ),
+            (
+                "W2-2H Hybrid NVLS640T<=128M + Ring-TMA 8W",
+                {
+                    "PACE_RS_NVL16_RING_THRESH_MB": "128",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_RS_TMA_OPT": "2",
+                },
+            ),
+            (
+                "W2-2I Hybrid NVLS640T<=128M + ThreadCopy Ring",
+                {
+                    "PACE_RS_NVL16_RING_THRESH_MB": "128",
+                    "PACE_RS_MM_OPT": "1",
+                    "PACE_KERNEL_BACKEND": "thread",
+                    "PACE_RS_TMA_OPT": "1",
+                },
             ),
         ]
     if topo == "ib2x4":
         return 32, [
             (
-                "Baseline (Ring-TMA)",
-                {"PACE_RS_IB_MM_AUTO": "0", "PACE_RS_MULTIMEM": "auto", "PACE_RS_TMA_OPT": "0"},
+                "Baseline (Ring-TMA W1 GPU GIN)",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "0", "PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "Baseline NVLS (serial 256T u8)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "0"},
+                "W2-3A Default (Hybrid NVLS<=128M 128P+256C + Ring>128M CTA GIN)",
+                {},
             ),
             (
-                "B3-A Default: NVLS Opt1 (P/C 128P+128C u16 L2)",
-                {"PACE_RS_IB_MM_AUTO": "1", "PACE_RS_MULTIMEM": "auto", "PACE_RS_MM_OPT": "1"},
+                "W2-3B Hybrid + THREAD GIN",
+                {"PACE_RS_GIN_OPT": "2"},
             ),
             (
-                "B3-B NVLS Opt2 (P/C 128P+256C u16 L2)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "2"},
+                "W2-3C Hybrid + GPU GIN (W1 lock)",
+                {"PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "B3-C NVLS Opt3 (P/C 128P+128C u16 64K L2)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "3"},
+                "W2-3D Hybrid NVLS Opt2 (256P+256C) + Ring CTA GIN",
+                {"PACE_RS_MM_OPT": "2", "PACE_RS_GIN_OPT": "1"},
             ),
             (
-                "B3-D Hybrid Auto (NVLS<=128M, Ring>128M)",
-                {
-                    "PACE_RS_IB_MM_AUTO": "2",
-                    "PACE_RS_MULTIMEM": "auto",
-                    "PACE_RS_MM_OPT": "1",
-                    "PACE_RS_TMA_OPT": "1",
-                },
+                "W2-3E Hybrid NVLS Opt3 (128P+384C) + Ring CTA GIN",
+                {"PACE_RS_MM_OPT": "3", "PACE_RS_GIN_OPT": "1"},
             ),
             (
-                "B3-E Ring-TMA Opt1 (dyn sub-slot 4W)",
-                {"PACE_RS_IB_MM_AUTO": "0", "PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1"},
+                "W2-3F Hybrid NVLS Opt4 (128P+256C 64K) + Ring CTA GIN",
+                {"PACE_RS_MM_OPT": "4", "PACE_RS_GIN_OPT": "1"},
+            ),
+            (
+                "W2-3G NVLS-only Opt1 (128P+256C CTA GIN)",
+                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "1"},
+            ),
+            (
+                "W2-3H Ring-TMA-only Opt1 (L2-hot CTA GIN)",
+                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1", "PACE_RS_GIN_OPT": "1"},
             ),
         ]
     if topo == "rdma2x4":
         return 16, [
             (
-                "Baseline (16SM x 2WG, 2W comp)",
-                {"PACE_RS_RDMA_OPT": "0", "PACE_RS_TMA_OPT": "0"},
+                "Baseline (16SM x 2WG, 2W comp, GPU GIN)",
+                {"PACE_RS_RDMA_OPT": "0", "PACE_RS_TMA_OPT": "0", "PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "B4-A Default: RDMA Opt1 (8SM x 1WG 4W t=4 bal)",
-                {"PACE_RS_RDMA_OPT": "1", "PACE_RS_TMA_OPT": "0"},
+                "W2-4A Default (16SM x 1WG 4W t=4 64K L2-hot CTA GIN)",
+                {},
             ),
             (
-                "B4-B RDMA Opt2 (16SM x 1WG 4W t=4 bal)",
-                {"PACE_RS_RDMA_OPT": "2", "PACE_RS_TMA_OPT": "0"},
+                "W2-4B 16SM x 1WG 4W t=4 64K + THREAD GIN",
+                {"PACE_RS_RDMA_OPT": "1", "PACE_RS_GIN_OPT": "2"},
             ),
             (
-                "B4-C RDMA Opt3 (8SM x 1WG 4W t=8 bal)",
-                {"PACE_RS_RDMA_OPT": "3", "PACE_RS_TMA_OPT": "0"},
+                "W2-4C 16SM x 1WG 4W t=4 64K + GPU GIN",
+                {"PACE_RS_RDMA_OPT": "1", "PACE_RS_GIN_OPT": "0"},
+            ),
+            (
+                "W2-4D 16SM x 1WG 4W t=8 32K + CTA GIN",
+                {"PACE_RS_RDMA_OPT": "2", "PACE_RS_GIN_OPT": "1"},
+            ),
+            (
+                "W2-4E 16SM x 1WG 4W t=4 32K + CTA GIN",
+                {"PACE_RS_RDMA_OPT": "3", "PACE_RS_GIN_OPT": "1"},
+            ),
+            (
+                "W2-4F 16SM x 1WG 4W sub=64K fixed + CTA GIN",
+                {"PACE_RS_RDMA_OPT": "1", "PACE_RS_RING_SUB_KB": "64", "PACE_RS_GIN_OPT": "1"},
+            ),
+            (
+                "W2-4G ThreadCopy 16SM + CTA GIN",
+                {"PACE_KERNEL_BACKEND": "thread", "PACE_RS_GIN_OPT": "1"},
             ),
         ]
     raise ValueError(f"Unknown topology: {topo}")
@@ -292,6 +420,14 @@ def verify_fsdp2_and_bf16(
     dist.barrier()
 
 
+def build_comm(topo: str, group: dist.ProcessGroup, local_world_size: int, world_size: int, num_sms: int) -> RSComm:
+    eff_local = 1 if topo == "rdma2x4" else local_world_size
+    cfg = RSComm.get_recommended_config(eff_local, world_size, num_sms=num_sms)
+    if topo == "rdma2x4":
+        cfg.p2p_domain_size = 1
+    return RSComm(group, local_world_size, config=cfg)
+
+
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] not in VALID_TOPOS:
         print(f"Usage: {sys.argv[0]} <{'|'.join(VALID_TOPOS)}>", file=sys.stderr)
@@ -307,11 +443,9 @@ def main() -> None:
     group = dist.group.WORLD
 
     num_sms, candidates = get_topo_config(topo)
-    eff_local = 1 if topo == "rdma2x4" else local_world_size
-    cfg = RSComm.get_recommended_config(eff_local, world_size, num_sms=num_sms)
-    if topo == "rdma2x4":
-        cfg.p2p_domain_size = 1
-    comm = RSComm(group, local_world_size, config=cfg)
+    with pace_env({}):
+        comm = build_comm(topo, group, local_world_size, world_size, num_sms)
+    comm_is_mm = False
     align = comm.out_numel_alignment()
 
     # Pre-allocate benchmark buffers per size (BF16)
@@ -333,10 +467,19 @@ def main() -> None:
     # 2. Correctness + Benchmark all PACE A/B candidates
     results: List[Tuple[str, Dict[int, float]]] = []
     for label, env_cfg in candidates:
+        want_mm_comm = needs_multimem_comm(topo, env_cfg)
+        if want_mm_comm != comm_is_mm:
+            del comm
+            torch.cuda.synchronize()
+            dist.barrier()
+            with pace_env({"PACE_RS_MULTIMEM": "1"} if want_mm_comm else {}):
+                comm = build_comm(topo, group, local_world_size, world_size, num_sms)
+            comm_is_mm = want_mm_comm
+
         with pace_env(env_cfg):
-            is_default = "Default" in label
+            check_all = ("Default" in label) or ("Bidir Dual-Ring L2-hot auto" in label)
             verify_fsdp2_and_bf16(
-                comm, group, rank, world_size, label, check_all_dtypes=is_default
+                comm, group, rank, world_size, label, check_all_dtypes=check_all
             )
             algbw_map: Dict[int, float] = {}
             for mib in SIZES_MIB:
@@ -352,7 +495,7 @@ def main() -> None:
             dist.barrier()
 
     if rank == 0:
-        print(f"\n=== Track B RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 2 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(
@@ -369,6 +512,8 @@ def main() -> None:
             )
         print("All BF16 SUM + FSDP2 bf16->fp32 AVG/post_scale + 4-dtype checks PASSED.\n")
 
+    del comm
+    torch.cuda.synchronize()
     dist.barrier()
     dist.destroy_process_group()
 

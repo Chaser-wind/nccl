@@ -15,6 +15,15 @@ constexpr int kTmaOpt = 0;
 #ifndef PACE_RS_HAS_RDMA_OPT
 constexpr int kRdmaOpt = 0;
 #endif
+#ifndef PACE_RS_HAS_GIN_OPT
+constexpr int kGinOpt = 0;
+#endif
+#ifndef PACE_RS_HAS_RING_SUB_KB
+constexpr int kRingSubKb = 0;
+#endif
+#ifndef PACE_RS_HAS_RING_BIDIR
+constexpr bool kRingBidir = false;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -97,15 +106,36 @@ __device__ __forceinline__ void rs_tma_hd_send_convert_chunk(
 }
 
 __device__ __forceinline__ size_t rs_tma_select_eff_slot_units(
-    size_t sm_units, size_t slot_units, size_t chunk_units, size_t wire_unit_bytes, size_t target_segs) {
-    const size_t min_raw = ceil_div<size_t>(65536ULL, wire_unit_bytes);
+    size_t sm_units,
+    size_t slot_units,
+    size_t chunk_units,
+    size_t wire_unit_bytes,
+    size_t target_segs,
+    size_t min_bytes = 65536ULL,
+    size_t cap_bytes = 0ULL,
+    int override_kb = 0) {
+    if (override_kb > 0) {
+        const size_t ov_raw = ceil_div<size_t>(static_cast<size_t>(override_kb) * 1024ULL, wire_unit_bytes);
+        size_t ov = align_up<size_t>(ov_raw, chunk_units);
+        if (ov < chunk_units) ov = chunk_units;
+        if (ov > slot_units) ov = slot_units;
+        return ov;
+    }
+    const size_t min_raw = ceil_div<size_t>(min_bytes, wire_unit_bytes);
     const size_t min_aligned = align_up<size_t>(min_raw, chunk_units);
     const size_t min_units = (min_aligned < slot_units) ? min_aligned : slot_units;
-    size_t eff = slot_units;
-    if (sm_units > 0 && sm_units < slot_units * target_segs) {
+    size_t max_units = slot_units;
+    if (cap_bytes > 0ULL) {
+        const size_t cap_raw = ceil_div<size_t>(cap_bytes, wire_unit_bytes);
+        const size_t cap_aligned = align_up<size_t>(cap_raw, chunk_units);
+        if (cap_aligned < max_units) max_units = cap_aligned;
+        if (max_units < min_units) max_units = min_units;
+    }
+    size_t eff = max_units;
+    if (sm_units > 0 && sm_units < max_units * target_segs) {
         eff = align_up<size_t>(ceil_div<size_t>(sm_units, target_segs), chunk_units);
         if (eff < min_units) eff = min_units;
-        if (eff > slot_units) eff = slot_units;
+        if (eff > max_units) eff = max_units;
     }
     return eff;
 }
@@ -113,13 +143,14 @@ __device__ __forceinline__ size_t rs_tma_select_eff_slot_units(
 constexpr int kTmaLoadWarp = 0;
 constexpr int kTmaStoreWarp = 1;
 constexpr int kTmaComputeWarpBase = 2;
+constexpr bool kTmaIsPureRdma = (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
+constexpr bool kTmaUltraComp = (!kTmaIsPureRdma) && (pace_rs_cfg::kTmaOpt == 2);
 constexpr bool kTmaWideComp =
-    (pace_rs_cfg::kTmaOpt >= 1) ||
-    ((pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1) && (pace_rs_cfg::kRdmaOpt >= 1));
-constexpr int kTmaComputeWarps = kTmaWideComp ? 4 : 2;
-constexpr int kTmaComputeThreads = kTmaComputeWarps * 32;  // 64 or 128
-constexpr int kTmaWgWarps = kTmaComputeWarpBase + kTmaComputeWarps;  // 4 or 6
-constexpr int kTmaWgThreads = kTmaWgWarps * 32;  // 128 or 192
+    (pace_rs_cfg::kTmaOpt >= 1) || (kTmaIsPureRdma && (pace_rs_cfg::kRdmaOpt >= 1));
+constexpr int kTmaComputeWarps = kTmaUltraComp ? 8 : (kTmaWideComp ? 4 : 2);
+constexpr int kTmaComputeThreads = kTmaComputeWarps * 32;  // 64, 128, or 256
+constexpr int kTmaWgWarps = kTmaComputeWarpBase + kTmaComputeWarps;  // 4, 6, or 10
+constexpr int kTmaWgThreads = kTmaWgWarps * 32;  // 128, 192, or 320
 
 __device__ __forceinline__ void rs_tma_comp_sync(int comp_bar_id) {
     asm volatile("bar.sync %0, %1;" :: "r"(comp_bar_id), "n"(kTmaComputeThreads) : "memory");
@@ -265,6 +296,83 @@ __device__ __forceinline__ void rs_tma_compute_chunk(
                 if (idx < n_f4) {
                     out_v[idx] = reg_out[k];
                 }
+            }
+        }
+    }
+}
+
+// 3-way final merge helper for Meet-in-the-Middle Bidirectional Dual-Ring:
+// combines local input (smem_in_slot), dir1 peer partial (smem_peer_slot), and
+// dir0 peer partial (g_peer2_chunk in local L2 via L2-coherent cg loads).
+template <bool kInIsBF16, bool kWireBF16, bool kOutIsBF16, bool kMul, bool kNeedAvg>
+__device__ __forceinline__ void rs_tma_compute_chunk_3way(
+    const uint8_t* smem_in_slot,
+    uint8_t* smem_peer_slot,
+    const uint8_t* g_peer2_chunk,
+    int chunk_elems,
+    int comp_tid,
+    int comp_bar_id,
+    float extra_mul,
+    float post_scale) {
+    constexpr bool kNeedFinalScale = kNeedAvg || kMul;
+    if constexpr (kWireBF16) {
+        const int n_vec8 = chunk_elems >> 3;
+        const auto* in_v = reinterpret_cast<const int4*>(smem_in_slot);
+        auto* peer1_v = reinterpret_cast<int4*>(smem_peer_slot);
+        const auto* peer2_v = reinterpret_cast<const int4*>(g_peer2_chunk);
+        #pragma unroll 4
+        for (int i = comp_tid; i < n_vec8; i += kTmaComputeThreads) {
+            const int4 p2 = rs_ld_cg_i4(peer2_v + i);
+            peer1_v[i] = rs_bf16x8_reduce3<kMul, kNeedFinalScale>(
+                in_v[i], peer1_v[i], p2, extra_mul, post_scale);
+        }
+    } else if constexpr (kInIsBF16) {
+        const int n_f4 = chunk_elems >> 2;
+        const auto* in_v = reinterpret_cast<const int2*>(smem_in_slot);
+        auto* peer1_v = reinterpret_cast<float4*>(smem_peer_slot);
+        const auto* peer2_v = reinterpret_cast<const float4*>(g_peer2_chunk);
+        #pragma unroll 4
+        for (int i = comp_tid; i < n_f4; i += kTmaComputeThreads) {
+            const float4 a = rs_bf16x4_to_f4(in_v[i]);
+            const float4 p2 = rs_ld_cg_f4(peer2_v + i);
+            peer1_v[i] = rs_f4_reduce3<kMul, kNeedFinalScale>(
+                a, peer1_v[i], p2, extra_mul, post_scale);
+        }
+    } else if constexpr (!kOutIsBF16) {
+        const int n_f4 = chunk_elems >> 2;
+        const auto* in_v = reinterpret_cast<const float4*>(smem_in_slot);
+        auto* peer1_v = reinterpret_cast<float4*>(smem_peer_slot);
+        const auto* peer2_v = reinterpret_cast<const float4*>(g_peer2_chunk);
+        #pragma unroll 4
+        for (int i = comp_tid; i < n_f4; i += kTmaComputeThreads) {
+            const float4 p2 = rs_ld_cg_f4(peer2_v + i);
+            peer1_v[i] = rs_f4_reduce3<kMul, kNeedFinalScale>(
+                in_v[i], peer1_v[i], p2, extra_mul, post_scale);
+        }
+    } else {
+        const int n_f4 = chunk_elems >> 2;
+        const auto* in_v = reinterpret_cast<const float4*>(smem_in_slot);
+        const auto* peer1_v = reinterpret_cast<const float4*>(smem_peer_slot);
+        const auto* peer2_v = reinterpret_cast<const float4*>(g_peer2_chunk);
+        constexpr int kMaxF4PerThread = (16384 / 16) / kTmaComputeThreads;
+        int2 reg_out[kMaxF4PerThread];
+        #pragma unroll
+        for (int k = 0; k < kMaxF4PerThread; ++k) {
+            const int idx = comp_tid + k * kTmaComputeThreads;
+            if (idx < n_f4) {
+                const float4 p2 = rs_ld_cg_f4(peer2_v + idx);
+                const float4 r = rs_f4_reduce3<kMul, kNeedFinalScale>(
+                    in_v[idx], peer1_v[idx], p2, extra_mul, post_scale);
+                reg_out[k] = rs_f4_to_bf16x4(r);
+            }
+        }
+        rs_tma_comp_sync(comp_bar_id);
+        auto* out_v = reinterpret_cast<int2*>(smem_peer_slot);
+        #pragma unroll
+        for (int k = 0; k < kMaxF4PerThread; ++k) {
+            const int idx = comp_tid + k * kTmaComputeThreads;
+            if (idx < n_f4) {
+                out_v[idx] = reg_out[k];
             }
         }
     }
@@ -670,6 +778,36 @@ pace_reduce_scatter_tma_ring(
         comp_iter += num_chunks;
     };
 
+    auto tma_compute_step_3way = [&](size_t seg_units, const uint8_t* src_ch2_seg) {
+        const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kChunkUnits));
+        for (uint32_t c = 0; c < num_chunks; ++c) {
+            const uint32_t iter = comp_iter + c;
+            const uint32_t stage = iter % static_cast<uint32_t>(kStages);
+            const uint32_t fphase = (full_phase_mask >> stage) & 1u;
+            const size_t c_u_off = static_cast<size_t>(c) * kChunkUnits;
+            const size_t c_units = (seg_units - c_u_off) < kChunkUnits ? (seg_units - c_u_off) : kChunkUnits;
+            const int c_elems = static_cast<int>(c_units * kUnitElems);
+
+            mbarrier_wait_parity(&mbar->full[stage], fphase);
+            full_phase_mask ^= (1u << stage);
+
+            uint8_t* smem_peer_slot = smem_peer_base + static_cast<size_t>(stage) * kWireChunkStride;
+            const uint8_t* smem_in_slot = smem_in_base + static_cast<size_t>(stage) * kInChunkStride;
+            const uint8_t* g_ch2_chunk = src_ch2_seg + c_u_off * kWireUnitBytes;
+
+            rs_tma_compute_chunk_3way<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedAvg>(
+                smem_in_slot, smem_peer_slot, g_ch2_chunk, c_elems,
+                comp_tid, comp_bar_id, extra_mul, post_scale);
+
+            tma_store_fence();
+            rs_tma_comp_sync(comp_bar_id);
+            if (comp_tid == 0) {
+                mbarrier_arrive(&mbar->computed[stage]);
+            }
+        }
+        comp_iter += num_chunks;
+    };
+
     auto tma_store_step = [&](uint8_t* dst_seg,
                               size_t seg_units,
                               bool is_final_out,
@@ -678,6 +816,9 @@ pace_reduce_scatter_tma_ring(
         if (num_chunks == 0) return;
         if (lane_id == 0) {
             constexpr uint32_t kStoreWait = (kStages >= 4) ? 2u : 1u;
+            constexpr bool kL2HotStage =
+                (kTmaOpt >= 1) || ((kNumNodes > 1) && (kNumLocalRanks == 1) && (kRdmaOpt >= 1));
+            const bool evict_first = kL2HotStage ? is_final_out : true;
             const size_t dst_unit_bytes = is_final_out ? (kUnitElems * kOutElemBytes) : kWireUnitBytes;
             for (uint32_t c = 0; c < num_chunks; ++c) {
                 const uint32_t iter = store_iter + c;
@@ -689,7 +830,7 @@ pace_reduce_scatter_tma_ring(
 
                 mbarrier_wait_parity(&mbar->computed[stage], cphase);
                 const uint8_t* smem_peer_slot = smem_peer_base + static_cast<size_t>(stage) * kWireChunkStride;
-                tma_store_1d<true>(smem_peer_slot, dst_seg + c_u_off * dst_unit_bytes, store_bytes, true);
+                tma_store_1d<true>(smem_peer_slot, dst_seg + c_u_off * dst_unit_bytes, store_bytes, evict_first);
                 tma_store_wait<static_cast<int>(kStoreWait)>();
                 if (c >= kStoreWait) {
                     const uint32_t done_stage = (iter - kStoreWait) % static_cast<uint32_t>(kStages);
@@ -1605,12 +1746,262 @@ pace_reduce_scatter_tma_ring(
                 }
             }
             return;
+        } else if constexpr (kRingBidir && kTmaWG == 2 && kUseWG && kWG >= 3 && kNvlRing >= 2) {
+            // Meet-in-the-Middle Bidirectional Dual-Ring (WG 0 = dir0 long half-ring,
+            // WG 1 = dir1 short half-ring + 3-way merge via dedicated ch=2 slot).
+            // Cuts pipeline hop count in half (1x4: 3->2 hops; 4x4 NVL16: 15->8 hops).
+            constexpr int kLongHops = kNumLocalRanks / 2;
+            constexpr int kShortHops = kNumLocalRanks - 1 - kLongHops;
+            constexpr size_t kCapBytes = (kTmaOpt == 3) ? 131072ULL : 262144ULL;
+            size_t eff_slot_units = kSlotUnits;
+            if constexpr (kTmaOpt >= 1 || kRingSubKb > 0) {
+                eff_slot_units = rs_tma_select_eff_slot_units(
+                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes,
+                    /*target_segs=*/4ULL, /*min_bytes=*/65536ULL, kCapBytes, kRingSubKb);
+            }
+            const size_t mode2_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
+
+            const uint64_t gstart = __ldg(
+                rs_bidir_gstart_ptr(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id));
+            const bool dir0_ccw = (num_sms >= 2) && ((sm_id & 1) != 0);
+            const int dir0_next = dir0_ccw
+                                      ? (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1))
+                                      : (local_rank == kNumLocalRanks - 1 ? 0 : (local_rank + 1));
+            const int dir0_prev = dir0_ccw
+                                      ? (local_rank == kNumLocalRanks - 1 ? 0 : (local_rank + 1))
+                                      : (local_rank == 0 ? (kNumLocalRanks - 1) : (local_rank - 1));
+            const int dir1_next = dir0_prev;
+            const int dir1_prev = dir0_next;
+
+            if (wg == 0) {
+                uint64_t ch0_prev_sig = gstart * static_cast<uint64_t>(kLongHops - 1);
+                uint64_t ch0_next_ack = gstart * static_cast<uint64_t>(kLongHops - 1);
+                uint64_t ch2_send_seq = gstart;
+
+                const uint64_t* ch0_data_ld = rs_bidir_data_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, 0);
+                const uint64_t* ch0_ack_ld = rs_bidir_ack_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0);
+                uint64_t* ch0_data_st = rs_bidir_data_sig_ptr(dir0_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, 0);
+                uint64_t* ch0_ack_st = rs_bidir_ack_sig_ptr(dir0_prev, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0);
+
+                const uint64_t* ch2_ack_ld = rs_bidir_ack_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 2);
+                uint64_t* ch2_data_st = rs_bidir_data_sig_ptr(dir0_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, 2);
+
+                for (size_t s = 0; s < mode2_seg_batch; ++s) {
+                    const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
+
+                    for (int _w = 0; _w < kLongHops; ++_w) {
+                        const bool has_peer_in = (_w > 0);
+                        const bool is_ch2_out = (_w == kLongHops - 1);
+                        const bool is_pure_copy = (!has_peer_in) && kPureCopyStep0;
+                        const int dist = kLongHops - _w;
+                        const int wrank = dir0_ccw
+                                              ? ((local_rank - dist + kNumLocalRanks) % kNumLocalRanks)
+                                              : ((local_rank + dist) % kNumLocalRanks);
+
+                        if (has_peer_in) {
+                            ch0_prev_sig += 1;
+                        }
+                        const int read_slot = static_cast<int>(ch0_prev_sig % kSafeNvlRing);
+
+                        uint64_t ack_before = 0;
+                        uint64_t out_sig_val = 0;
+                        int write_slot = 0;
+                        int out_wg_slot = 0;
+                        const uint64_t* out_ack_ld = ch0_ack_ld;
+                        uint64_t* out_data_st = ch0_data_st;
+                        if (is_ch2_out) {
+                            ack_before = ch2_send_seq;
+                            ch2_send_seq += 1;
+                            out_sig_val = ch2_send_seq;
+                            write_slot = static_cast<int>(ch2_send_seq % kSafeNvlRing);
+                            out_wg_slot = 2;
+                            out_ack_ld = ch2_ack_ld;
+                            out_data_st = ch2_data_st;
+                        } else {
+                            ack_before = ch0_next_ack;
+                            ch0_next_ack += 1;
+                            out_sig_val = ch0_next_ack;
+                            write_slot = static_cast<int>(ch0_next_ack % kSafeNvlRing);
+                            out_wg_slot = 0;
+                        }
+
+                        if (wg_warp == kTmaLoadWarp) {
+                            const uint8_t* src_peer = nullptr;
+                            if (has_peer_in) {
+                                if (lane_id == 0) {
+                                    rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                        ch0_data_ld, ch0_prev_sig, rank, dir0_prev, cuda_device_id, "bd_ch0", _w,
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                }
+                                src_peer = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                                    gin_win_ptr, sm_id, 0, read_slot);
+                            }
+                            tma_load_step(seg_u_off, wrank, src_peer, seg_units, has_peer_in, is_pure_copy);
+                        } else if (wg_warp == kTmaStoreWarp) {
+                            if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kNvlRing)) {
+                                rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                    out_ack_ld, ack_before - static_cast<uint64_t>(kNvlRing) + 1ULL,
+                                    rank, dir0_next, cuda_device_id, is_ch2_out ? "bd_ch2_ack" : "bd_ch0_ack", _w,
+                                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                            }
+                            uint8_t* dst_seg = rs_peer_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                                dir0_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, out_wg_slot, write_slot);
+                            tma_store_step(dst_seg, seg_units, /*is_final_out=*/false, false);
+                            if (lane_id == 0) {
+                                st_release_sys_global(out_data_st, out_sig_val);
+                                if (has_peer_in) {
+                                    st_release_sys_global(ch0_ack_st, ch0_prev_sig);
+                                }
+                            }
+                        } else {
+                            tma_compute_step(seg_units, has_peer_in, /*is_final_out=*/false, is_pure_copy);
+                        }
+                    }
+                }
+                if (wg_warp == kTmaStoreWarp && lane_id == 0 && mode2_seg_batch > 0) {
+                    if constexpr (kLongHops >= 2) {
+                        rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                            ch0_ack_ld, ch0_next_ack, rank, dir0_next, cuda_device_id, "bd_ch0_fin", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                    rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                        ch2_ack_ld, ch2_send_seq, rank, dir0_next, cuda_device_id, "bd_ch2_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+            } else {
+                uint64_t ch1_prev_sig = gstart * static_cast<uint64_t>(kShortHops);
+                uint64_t ch1_next_ack = gstart * static_cast<uint64_t>(kShortHops);
+                uint64_t ch2_recv_seq = gstart;
+
+                const uint64_t* ch1_data_ld = rs_bidir_data_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, 1);
+                const uint64_t* ch1_ack_ld = rs_bidir_ack_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 1);
+                uint64_t* ch1_data_st = rs_bidir_data_sig_ptr(dir1_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, 1);
+                uint64_t* ch1_ack_st = rs_bidir_ack_sig_ptr(dir1_prev, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 1);
+
+                const uint64_t* ch2_data_ld = rs_bidir_data_sig_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, 2);
+                uint64_t* ch2_ack_st = rs_bidir_ack_sig_ptr(dir0_prev, local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 2);
+
+                for (size_t s = 0; s < mode2_seg_batch; ++s) {
+                    const size_t seg_u_off = sm_u_start + s * eff_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
+                    uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
+
+                    for (int _w = 0; _w < kShortHops; ++_w) {
+                        const bool has_peer_in = (_w > 0);
+                        const bool is_pure_copy = (!has_peer_in) && kPureCopyStep0;
+                        const int dist = kShortHops - _w;
+                        const int wrank = dir0_ccw
+                                              ? ((local_rank + dist) % kNumLocalRanks)
+                                              : ((local_rank - dist + kNumLocalRanks) % kNumLocalRanks);
+
+                        if (has_peer_in) {
+                            ch1_prev_sig += 1;
+                        }
+                        const int read_slot = static_cast<int>(ch1_prev_sig % kSafeNvlRing);
+
+                        const uint64_t ack_before = ch1_next_ack;
+                        ch1_next_ack += 1;
+                        const int write_slot = static_cast<int>(ch1_next_ack % kSafeNvlRing);
+
+                        if (wg_warp == kTmaLoadWarp) {
+                            const uint8_t* src_peer = nullptr;
+                            if (has_peer_in) {
+                                if (lane_id == 0) {
+                                    rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                        ch1_data_ld, ch1_prev_sig, rank, dir1_prev, cuda_device_id, "bd_ch1", _w,
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                }
+                                src_peer = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                                    gin_win_ptr, sm_id, 1, read_slot);
+                            }
+                            tma_load_step(seg_u_off, wrank, src_peer, seg_units, has_peer_in, is_pure_copy);
+                        } else if (wg_warp == kTmaStoreWarp) {
+                            if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kNvlRing)) {
+                                rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                    ch1_ack_ld, ack_before - static_cast<uint64_t>(kNvlRing) + 1ULL,
+                                    rank, dir1_next, cuda_device_id, "bd_ch1_ack", _w,
+                                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                            }
+                            uint8_t* dst_seg = rs_peer_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                                dir1_next, local_rank, gmem_barrier, gin_win_ptr, sm_id, 1, write_slot);
+                            tma_store_step(dst_seg, seg_units, /*is_final_out=*/false, false);
+                            if (lane_id == 0) {
+                                st_release_sys_global(ch1_data_st, ch1_next_ack);
+                                if (has_peer_in) {
+                                    st_release_sys_global(ch1_ack_st, ch1_prev_sig);
+                                }
+                            }
+                        } else {
+                            tma_compute_step(seg_units, has_peer_in, /*is_final_out=*/false, is_pure_copy);
+                        }
+                    }
+
+                    // Final Merge step for segment s: in[local_rank] + ch2 + (ch1 if kShortHops > 0) -> out
+                    ch2_recv_seq += 1;
+                    const int ch2_read_slot = static_cast<int>(ch2_recv_seq % kSafeNvlRing);
+                    const uint8_t* src_ch2 = rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                        gin_win_ptr, sm_id, 2, ch2_read_slot);
+                    int ch1_read_slot = 0;
+                    if constexpr (kShortHops > 0) {
+                        ch1_prev_sig += 1;
+                        ch1_read_slot = static_cast<int>(ch1_prev_sig % kSafeNvlRing);
+                    }
+
+                    if (wg_warp == kTmaLoadWarp) {
+                        if (lane_id == 0) {
+                            rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                ch2_data_ld, ch2_recv_seq, rank, dir0_prev, cuda_device_id, "bd_ch2_m", 0,
+                                devComm, local_rank, node_id, arrival_sig_base, round_n);
+                            if constexpr (kShortHops > 0) {
+                                rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                                    ch1_data_ld, ch1_prev_sig, rank, dir1_prev, cuda_device_id, "bd_ch1_m", 0,
+                                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                            }
+                        }
+                        const uint8_t* src_tma_peer = (kShortHops > 0)
+                                                          ? rs_my_nvl_slot_bytes<kSlotBytes, kNvlRing, kUseWG, kWG>(
+                                                                gin_win_ptr, sm_id, 1, ch1_read_slot)
+                                                          : src_ch2;
+                        tma_load_step(seg_u_off, local_rank, src_tma_peer, seg_units, true, false);
+                    } else if (wg_warp == kTmaStoreWarp) {
+                        tma_store_step(dst_out_seg, seg_units, /*is_final_out=*/true, false);
+                        if (lane_id == 0) {
+                            st_release_sys_global(ch2_ack_st, ch2_recv_seq);
+                            if constexpr (kShortHops > 0) {
+                                st_release_sys_global(ch1_ack_st, ch1_prev_sig);
+                            }
+                        }
+                    } else {
+                        if constexpr (kShortHops > 0) {
+                            tma_compute_step_3way(seg_units, src_ch2);
+                        } else {
+                            tma_compute_step(seg_units, true, /*is_final_out=*/true, false);
+                        }
+                    }
+                }
+                if (wg_warp == kTmaStoreWarp && lane_id == 0 && mode2_seg_batch > 0) {
+                    if constexpr (kShortHops >= 1) {
+                        rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                            ch1_ack_ld, ch1_next_ack, rank, dir1_next, cuda_device_id, "bd_ch1_fin", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                }
+            }
+
+            __syncthreads();
+            if (threadIdx.x == 0 && mode2_seg_batch > 0) {
+                st_na_global(rs_bidir_gstart_ptr(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id),
+                             gstart + static_cast<uint64_t>(mode2_seg_batch));
+            }
         } else {
             size_t eff_slot_units = kSlotUnits;
-            if constexpr (kTmaOpt >= 1) {
+            if constexpr (kTmaOpt >= 1 || kRingSubKb > 0) {
                 constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (4 * kTmaWG) : 4);
+                constexpr size_t kCapBytes = (kTmaOpt == 3) ? 131072ULL : 262144ULL;
                 eff_slot_units = rs_tma_select_eff_slot_units(
-                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs,
+                    /*min_bytes=*/65536ULL, kCapBytes, kRingSubKb);
             }
             const size_t mode2_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
 
@@ -1701,6 +2092,12 @@ pace_reduce_scatter_tma_ring(
                 }
             }
 
+            if (wg_warp == kTmaStoreWarp && lane_id == 0 && my_segs > 0) {
+                rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                    ack_sig_ld, next_ack, rank, nvl_next, cuda_device_id, "_w_fin", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
+
             __syncthreads();
             if (wg_tid == 0 && my_segs > 0) {
                 st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
@@ -1715,7 +2112,7 @@ pace_reduce_scatter_tma_ring(
     //   - Lead-ahead / windowed RDMA pipelining via rs_for_each_sn
     // =========================================================================
     else if constexpr (kNumNodes > 1 && kNumLocalRanks == 1) {
-        ncclGin gin{devComm, sm_id};
+        ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
         ncclTeam world = ncclTeamWorld(devComm);
 
         const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
@@ -1732,9 +2129,11 @@ pace_reduce_scatter_tma_ring(
         constexpr size_t kTargetSegs =
             (kRdmaOpt == 0)
                 ? static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 2)
-                : ((kRdmaOpt == 3) ? 8ULL : 4ULL);
+                : ((kRdmaOpt == 2) ? 8ULL : 4ULL);
+        constexpr size_t kRdmaMinBytes = (kRdmaOpt >= 2) ? 32768ULL : 65536ULL;
         const size_t eff_slot_units = rs_tma_select_eff_slot_units(
-            sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+            sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs,
+            kRdmaMinBytes, /*cap_bytes=*/0ULL, kRingSubKb);
         const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
         const size_t my_segs = (static_cast<size_t>(wg) < mode3_seg_batch)
@@ -1792,7 +2191,7 @@ pace_reduce_scatter_tma_ring(
                     }
                     tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
                     if (lane_id == 0 && (!is_final_out || has_peer_in)) {
-                        if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                        rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                         if (!is_final_out) {
                             const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                 alloc_sms, sm_id, wg, write_slot);
@@ -1804,7 +2203,7 @@ pace_reduce_scatter_tma_ring(
                         if (has_peer_in) {
                             gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
                         }
-                        if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                        rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                     }
                 } else {
                     tma_compute_step(seg_units, has_peer_in, is_final_out, is_pure_copy);
@@ -1821,7 +2220,7 @@ pace_reduce_scatter_tma_ring(
     // Mode 4: Mixed Outer Rail-Aligned RDMA Ring + Inner NVL (Direct-Push or Ring)
     // =========================================================================
     else if constexpr (kNumNodes > 1 && kNumLocalRanks > 1) {
-        ncclGin gin{devComm, sm_id};
+        ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
         ncclTeam world = ncclTeamWorld(devComm);
 
         const int rdma_next_node = (node_id == kNumNodes - 1) ? 0 : (node_id + 1);
@@ -1917,9 +2316,9 @@ pace_reduce_scatter_tma_ring(
                             tma_store_step(acc_seg, seg_units, false, false);
                             if (lane_id == 0) {
                                 mbarrier_arrive(&mbar->acc_done);
-                                if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                                rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                 gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
-                                if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                                rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                             }
                         } else {
                             tma_compute_step(seg_units, true, false, false);
@@ -2002,10 +2401,10 @@ pace_reduce_scatter_tma_ring(
                                         alloc_sms, sm_id, wg, rdma_write_slot);
                                     const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                         alloc_sms, sm_id, wg, rdma_write_slot);
-                                    if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                                    rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                     gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                             seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
-                                    if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                                    rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                 }
                                 uint64_t* my_free_ptr = rs_direct_slot_free_ptr<kNumLocalRanks, kWG, kNvlRing>(
                                     local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
@@ -2048,10 +2447,11 @@ pace_reduce_scatter_tma_ring(
             }
         } else {
             size_t eff_slot_units = kSlotUnits;
-            if constexpr (kTmaOpt >= 1) {
+            if constexpr (kTmaOpt >= 1 || kRingSubKb > 0) {
                 constexpr size_t kTargetSegs = static_cast<size_t>((kTmaWG > 1) ? (2 * kTmaWG) : 4);
                 eff_slot_units = rs_tma_select_eff_slot_units(
-                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs);
+                    sm_units, kSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs,
+                    /*min_bytes=*/65536ULL, /*cap_bytes=*/0ULL, kRingSubKb);
             }
             const size_t mode4_seg_batch = ceil_div<size_t>(sm_units, eff_slot_units);
             const size_t my_segs = (static_cast<size_t>(wg) < mode4_seg_batch)
@@ -2178,18 +2578,18 @@ pace_reduce_scatter_tma_ring(
                                         alloc_sms, sm_id, wg, rdma_write_slot);
                                     const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                         alloc_sms, sm_id, wg, rdma_write_slot);
-                                    if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                                    rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                     gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                             seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
-                                    if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                                    rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                 }
                                 if (has_nvl_in) {
                                     st_release_sys_global(nvl_ack_sig_st, nvl_prev_sig);
                                 }
                                 if (reads_rdma) {
-                                    if constexpr (kTmaWG > 1) rs_gin_lock(&s_gin_lock);
+                                    rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                     gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
-                                    if constexpr (kTmaWG > 1) rs_gin_unlock(&s_gin_lock);
+                                    rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                                 }
                             }
                         } else {
@@ -2201,6 +2601,17 @@ pace_reduce_scatter_tma_ring(
                                      : ((wlocal == 0) ? (kNumLocalRanks - 1) : (wlocal - 1));
                     }
                 });
+
+            if (wg_warp == kTmaStoreWarp && lane_id == 0 && my_segs > 0) {
+                rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                    nvl_ack_sig_ld, nvl_next_ack, rank, nvl_next_peer, cuda_device_id, "_l_fin", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                const uint64_t final_rdma_ack =
+                    (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "_n_fin", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
 
             __syncthreads();
             if (wg_tid == 0 && my_segs > 0) {

@@ -12,6 +12,15 @@ constexpr int kActiveWG = (kNumNodes > 1 && kUseWG) ? 2 : (kUseWG ? kWG : 1);
 #ifndef PACE_RS_HAS_ALLOC_SMS
 constexpr int kAllocSms = 0;
 #endif
+#ifndef PACE_RS_HAS_TMA_OPT
+constexpr int kTmaOpt = 0;
+#endif
+#ifndef PACE_RS_HAS_GIN_OPT
+constexpr int kGinOpt = 0;
+#endif
+#ifndef PACE_RS_HAS_RING_SUB_KB
+constexpr int kRingSubKb = 0;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -949,7 +958,24 @@ pace_reduce_scatter_thread_ring(
                 }
             }
         } else {
-            const size_t eff_slot_units = kSlotUnits;
+            size_t eff_slot_units = kSlotUnits;
+            if constexpr (kRingSubKb > 0) {
+                const size_t ov = ceil_div<size_t>(static_cast<size_t>(kRingSubKb) * 1024ULL, kWireUnitBytes);
+                eff_slot_units = (ov < 1ULL) ? 1ULL : ((ov > kSlotUnits) ? kSlotUnits : ov);
+            } else if constexpr (kTmaOpt >= 1) {
+                constexpr size_t kTargetSegs = static_cast<size_t>((kUseWG && kActiveWG >= 2) ? (4 * kActiveWG) : 4);
+                constexpr size_t kMinRaw = ceil_div<size_t>(65536ULL, kWireUnitBytes);
+                constexpr size_t kMinUnits = (kMinRaw < kSlotUnits) ? kMinRaw : kSlotUnits;
+                constexpr size_t kCapBytes = (kTmaOpt == 3) ? 131072ULL : 262144ULL;
+                constexpr size_t kCapRaw = ceil_div<size_t>(kCapBytes, kWireUnitBytes);
+                constexpr size_t kMaxUnits = (kCapRaw < kSlotUnits) ? ((kCapRaw > kMinUnits) ? kCapRaw : kMinUnits) : kSlotUnits;
+                eff_slot_units = kMaxUnits;
+                if (sm_units > 0 && sm_units < kMaxUnits * kTargetSegs) {
+                    eff_slot_units = ceil_div<size_t>(sm_units, kTargetSegs);
+                    if (eff_slot_units < kMinUnits) eff_slot_units = kMinUnits;
+                    if (eff_slot_units > kMaxUnits) eff_slot_units = kMaxUnits;
+                }
+            }
             const size_t mode2_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
 
             const bool wg_work = kUseWG && (kActiveWG >= 2) && (mode2_seg_batch >= 2);
@@ -1045,6 +1071,9 @@ pace_reduce_scatter_thread_ring(
                                                   : 0ULL)
                                            : mode2_seg_batch;
                 if (my_segs > 0) {
+                    rs_wait_nvl_signal_ge<kNumLocalRanks, kNumNodes>(
+                        ack_sig_ld, next_ack, rank, nvl_next, cuda_device_id, "_w_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
                     st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                                  my_gstart + static_cast<uint64_t>(my_segs));
                 }
@@ -1055,7 +1084,7 @@ pace_reduce_scatter_thread_ring(
     // Mode 3: Pure-Inter Bidirectional Pipelined RDMA Ring (num_nodes > 1, Nlr == 1)
     // =========================================================================
     else if constexpr (kNumNodes > 1 && kNumLocalRanks == 1) {
-        ncclGin gin{devComm, sm_id};
+        ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
         ncclTeam world = ncclTeamWorld(devComm);
 
         __shared__ int s_gin_lock;
@@ -1151,7 +1180,7 @@ pace_reduce_scatter_thread_ring(
                     if (!is_final_out) {
                         asm volatile("fence.acq_rel.sys;" ::: "memory");
                     }
-                    if (wg_work) rs_gin_lock(&s_gin_lock);
+                    if (wg_work) rs_gin_lock_opt<kGinOpt, true>(&s_gin_lock);
                     if (!is_final_out) {
                         const size_t dst_off = rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                             alloc_sms, sm_id, wg, write_slot);
@@ -1163,7 +1192,7 @@ pace_reduce_scatter_thread_ring(
                     if (has_peer_in) {
                         gin.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
                     }
-                    if (wg_work) rs_gin_unlock(&s_gin_lock);
+                    if (wg_work) rs_gin_unlock_opt<kGinOpt, true>(&s_gin_lock);
                 }
             });
 
@@ -1176,7 +1205,7 @@ pace_reduce_scatter_thread_ring(
     // Mode 4: Mixed Outer Rail-Aligned RDMA Ring + Inner NVL (Direct-Push or Ring)
     // =========================================================================
     else if constexpr (kNumNodes > 1 && kNumLocalRanks > 1) {
-        ncclGin gin{devComm, sm_id};
+        ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
         ncclTeam world = ncclTeamWorld(devComm);
 
         __shared__ int s_gin_lock;
@@ -1280,9 +1309,9 @@ pace_reduce_scatter_thread_ring(
                         run_step(wg_tid, wg_size, seg_u_off, seg_units, self_shard, src_rdma, acc_seg, true, false);
                         wg_work ? rs_wg_sync<kActiveWG>(wg) : __syncthreads();
                         if (wg_tid == 0) {
-                            if (wg_work) rs_gin_lock(&s_gin_lock);
+                            if (wg_work) rs_gin_lock_opt<kGinOpt, true>(&s_gin_lock);
                             gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
-                            if (wg_work) rs_gin_unlock(&s_gin_lock);
+                            if (wg_work) rs_gin_unlock_opt<kGinOpt, true>(&s_gin_lock);
                         }
                     }
 
@@ -1354,10 +1383,10 @@ pace_reduce_scatter_thread_ring(
                                     alloc_sms, sm_id, wg, rdma_write_slot);
                                 const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                     alloc_sms, sm_id, wg, rdma_write_slot);
-                                if (wg_work) rs_gin_lock(&s_gin_lock);
+                                if (wg_work) rs_gin_lock_opt<kGinOpt, true>(&s_gin_lock);
                                 gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                         seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
-                                if (wg_work) rs_gin_unlock(&s_gin_lock);
+                                if (wg_work) rs_gin_unlock_opt<kGinOpt, true>(&s_gin_lock);
                             }
                             uint64_t* my_free_ptr = rs_direct_slot_free_ptr<kNumLocalRanks, kWG, kNvlRing>(
                                 local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id, wg, m);
@@ -1530,9 +1559,9 @@ pace_reduce_scatter_thread_ring(
                             st_release_sys_global(nvl_ack_sig_st, nvl_prev_sig);
                         }
                         if (reads_rdma && wg_tid == kLaneRdmaData) {
-                            if (wg_work) rs_gin_lock(&s_gin_lock);
+                            if (wg_work) rs_gin_lock_opt<kGinOpt, true>(&s_gin_lock);
                             gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
-                            if (wg_work) rs_gin_unlock(&s_gin_lock);
+                            if (wg_work) rs_gin_unlock_opt<kGinOpt, true>(&s_gin_lock);
                         }
                         if (writes_rdma && wg_tid == kLaneRdmaData) {
                             asm volatile("fence.acq_rel.sys;" ::: "memory");
@@ -1540,10 +1569,10 @@ pace_reduce_scatter_thread_ring(
                                 alloc_sms, sm_id, wg, rdma_write_slot);
                             const size_t src_off = rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
                                 alloc_sms, sm_id, wg, rdma_write_slot);
-                            if (wg_work) rs_gin_lock(&s_gin_lock);
+                            if (wg_work) rs_gin_lock_opt<kGinOpt, true>(&s_gin_lock);
                             gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
                                     seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
-                            if (wg_work) rs_gin_unlock(&s_gin_lock);
+                            if (wg_work) rs_gin_unlock_opt<kGinOpt, true>(&s_gin_lock);
                         }
 
                         wlocal = nvl_ccw

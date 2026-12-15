@@ -20,9 +20,12 @@ SIZES_MIB = [16, 64, 256]
 
 ALL_KDA_ENV_KEYS = [
     "PACE_AG_MULTIMEM",
+    "PACE_AG_NLR4_MM_AUTO",
     "PACE_AG_MM_TMA",
     "PACE_AG_MM_CONS",
     "PACE_AG_MM_TMA_CHUNK",
+    "PACE_AG_MM_CHUNK_KB",
+    "PACE_AG_MM_SMS",
     "PACE_AG_MM_RING",
     "PACE_AG_MM_SUBSLOT",
     "PACE_AG_MM_SUB_KB",
@@ -33,17 +36,23 @@ ALL_KDA_ENV_KEYS = [
     "PACE_AG_DIRECT_SLOT_KB",
     "PACE_AG_DIRECT_SUBSLOT",
     "PACE_AG_DIRECT_OPT",
+    "PACE_AG_DIRECT_BATCH",
     "PACE_AG_TMA_CHUNK_KB",
     "PACE_AG_RING_SUBSLOT",
     "PACE_AG_RING_SUB_KB",
     "PACE_AG_RING_L2_HOT",
     "PACE_AG_RING_BIDIR",
+    "PACE_AG_RING_WIN",
     "PACE_AG_NVL16_RING_THRESH_MB",
     "PACE_AG_NLR4_RING_THRESH_MB",
+    "PACE_AG_IB_HYBRID_MB",
     "PACE_AG_RDMA_WG",
     "PACE_AG_RDMA_MIN_SUB_KB",
     "PACE_AG_RDMA_GIN_OPT",
     "PACE_AG_RDMA_16M_SMS",
+    "PACE_AG_RDMA_DIRECT_MAX_MB",
+    "PACE_AG_RDMA_DIRECT_SMS",
+    "PACE_AG_RDMA_DIRECT_SUB_KB",
 ]
 
 
@@ -186,6 +195,30 @@ def verify_correctness(
     for idx, (g, r) in enumerate(zip(res_cast, refs_cast)):
         assert torch.equal(g, r), f"[{tag}] rank={rank} fp32->bf16 multi-tensor idx={idx} mismatch"
 
+    # 4. Consecutive back-to-back calls across mixed sizes (verifies hybrid dispatch
+    #    transitions such as NVLS <-> Direct-TMA and 1-Hop Direct-Push RDMA <-> Ring-TMA,
+    #    as well as monotonic signal counter wrap-safety across epochs).
+    for rep, total_bytes in enumerate(
+        (
+            16 * 1024 * 1024,
+            256 * 1024 * 1024,
+            16 * 1024 * 1024,
+            64 * 1024 * 1024,
+            256 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+    ):
+        shard_elems = (total_bytes // world_size) // 2
+        inp = torch.randn(shard_elems, dtype=torch.bfloat16, device=device)
+        ref = torch.empty(shard_elems * world_size, dtype=torch.bfloat16, device=device)
+        dist.all_gather_into_tensor(ref, inp, group=group)
+        out = torch.zeros_like(ref)
+        res, _ = comm.all_gather(inp, out=out)
+        torch.cuda.synchronize()
+        assert torch.equal(res, ref), (
+            f"[{tag}] rank={rank} consecutive call rep={rep} ({total_bytes}B) mismatch"
+        )
+
     dist.barrier(group=group)
 
 
@@ -227,89 +260,86 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_GRAY": "0",
                 "PACE_AG_MM_L2_HOT": "0",
             }),
-            ("W1_tma_mc_128k", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "128",
-                "PACE_AG_MM_TMA_CHUNK": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "1",
-                "PACE_AG_MM_L2_HOT": "0",
-            }),
-            ("W2_auto", {}),
-            ("W2_tma_mc_l2_64k", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "64",
-                "PACE_AG_MM_TMA_CHUNK": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "1",
-                "PACE_AG_MM_L2_HOT": "1",
-            }),
-            ("W2_tma_mc_l2_96k", {
+            ("W3_auto", {}),
+            ("W3_mm_96k_16c_tma2", {
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_TMA": "1",
                 "PACE_AG_MM_CONS": "tma2",
                 "PACE_AG_MM_RING": "2",
                 "PACE_AG_MM_SUB_KB": "96",
-                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_CHUNK_KB": "16",
                 "PACE_AG_MM_GRAY": "1",
                 "PACE_AG_MM_PROD_OUT": "1",
                 "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("W2_tma_mc_l2_128k", {
+            ("W3_mm_96k_32c_tma2", {
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_TMA": "1",
                 "PACE_AG_MM_CONS": "tma2",
                 "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "128",
-                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "32",
                 "PACE_AG_MM_GRAY": "1",
                 "PACE_AG_MM_PROD_OUT": "1",
                 "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("W2_tma_mc_l2_64k_32c", {
+            ("W3_mm_104k_32c_tma2", {
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma1",
+                "PACE_AG_MM_CONS": "tma2",
                 "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "64",
-                "PACE_AG_MM_TMA_CHUNK": "32",
+                "PACE_AG_MM_SUB_KB": "104",
+                "PACE_AG_MM_CHUNK_KB": "32",
                 "PACE_AG_MM_GRAY": "1",
                 "PACE_AG_MM_PROD_OUT": "1",
                 "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("ring_l2_sub64", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "0",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "64",
+            ("W3_mm_112k_32c_tma2", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "112",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("ring_l2_sub128", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "0",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "128",
+            ("W3_mm_24sm_128k_32c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_SMS": "24",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "128",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("bidir_l2_sub64", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "1",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "64",
+            ("W3_mm_24sm_128k_16c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_SMS": "24",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "128",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("bidir_l2_sub128", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "1",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "128",
+            ("W3_mm_28sm_104k_32c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_SMS": "28",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "104",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
         ]
     if topo == "nvl4":
@@ -321,6 +351,7 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_DIRECT_SUBSLOT": "0",
                 "PACE_AG_DIRECT_OPT": "0",
                 "PACE_AG_RING_L2_HOT": "0",
+                "PACE_AG_TMA_CHUNK_KB": "16",
             }),
             ("baseline_ring", {
                 "PACE_AG_MULTIMEM": "0",
@@ -328,111 +359,129 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_RING_BIDIR": "0",
                 "PACE_AG_RING_L2_HOT": "0",
                 "PACE_AG_RING_SUB_KB": "0",
+                "PACE_AG_RING_WIN": "0",
+                "PACE_AG_TMA_CHUNK_KB": "16",
             }),
-            ("W2_auto", {}),
-            ("ring_l2_sub64", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "0",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "64",
+            ("W3_auto", {}),
+            ("W3_nlr4_nvls_auto", {
+                "PACE_AG_NLR4_MM_AUTO": "1",
             }),
-            ("ring_l2_sub128", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "0",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "128",
+            ("W3_nlr4_nvls_96k_32c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("bidir_l2_sub64", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "1",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "64",
+            ("W3_nlr4_nvls_128k_32c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "128",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("bidir_l2_sub128", {
-                "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "1",
-                "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RING_SUB_KB": "128",
+            ("W3_nlr4_nvls_256k_32c", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "256",
+                "PACE_AG_MM_CHUNK_KB": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
             }),
-            ("direct_l2_128k_32k", {
+            ("W3_direct_adapt_b1", {
                 "PACE_AG_MULTIMEM": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "1",
                 "PACE_AG_DIRECT_SLOT_KB": "128",
-                "PACE_AG_DIRECT_SUBSLOT": "1",
+                "PACE_AG_DIRECT_BATCH": "1",
                 "PACE_AG_DIRECT_OPT": "1",
                 "PACE_AG_RING_L2_HOT": "1",
                 "PACE_AG_TMA_CHUNK_KB": "32",
             }),
-            ("direct_l2_96k", {
+            ("W3_direct_80k_b1", {
                 "PACE_AG_MULTIMEM": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "1",
-                "PACE_AG_DIRECT_SLOT_KB": "96",
-                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_SLOT_KB": "128",
+                "PACE_AG_DIRECT_SUBSLOT": "80",
+                "PACE_AG_DIRECT_BATCH": "1",
                 "PACE_AG_DIRECT_OPT": "1",
                 "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_TMA_CHUNK_KB": "16",
+                "PACE_AG_TMA_CHUNK_KB": "32",
+            }),
+            ("W3_direct_64k_b1", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "128",
+                "PACE_AG_DIRECT_SUBSLOT": "64",
+                "PACE_AG_DIRECT_BATCH": "1",
+                "PACE_AG_DIRECT_OPT": "1",
+                "PACE_AG_RING_L2_HOT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "32",
+            }),
+            ("W3_ring_win4_l2", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "0",
+                "PACE_AG_RING_BIDIR": "0",
+                "PACE_AG_RING_WIN": "4",
+                "PACE_AG_RING_L2_HOT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "32",
+            }),
+            ("W3_bidir_win4_l2", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "0",
+                "PACE_AG_RING_BIDIR": "1",
+                "PACE_AG_RING_WIN": "4",
+                "PACE_AG_RING_L2_HOT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "32",
             }),
         ]
     if topo == "rdma2x4":
         return [
             ("baseline_rdma", {
+                "PACE_AG_RDMA_DIRECT_MAX_MB": "0",
                 "PACE_AG_RDMA_WG": "2",
                 "PACE_AG_RDMA_MIN_SUB_KB": "0",
                 "PACE_AG_RDMA_GIN_OPT": "0",
                 "PACE_AG_RDMA_16M_SMS": "0",
             }),
-            ("W2_auto", {}),
-            ("wg1_sub64_gin0", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "64",
-                "PACE_AG_RDMA_GIN_OPT": "0",
-                "PACE_AG_RDMA_16M_SMS": "0",
+            ("W3_auto_direct32", {}),
+            ("W3_rdma_direct64", {
+                "PACE_AG_RDMA_DIRECT_MAX_MB": "64",
+                "PACE_AG_RDMA_GIN_OPT": "2",
             }),
-            ("wg1_sub64_gin_cta", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "64",
-                "PACE_AG_RDMA_GIN_OPT": "1",
-                "PACE_AG_RDMA_16M_SMS": "0",
+            ("W3_rdma_direct_8sm", {
+                "PACE_AG_RDMA_DIRECT_MAX_MB": "32",
+                "PACE_AG_RDMA_DIRECT_SMS": "8",
+                "PACE_AG_RDMA_GIN_OPT": "2",
             }),
-            ("wg1_sub64_gin_thr", {
+            ("W3_rdma_direct_16sm", {
+                "PACE_AG_RDMA_DIRECT_MAX_MB": "32",
+                "PACE_AG_RDMA_DIRECT_SMS": "16",
+                "PACE_AG_RDMA_GIN_OPT": "2",
+            }),
+            ("W3_rdma_ring_only", {
+                "PACE_AG_RDMA_DIRECT_MAX_MB": "0",
                 "PACE_AG_RDMA_WG": "1",
                 "PACE_AG_RDMA_MIN_SUB_KB": "64",
                 "PACE_AG_RDMA_GIN_OPT": "2",
                 "PACE_AG_RDMA_16M_SMS": "0",
-            }),
-            ("wg1_sub128_gin_cta", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "128",
-                "PACE_AG_RDMA_GIN_OPT": "1",
-                "PACE_AG_RDMA_16M_SMS": "0",
-            }),
-            ("wg1_sub128_gin_thr", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "128",
-                "PACE_AG_RDMA_GIN_OPT": "2",
-                "PACE_AG_RDMA_16M_SMS": "0",
-            }),
-            ("8sm_sub64_gin_cta", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "64",
-                "PACE_AG_RDMA_GIN_OPT": "1",
-                "PACE_AG_RDMA_16M_SMS": "8",
-            }),
-            ("8sm_sub128_gin_thr", {
-                "PACE_AG_RDMA_WG": "1",
-                "PACE_AG_RDMA_MIN_SUB_KB": "128",
-                "PACE_AG_RDMA_GIN_OPT": "2",
-                "PACE_AG_RDMA_16M_SMS": "8",
             }),
         ]
     if topo == "ib2x4":
         return [
             ("baseline_direct", {
                 "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_IB_HYBRID_MB": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "1",
                 "PACE_AG_DIRECT_SLOT_KB": "0",
                 "PACE_AG_DIRECT_SUBSLOT": "0",
@@ -440,9 +489,13 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_RING_L2_HOT": "0",
                 "PACE_AG_RDMA_GIN_OPT": "0",
             }),
-            ("W2_auto", {}),
-            ("direct_l2_128k_gin2", {
+            ("W3_auto_hybrid128", {}),
+            ("W3_hybrid64", {
+                "PACE_AG_IB_HYBRID_MB": "64",
+            }),
+            ("W3_direct_l2_128k_gin2", {
                 "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_IB_HYBRID_MB": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "1",
                 "PACE_AG_DIRECT_SLOT_KB": "128",
                 "PACE_AG_DIRECT_SUBSLOT": "0",
@@ -450,8 +503,9 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_RING_L2_HOT": "1",
                 "PACE_AG_RDMA_GIN_OPT": "2",
             }),
-            ("nvls_multinode", {
+            ("W3_nvls_all", {
                 "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_RDMA_GIN_OPT": "2",
             }),
         ]
     raise ValueError(f"Unknown topo '{topo}'. Expected one of: nvl16, nvl4, ib2x4, rdma2x4")
@@ -521,7 +575,7 @@ def main() -> None:
                 pct = 100.0 * bw / nccl_bw[mib] if nccl_bw[mib] > 0 else 0.0
                 cols.append(f"{bw:7.1f} ({pct:5.1f}%)")
             print(f"{name:<24} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
-        print("\nALL CORRECTNESS CHECKS PASSED (BF16 contiguous, multi-tensor, fp32->bf16 cast).", flush=True)
+        print("\nALL CORRECTNESS CHECKS PASSED (BF16 contiguous, multi-tensor, fp32->bf16 cast, consecutive calls).", flush=True)
 
     dist.destroy_process_group()
 

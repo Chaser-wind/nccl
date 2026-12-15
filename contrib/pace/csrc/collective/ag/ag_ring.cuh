@@ -86,6 +86,7 @@ void allgather_ring_func(
 constexpr int AG_RING_MAX_WG = 4;
 constexpr int AG_RING_GIN_SIGS_PER_WG = 2;
 constexpr int AG_RING_GIN_SIGS_PER_ENGINE = AG_RING_GIN_SIGS_PER_WG * AG_RING_MAX_WG;
+constexpr int AG_RDMA_DIRECT_MAX_NODES = 16;
 inline __host__ __device__ uint32_t ag_ring_rdma_data_sig(uint32_t sm_id, uint32_t wg = 0) {
     return (sm_id * AG_RING_MAX_WG + wg) * AG_RING_GIN_SIGS_PER_WG + 0;
 }

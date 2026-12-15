@@ -50,7 +50,16 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     rdma_ring = R;
     comm.transport.gin_qps = std::max(GIN_QPS, num_sms);
     comm.transport.request_multimem = (num_sms > 0);
-    comm.transport.multimem_env_name = "PACE_AG_MULTIMEM";
+    const char* mm_env = std::getenv("PACE_AG_MULTIMEM");
+    const bool mm_env_auto = (mm_env == nullptr || mm_env[0] == '\0'
+                              || std::strcmp(mm_env, "auto") == 0 || std::strcmp(mm_env, "AUTO") == 0);
+    const char* nlr4_mm_env = std::getenv("PACE_AG_NLR4_MM_AUTO");
+    const bool nlr4_mm_on = (nlr4_mm_env != nullptr && (std::strcmp(nlr4_mm_env, "1") == 0
+                             || std::strcmp(nlr4_mm_env, "true") == 0 || std::strcmp(nlr4_mm_env, "TRUE") == 0
+                             || std::strcmp(nlr4_mm_env, "on") == 0 || std::strcmp(nlr4_mm_env, "ON") == 0));
+    comm.transport.multimem_env_name = (mm_env_auto && nlr4_mm_on && num_ranks == num_local_ranks && num_ranks >= 4)
+        ? "PACE_AG_NLR4_MM_AUTO"
+        : "PACE_AG_MULTIMEM";
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which
@@ -102,9 +111,20 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         // GIN signals: ring kernel (num_sms>0) uses 2 per (SM, WG) up to
         // AG_RING_MAX_WG WGs per SM (data + ack); cord path (num_sms==0) uses
         // 2 per source-node (broadcast/ring wait-loops both index by source).
-        comm.transport.gin_sigs = (num_nodes == 1)
-            ? 0u
-            : static_cast<uint32_t>((num_sms == 0) ? (2 * num_nodes) : (AG_RING_GIN_SIGS_PER_ENGINE * eng));
+        // Pure RDMA (nvl_local_ranks==1, 2<=num_nodes<=16) reserves an additional
+        // (2 * num_nodes) signals per SM (per-peer data + per-peer ack) for
+        // 1-Hop Direct-Push RDMA AG.
+        if (num_nodes == 1) {
+            comm.transport.gin_sigs = 0u;
+        } else if (num_sms == 0) {
+            comm.transport.gin_sigs = static_cast<uint32_t>(2 * num_nodes);
+        } else {
+            uint32_t sigs = static_cast<uint32_t>(AG_RING_GIN_SIGS_PER_ENGINE * eng);
+            if (comm.topo.nvl_local_ranks == 1 && num_nodes <= AG_RDMA_DIRECT_MAX_NODES) {
+                sigs += static_cast<uint32_t>(2 * num_nodes * eng);
+            }
+            comm.transport.gin_sigs = sigs;
+        }
 #ifdef PACE_ARRIVAL_DEBUG
         // Reserve num_ranks GIN sig slots for the kernel-entry arrival debug. Only
         // enabled when explicitly opted in via PACE_ARRIVAL_DEBUG=1.

@@ -43,6 +43,17 @@ __device__ __forceinline__ uint32_t rdma_ack_sig_idx(uint32_t sm_id, uint32_t wg
     return (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 1u;
 }
 
+__device__ __forceinline__ uint32_t rdma_direct_data_sig_idx(
+    uint32_t sig_base, uint32_t sm_id, int num_nodes, int sender_rank) {
+    return sig_base + sm_id * static_cast<uint32_t>(2 * num_nodes) + static_cast<uint32_t>(sender_rank);
+}
+
+__device__ __forceinline__ uint32_t rdma_direct_ack_sig_idx(
+    uint32_t sig_base, uint32_t sm_id, int num_nodes, int peer_rank) {
+    return sig_base + sm_id * static_cast<uint32_t>(2 * num_nodes)
+        + static_cast<uint32_t>(num_nodes) + static_cast<uint32_t>(peer_rank);
+}
+
 // CTA-local spinlock serializing gin.put / gin.signal doorbell posts when multiple
 // WGs share one per-SM exclusive GIN QP context. Must only be called by a single
 // elected lane per WG (never two lanes in the same warp).
@@ -174,12 +185,14 @@ constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
+constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
               && kAgDualRingSigOffset < 2ull * 1024ull * 1024ull,
               "kAgDualRingSigOffset must lie in (1 MiB, 2 MiB)");
 static_assert(kAgDirectPeerSigOffset > 2ull * 1024ull * 1024ull
-              && kAgDirectPeerSigOffset < kAgSignalBufferBytes,
-              "kAgDirectPeerSigOffset must lie in (2 MiB, 4 MiB)");
+              && kAgDirectPeerSigOffset < kAgRdmaDirectGstartOffset
+              && kAgRdmaDirectGstartOffset < kAgSignalBufferBytes,
+              "kAgDirectPeerSigOffset and kAgRdmaDirectGstartOffset must lie in (2 MiB, 4 MiB)");
 
 __device__ __forceinline__ void fence_release_sys() {
     asm volatile("fence.release.sys;" ::: "memory");
@@ -221,6 +234,12 @@ struct AgBitset {
 __device__ __forceinline__ uint64_t* ag_ring_gstart_ptr(void* signal_buffer, uint32_t sm_id) {
     return reinterpret_cast<uint64_t*>(
                reinterpret_cast<uint8_t*>(signal_buffer) + kAgRingGstartOffset)
+        + static_cast<size_t>(sm_id);
+}
+
+__device__ __forceinline__ uint64_t* ag_rdma_direct_gstart_ptr(void* signal_buffer, uint32_t sm_id) {
+    return reinterpret_cast<uint64_t*>(
+               reinterpret_cast<uint8_t*>(signal_buffer) + kAgRdmaDirectGstartOffset)
         + static_cast<size_t>(sm_id);
 }
 

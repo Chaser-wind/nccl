@@ -63,6 +63,9 @@
 #ifndef PACE_AG_MM_L2_HOT
 #define PACE_AG_MM_L2_HOT 1
 #endif
+#ifndef PACE_AG_MM_GIN_OPT
+#define PACE_AG_MM_GIN_OPT 0
+#endif
 
 namespace pace_jit::ag {
 
@@ -76,6 +79,7 @@ constexpr int kAgMmRingCfg = PACE_AG_MM_RING;
 constexpr int kAgMmGray = PACE_AG_MM_GRAY;
 constexpr int kAgMmProdOut = PACE_AG_MM_PROD_OUT;
 constexpr int kAgMmL2Hot = PACE_AG_MM_L2_HOT;
+constexpr int kAgMmGinOpt = PACE_AG_MM_GIN_OPT;
 constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
 constexpr int kAgMultimemWgThreads = 256;
 constexpr int kAgMultimemProdThreads = 256;
@@ -722,8 +726,8 @@ pace_ag_multimem_kernel(
         const int peer_rot = (kAgMmGray != 0) ? ((local_rank >> 1) & 1) : 0;
 
         if constexpr (kAgMmUseTma) {
-            constexpr int kProdStoreDepth = (kProdStages >= 4) ? (kProdStages - 2) : 1;
-            constexpr int kConsStoreDepth = (kConsStages >= 6) ? 4 : ((kConsStages >= 4) ? 2 : 1);
+            constexpr int kProdStoreDepth = (kProdStages >= 4) ? (kProdStages - 2) : ((kProdStages >= 3) ? 2 : 1);
+            constexpr int kConsStoreDepth = (kConsStages >= 6) ? 4 : ((kConsStages >= 3) ? 2 : 1);
             const int warp_id = static_cast<int>(threadIdx.x >> 5);
             const int lane_id = static_cast<int>(threadIdx.x & 31u);
 
@@ -889,7 +893,7 @@ pace_ag_multimem_kernel(
                                         ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
                                     pace_jit::tma_ring_load_chunk<kConsStages>(
                                         cmeta, cons_buf, static_cast<size_t>(kAgMmTmaChunk),
-                                        peer_src + off, bytes, c_load_iter++, /*evict_first=*/true);
+                                        peer_src + off, bytes, c_load_iter++, /*evict_first=*/(kAgMmL2Hot == 0));
                                 }
                             }
                         }
@@ -1037,6 +1041,20 @@ pace_ag_multimem_kernel(
         return;
     }
 
+    auto make_mm_gin = [&]() -> ncclGin {
+        const int ctx = (dev_comm.ginContextCount > 0u)
+            ? static_cast<int>(sm_id % dev_comm.ginContextCount)
+            : static_cast<int>(sm_id);
+        if constexpr (kAgMmGinOpt == 2) {
+            return ncclGin{dev_comm, ctx, NCCL_GIN_RESOURCE_SHARING_THREAD};
+        } else if constexpr (kAgMmGinOpt == 1) {
+            return ncclGin{dev_comm, ctx, NCCL_GIN_RESOURCE_SHARING_CTA};
+        } else {
+            return ncclGin{dev_comm, ctx};
+        }
+    };
+    (void)make_mm_gin;
+
     uint64_t last_nvl_step = 0;
     for_each_sn<kSingleNode, kNumNodes, kRdmaRing>(
         mm_base_slot, sm_slots,
@@ -1061,13 +1079,13 @@ pace_ag_multimem_kernel(
             if (threadIdx.x == 0) {
                 if constexpr (!kSingleNode) {
                     if (from_rdma) {
-                        ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                        ncclGin gin = make_mm_gin();
                         wait_rdma_sig<kNumLocalRanks, kNumNodes>(
                             gin, r_data_sig, rdma_recv_seq + 1ull, rdma_prev_rank, "mm_rdma_data",
                             dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                     }
                     if (do_rdma && (rdma_push_seq + 1ull > static_cast<uint64_t>(kRdmaRing))) {
-                        ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                        ncclGin gin = make_mm_gin();
                         wait_rdma_sig<kNumLocalRanks, kNumNodes>(
                             gin, r_ack_sig, rdma_push_seq + 1ull - static_cast<uint64_t>(kRdmaRing),
                             rdma_next_rank, "mm_rdma_ack",
@@ -1135,7 +1153,7 @@ pace_ag_multimem_kernel(
             if (threadIdx.x == 0) {
                 if constexpr (!kSingleNode) {
                     if (from_rdma || do_rdma) {
-                        ncclGin gin{dev_comm, static_cast<int>(sm_id)};
+                        ncclGin gin = make_mm_gin();
                         ncclTeam world = ncclTeamWorld(dev_comm);
                         if (from_rdma) {
                             gin.signal(world, rdma_prev_rank, ncclGin_SignalInc{r_ack_sig});
@@ -1175,6 +1193,14 @@ pace_ag_multimem_kernel(
     // Ensure all local peers have finished draining the final slot before exit
     // so subsequent calls (even if falling back to Ring/ThreadCopy) are race-free.
     if (threadIdx.x == 0) {
+        if constexpr (!kSingleNode) {
+            ncclGin gin = make_mm_gin();
+            const uint64_t final_rdma_acks =
+                (mm_base_slot + sm_slots) * static_cast<uint64_t>(kNumNodes - 1);
+            wait_rdma_sig<kNumLocalRanks, kNumNodes>(
+                gin, r_ack_sig, final_rdma_acks, rdma_next_rank, "mm_rdma_final_ack",
+                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+        }
         const uint32_t last_m = static_cast<uint32_t>(last_nvl_step % static_cast<uint64_t>(kNvlRing));
         const uint64_t last_ep = last_nvl_step / static_cast<uint64_t>(kNvlRing) + 1ull;
         const uint32_t last_ack_target = static_cast<uint32_t>(last_ep * static_cast<uint64_t>(kNumLocalRanks));

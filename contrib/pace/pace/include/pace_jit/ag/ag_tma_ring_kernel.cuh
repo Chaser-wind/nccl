@@ -983,8 +983,9 @@ pace_ag_tma_ring_kernel(
 
         constexpr int kPushesWg0 = kNumLocalRanks / 2;
         constexpr int kPushesWg1 = (kNumLocalRanks - 1) - kPushesWg0;
-        static_assert(kPushesWg0 >= 1 && kPushesWg1 >= 1
-                      && (kPushesWg0 + kPushesWg1) == (kNumLocalRanks - 1),
+        static_assert(!kRingBidirDual
+                      || (kPushesWg0 >= 1 && kPushesWg1 >= 1
+                          && (kPushesWg0 + kPushesWg1) == (kNumLocalRanks - 1)),
                       "Invalid dual-ring hop split");
 
         const bool sm_flip = ((sm_id & 1u) != 0u);

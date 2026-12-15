@@ -185,14 +185,50 @@ bool single_node_policy_wants_multimem(const char* env_name, int num_ranks) {
     return false;
 }
 
+int resolve_positive_int_env(const char* name, int default_val) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return default_val;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return default_val;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return default_val;
+    }
+    errno = 0;
+    char* endptr = nullptr;
+    const long long val = std::strtoll(trimmed.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != trimmed.c_str() + trimmed.size() || val < 0 || val > INT_MAX) {
+        throw std::invalid_argument(
+            std::string("Invalid ") + name + "='" + raw + "'; expected integer >= 0 or 'auto'");
+    }
+    return (val == 0) ? default_val : static_cast<int>(val);
+}
+
 bool device_supports_multicast(int cuda_device_id) {
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12010
     CUdevice cu_dev = 0;
     if (cuDeviceGet(&cu_dev, cuda_device_id) != CUDA_SUCCESS) {
         return false;
     }
+#if defined(__cuda_cuda_h__)
+    constexpr CUdevice_attribute kMulticastAttr = CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED;
+#else
+    constexpr CUdevice_attribute kMulticastAttr = static_cast<CUdevice_attribute>(132);
+#endif
     int supported = 0;
-    if (cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, cu_dev) != CUDA_SUCCESS) {
+    if (cuDeviceGetAttribute(&supported, kMulticastAttr, cu_dev) != CUDA_SUCCESS) {
         return false;
     }
     return supported != 0;
@@ -690,11 +726,21 @@ int Comm::Connect(pybind11::bytearray head_info) {
             if (create_gin) {
                 HOST_ASSERT(transport.gin_sigs > 0);
                 signal_count = transport.gin_sigs;
-                gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+                const int env_ctx = resolve_positive_int_env("PACE_GIN_CTX_COUNT", 0);
+                if (env_ctx > 0) {
+                    gin_context_count = transport.gin_allow_shared_ctx
+                        ? env_ctx
+                        : std::max(env_ctx, int(transport.gin_qps));
+                } else if (transport.gin_allow_shared_ctx && transport.gin_qps > 0) {
+                    gin_context_count = int(transport.gin_qps);
+                } else {
+                    gin_context_count = std::max(int(transport.gin_qps), GIN_QPS);
+                }
+                const int queue_depth = resolve_positive_int_env("PACE_GIN_QUEUE_DEPTH", 1024);
                 reqs.ginSignalCount = signal_count;
                 reqs.ginContextCount = gin_context_count;
-                reqs.ginExclusiveContexts = true;
-                reqs.ginQueueDepth = 1024;
+                reqs.ginExclusiveContexts = (gin_context_count >= int(transport.gin_qps));
+                reqs.ginQueueDepth = queue_depth;
                 try {
                     configure_gin_connection(
                         props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size,

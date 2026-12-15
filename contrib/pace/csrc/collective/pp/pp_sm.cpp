@@ -10,8 +10,10 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda.h>
@@ -59,7 +61,10 @@ std::string build_pp_tma_source(
     int stages,
     bool has_send,
     bool has_recv,
-    bool use_gin_inter)
+    bool use_gin_inter,
+    bool gin_split_ctx,
+    int gin_sharing_mode,
+    bool gin_async_flush)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -70,6 +75,9 @@ std::string build_pp_tma_source(
         "constexpr bool kHasSend = {};\n"
         "constexpr bool kHasRecv = {};\n"
         "constexpr bool kUseGinInter = {};\n"
+        "constexpr bool kGinSplitCtx = {};\n"
+        "constexpr int kGinSharingMode = {};\n"
+        "constexpr bool kGinAsyncFlush = {};\n"
         "#include <pace_jit/pp/pp_tma_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
@@ -77,7 +85,10 @@ std::string build_pp_tma_source(
         stages,
         has_send ? "true" : "false",
         has_recv ? "true" : "false",
-        use_gin_inter ? "true" : "false");
+        use_gin_inter ? "true" : "false",
+        gin_split_ctx ? "true" : "false",
+        gin_sharing_mode,
+        gin_async_flush ? "true" : "false");
 }
 
 std::string build_pp_thread_source(
@@ -87,7 +98,10 @@ std::string build_pp_thread_source(
     bool has_recv,
     bool aligned16,
     bool use_f8,
-    bool use_gin_inter)
+    bool use_gin_inter,
+    bool gin_split_ctx,
+    int gin_sharing_mode,
+    bool gin_async_flush)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -98,6 +112,9 @@ std::string build_pp_thread_source(
         "constexpr bool kAligned16 = {};\n"
         "constexpr bool kUseF8 = {};\n"
         "constexpr bool kUseGinInter = {};\n"
+        "constexpr bool kGinSplitCtx = {};\n"
+        "constexpr int kGinSharingMode = {};\n"
+        "constexpr bool kGinAsyncFlush = {};\n"
         "#include <pace_jit/pp/pp_thread_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
@@ -105,7 +122,55 @@ std::string build_pp_thread_source(
         has_recv ? "true" : "false",
         aligned16 ? "true" : "false",
         use_f8 ? "true" : "false",
-        use_gin_inter ? "true" : "false");
+        use_gin_inter ? "true" : "false",
+        gin_split_ctx ? "true" : "false",
+        gin_sharing_mode,
+        gin_async_flush ? "true" : "false");
+}
+
+struct PPKernelCacheKey {
+    int device_id = 0;
+    int nvl = 0;
+    int intra_ring = 0;
+    int stages = 0;
+    int gin_sharing_mode = 0;
+    uint8_t flags = 0;
+
+    bool operator==(const PPKernelCacheKey&) const = default;
+};
+
+using PPKernelPtr = decltype(pace::jit::get_runtime().compile(std::string{}, std::string{}));
+
+template <typename CompileFn>
+PPKernelPtr lookup_or_compile_pp_kernel(
+    bool use_cache,
+    const PPKernelCacheKey& key,
+    CompileFn&& compile_fn)
+{
+    if (!use_cache) {
+        return compile_fn();
+    }
+    static std::mutex cache_mu;
+    static std::vector<std::pair<PPKernelCacheKey, PPKernelPtr>> cache;
+    {
+        std::lock_guard<std::mutex> guard(cache_mu);
+        for (const auto& entry : cache) {
+            if (entry.first == key) {
+                return entry.second;
+            }
+        }
+    }
+    PPKernelPtr compiled = compile_fn();
+    if (compiled != nullptr) {
+        std::lock_guard<std::mutex> guard(cache_mu);
+        for (const auto& entry : cache) {
+            if (entry.first == key) {
+                return entry.second;
+            }
+        }
+        cache.emplace_back(key, compiled);
+    }
+    return compiled;
 }
 
 void group_intra_ops(
@@ -254,7 +319,8 @@ void compute_pp_gin_layout(
     int num_inter_peers,
     size_t slot_bytes,
     int& out_inter_gin_sms,
-    size_t& out_inter_sub_slot_bytes)
+    size_t& out_inter_sub_slot_bytes,
+    bool split_ctx)
 {
     if (num_sms <= 0 || num_inter_peers <= 0 || slot_bytes < kMinSubSlotBytes) {
         out_inter_gin_sms = 0;
@@ -265,7 +331,9 @@ void compute_pp_gin_layout(
         ? std::min(num_sms, std::min(requested_gin_sms, kMaxPPGinSms))
         : std::min(num_sms, kMaxPPGinSms);
     const int max_by_slot = std::max(1, static_cast<int>(slot_bytes / kMinSubSlotBytes));
-    const int max_by_sig = kMaxPPGinSignals / (2 * num_inter_peers);
+    const int max_by_sig = split_ctx
+        ? (kMaxPPGinSignals / num_inter_peers)
+        : (kMaxPPGinSignals / (2 * num_inter_peers));
     if (max_by_sig <= 0) {
         out_inter_gin_sms = 0;
         out_inter_sub_slot_bytes = 0;
@@ -437,9 +505,12 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         params.dev_comm = in.dev_comm;
         params.gin_win = in.gin_win;
         params.gin_seq_buf = in.gin_seq_buf;
+        params.gin_req_buf = in.gin_req_buf;
         params.inter_recv_base = static_cast<uint64_t>(in.inter_recv_base);
         params.inter_send_base = static_cast<uint64_t>(in.inter_send_base);
         params.inter_sub_slot_bytes = static_cast<uint64_t>(in.inter_sub_slot_bytes);
+        params.inter_eff_sub_slot_bytes = static_cast<uint64_t>(
+            in.inter_eff_sub_slot_bytes > 0 ? in.inter_eff_sub_slot_bytes : in.inter_sub_slot_bytes);
         params.inter_gin_sms = static_cast<int32_t>(in.inter_gin_sms);
         params.num_inter_peers = static_cast<int32_t>(in.num_inter_peers);
         params.inter_ring = static_cast<int32_t>(in.inter_ring);
@@ -819,16 +890,41 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const bool use_tma = (backend == pace::jit::KernelBackend::TMA) &&
                          (arch_major >= 9) &&
                          all_aligned16;
+    const bool eff_split_ctx = use_gin_inter && in.gin_split_ctx;
+    const int eff_sharing_mode = use_gin_inter ? in.gin_sharing_mode : 0;
+    const bool eff_async_flush = use_gin_inter && in.gin_async_flush && (in.gin_req_buf != nullptr);
+
+    int cuda_dev = 0;
+    CUDACHECK(cudaGetDevice(&cuda_dev));
 
     if (use_tma) {
         const int stages = select_tma_stages(pace::jit::get_device_smem_bytes(), num_dirs);
         const int smem_bytes = num_dirs * stages * kTmaChunkBytes;
-        const std::string tag = std::format(
-            "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}_gin{}",
-            nvl, in.intra_ring, stages, has_send ? 1 : 0, has_recv ? 1 : 0, use_gin_inter ? 1 : 0);
-        const std::string src = build_pp_tma_source(
-            nvl, in.intra_ring, kTmaChunkBytes, stages, has_send, has_recv, use_gin_inter);
-        const auto kernel = rt.compile(tag, src);
+        const PPKernelCacheKey cache_key{
+            cuda_dev,
+            nvl,
+            in.intra_ring,
+            stages,
+            eff_sharing_mode,
+            static_cast<uint8_t>(
+                (1u << 0) |
+                ((has_send ? 1u : 0u) << 1) |
+                ((has_recv ? 1u : 0u) << 2) |
+                ((use_gin_inter ? 1u : 0u) << 5) |
+                ((eff_split_ctx ? 1u : 0u) << 6) |
+                ((eff_async_flush ? 1u : 0u) << 7)),
+        };
+        const auto kernel = lookup_or_compile_pp_kernel(in.use_kernel_cache, cache_key, [&] {
+            const std::string tag = std::format(
+                "pace_pp_tma_nl{}_ir{}_st{}_s{}_r{}_gin{}_sc{}_sm{}_af{}",
+                nvl, in.intra_ring, stages, has_send ? 1 : 0, has_recv ? 1 : 0,
+                use_gin_inter ? 1 : 0, eff_split_ctx ? 1 : 0, eff_sharing_mode,
+                eff_async_flush ? 1 : 0);
+            const std::string src = build_pp_tma_source(
+                nvl, in.intra_ring, kTmaChunkBytes, stages, has_send, has_recv,
+                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush);
+            return rt.compile(tag, src);
+        });
         rt.launch(
             kernel,
             deep_jit::cuda::LaunchOptions{
@@ -841,13 +937,32 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             params);
     } else {
         const bool use_f8 = all_aligned32 && (arch_major >= 10);
-        const std::string tag = std::format(
-            "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}",
-            nvl, in.intra_ring, has_send ? 1 : 0, has_recv ? 1 : 0,
-            all_aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_gin_inter ? 1 : 0);
-        const std::string src = build_pp_thread_source(
-            nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8, use_gin_inter);
-        const auto kernel = rt.compile(tag, src);
+        const PPKernelCacheKey cache_key{
+            cuda_dev,
+            nvl,
+            in.intra_ring,
+            0,
+            eff_sharing_mode,
+            static_cast<uint8_t>(
+                ((has_send ? 1u : 0u) << 1) |
+                ((has_recv ? 1u : 0u) << 2) |
+                ((all_aligned16 ? 1u : 0u) << 3) |
+                ((use_f8 ? 1u : 0u) << 4) |
+                ((use_gin_inter ? 1u : 0u) << 5) |
+                ((eff_split_ctx ? 1u : 0u) << 6) |
+                ((eff_async_flush ? 1u : 0u) << 7)),
+        };
+        const auto kernel = lookup_or_compile_pp_kernel(in.use_kernel_cache, cache_key, [&] {
+            const std::string tag = std::format(
+                "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}_sc{}_sm{}_af{}",
+                nvl, in.intra_ring, has_send ? 1 : 0, has_recv ? 1 : 0,
+                all_aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_gin_inter ? 1 : 0,
+                eff_split_ctx ? 1 : 0, eff_sharing_mode, eff_async_flush ? 1 : 0);
+            const std::string src = build_pp_thread_source(
+                nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8,
+                use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush);
+            return rt.compile(tag, src);
+        });
         rt.launch(
             kernel,
             deep_jit::cuda::LaunchOptions{

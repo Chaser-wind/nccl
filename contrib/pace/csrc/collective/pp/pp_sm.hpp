@@ -176,6 +176,8 @@ struct PPBatchParams {
     int32_t num_gin_recv_buckets = 0;
     int32_t use_inline_gin_send = 0;
     int32_t use_inline_gin_recv = 0;
+    uint64_t* gin_req_buf = nullptr;
+    uint64_t inter_eff_sub_slot_bytes = 0;
 };
 
 // Compute SM intra-domain sub-slot layout ensuring sub_slot_bytes is 32B-aligned,
@@ -195,7 +197,8 @@ void compute_pp_gin_layout(
     int num_inter_peers,
     size_t slot_bytes,
     int& out_inter_gin_sms,
-    size_t& out_inter_sub_slot_bytes);
+    size_t& out_inter_sub_slot_bytes,
+    bool split_ctx = false);
 
 struct PPSmBatchInput {
     const std::vector<P2POpDesc>* intra_sends = nullptr;
@@ -214,10 +217,15 @@ struct PPSmBatchInput {
     int inter_gin_sms = 0;
     int kernel_backend = 0;
     bool use_gin_inter = false;
+    bool gin_split_ctx = false;
+    bool gin_async_flush = false;
+    bool use_kernel_cache = false;
+    int gin_sharing_mode = 0;
 
     size_t slot_bytes = 0;
     size_t sub_slot_bytes = 0;
     size_t inter_sub_slot_bytes = 0;
+    size_t inter_eff_sub_slot_bytes = 0;
     size_t buffer_bytes = 0;
     size_t sig_base_offset = 0;
     size_t inter_recv_base = 0;
@@ -228,6 +236,7 @@ struct PPSmBatchInput {
     ncclDevComm dev_comm{};
     ncclWindow_t gin_win = nullptr;
     uint64_t* gin_seq_buf = nullptr;
+    uint64_t* gin_req_buf = nullptr;
 
     std::vector<uint64_t>* inter_send_seq = nullptr;
     std::vector<uint64_t>* inter_recv_seq = nullptr;

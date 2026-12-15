@@ -1,6 +1,8 @@
 #ifndef __GIN_COMM_HPP_H__
 #define __GIN_COMM_HPP_H__
 
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <memory>
 #include <mutex>
@@ -76,6 +78,7 @@ struct Transport {
     const char* multimem_env_name = nullptr;
     bool gin_connection_full = false;
     bool gin_optional = false;
+    bool gin_allow_shared_ctx = false;
     bool gin_active = false;
     bool dev_comm_active = false;
     bool active = false;
@@ -157,7 +160,14 @@ public:
     }
 
     void RecordLaunchStream(const at::cuda::CUDAStream& s) {
-        launch.last_launch_event.emplace(s);
+        const char* reuse_env = std::getenv("PACE_EVENT_REUSE");
+        const bool reuse_event = (reuse_env == nullptr || std::strcmp(reuse_env, "0") != 0);
+        if (reuse_event && launch.last_launch_event.has_value() &&
+            launch.last_launch_event->event.use_count() == 1) {
+            launch.last_launch_event->event->record(s);
+        } else {
+            launch.last_launch_event.emplace(s);
+        }
         launch.last_launch_stream = s.stream();
     }
 

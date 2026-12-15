@@ -161,7 +161,8 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
 
     if constexpr (kHasSend) {
         if (dir == kSendDir) {
-            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
+            constexpr bool kNeedGinLock = kHasRecv && !kGinSplitCtx && (kGinSharingMode != 1);
+            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush> sched;
             uint32_t gin_unflushed = 0u;
             if (wg_tid == 0) {
                 PPBucketState* gin_send_state = s_gin_send_state;
@@ -180,11 +181,25 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                         item.flags = kTaskSentinel;
                     }
                     if constexpr (kUseGinInter) {
-                        if ((item.flags & kTaskGinFlushBefore) != 0u) {
-                            ncclGin gin{params.dev_comm, sm_id};
-                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
+                        if constexpr (kGinAsyncFlush) {
+                            if ((item.flags & kTaskGinWaitSlot) != 0u) {
+                                const uint32_t lslot = (item.flags >> kTaskGinSlotShift) & kTaskGinSlotMask;
+                                ncclGinRequest_t req = *pp_gin_req_ptr(
+                                    params.gin_req_buf, sm_id, params.send_ring_depth, lslot);
+                                ncclGin gin{params.dev_comm,
+                                            pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                                            pp_gin_sharing_mode_enum<kGinSharingMode>()};
+                                if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
+                                gin.wait(req, ncclCoopThread{}, ncclGin_None{}, cuda::memory_order_acquire);
+                                if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
+                            }
+                        } else if ((item.flags & kTaskGinFlushBefore) != 0u) {
+                            ncclGin gin{params.dev_comm,
+                                        pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                                        pp_gin_sharing_mode_enum<kGinSharingMode>()};
+                            if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
                             gin.flush(ncclCoopThread());
-                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
+                            if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
                             gin_unflushed = 0u;
                         }
                     }
@@ -208,15 +223,23 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 if (wg_tid == 0) {
                     if constexpr (kUseGinInter) {
                         if ((task.flags & kTaskGinSend) != 0u) {
-                            ncclGin gin{params.dev_comm, sm_id};
+                            ncclGin gin{params.dev_comm,
+                                        pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id),
+                                        pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             ncclTeam world = ncclTeamWorld(params.dev_comm);
-                            if constexpr (kHasRecv) pp_gin_lock(&s_gin_lock);
+                            if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
                             gin.put(world, static_cast<int>(task.num_stripes),
                                     params.gin_win, static_cast<size_t>(task.sig_addr),
                                     params.gin_win, static_cast<size_t>(task.sig_val),
                                     static_cast<size_t>(task.nbytes),
                                     ncclGin_SignalInc{task.gin_sig_idx});
-                            if constexpr (kHasRecv) pp_gin_unlock(&s_gin_lock);
+                            if constexpr (kGinAsyncFlush) {
+                                const uint32_t lslot = (task.flags >> kTaskGinSlotShift) & kTaskGinSlotMask;
+                                ncclGinRequest_t req;
+                                gin.flushAsync(world, static_cast<int>(task.num_stripes), &req);
+                                *pp_gin_req_ptr(params.gin_req_buf, sm_id, params.send_ring_depth, lslot) = req;
+                            }
+                            if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
                             ++gin_unflushed;
                         } else {
                             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
@@ -232,7 +255,8 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
 
     if constexpr (kHasRecv) {
         if (dir == kRecvDir) {
-            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter> sched;
+            constexpr bool kNeedGinLock = kHasSend && !kGinSplitCtx && (kGinSharingMode != 1);
+            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx> sched;
             if (wg_tid == 0) {
                 PPBucketState* gin_recv_state = s_gin_recv_state;
                 if constexpr (kUseGinInter) {
@@ -267,12 +291,14 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 if (wg_tid == 0) {
                     if constexpr (kUseGinInter) {
                         if ((task.flags & kTaskGinRecv) != 0u) {
-                            ncclGin gin{params.dev_comm, sm_id};
+                            ncclGin gin{params.dev_comm,
+                                        pp_gin_ack_ctx<kGinSplitCtx>(params.dev_comm, sm_id, params.inter_gin_sms),
+                                        pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             ncclTeam world = ncclTeamWorld(params.dev_comm);
-                            if constexpr (kHasSend) pp_gin_lock(&s_gin_lock);
+                            if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);
                             gin.signal(world, static_cast<int>(task.num_stripes),
                                        ncclGin_SignalInc{task.gin_sig_idx});
-                            if constexpr (kHasSend) pp_gin_unlock(&s_gin_lock);
+                            if constexpr (kNeedGinLock) pp_gin_unlock(&s_gin_lock);
                         } else {
                             pp_signal_complete(task.sig_addr, task.sig_val, task.done_counter_addr, task.num_stripes);
                         }

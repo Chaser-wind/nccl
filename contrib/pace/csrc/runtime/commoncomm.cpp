@@ -728,7 +728,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 signal_count = transport.gin_sigs;
                 const int env_ctx = resolve_positive_int_env("PACE_GIN_CTX_COUNT", 0);
                 const int min_default_ctx = (launch.num_sms > 0 && topo.n_lsa_teams > 1)
-                    ? std::max<int>(16, launch.num_sms)
+                    ? std::min<int>(32, std::max<int>(16, launch.num_sms * 2))
                     : GIN_QPS;
                 if (env_ctx > 0) {
                     gin_context_count = transport.gin_allow_shared_ctx

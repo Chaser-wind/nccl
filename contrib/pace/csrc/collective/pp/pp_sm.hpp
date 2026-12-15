@@ -7,10 +7,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <nccl_device.h>
 
@@ -221,9 +223,11 @@ struct PPSmBatchInput {
     bool gin_split_ctx = false;
     bool gin_async_flush = false;
     bool gin_peer_ring = false;
+    bool gin_exit_flush = false;
     bool tma_l2_staging = false;
     bool use_kernel_cache = false;
     int gin_sharing_mode = 0;
+    int tma_chunk_kb = 16;
 
     size_t slot_bytes = 0;
     size_t inter_slot_bytes = 0;
@@ -246,6 +250,18 @@ struct PPSmBatchInput {
     std::vector<uint64_t>* inter_recv_seq = nullptr;
     uint64_t* local_send_cursor = nullptr;
     PPInterDomainIbEngine* inter_ib_engine = nullptr;
+};
+
+struct PPKernelCacheKey {
+    int device_id = 0;
+    int nvl = 0;
+    int intra_ring = 0;
+    int chunk_bytes = 0;
+    int stages = 0;
+    int gin_sharing_mode = 0;
+    uint16_t flags = 0;
+
+    bool operator==(const PPKernelCacheKey&) const = default;
 };
 
 class PPSmExecutor {
@@ -273,6 +289,18 @@ private:
 
     std::array<DescSlot, kDescRingSize> desc_ring_{};
     size_t desc_cursor_ = 0;
+
+    bool device_info_cached_ = false;
+    int cached_device_id_ = 0;
+    int cached_arch_major_ = 0;
+    int cached_device_smem_bytes_ = 0;
+    int cached_backend_req_ = -1;
+    int cached_resolved_backend_ = 0;
+
+    PPKernelCacheKey last_cache_key_{};
+    std::shared_ptr<void> last_kernel_owner_;
+    CUfunction last_kernel_fn_ = nullptr;
+    int last_smem_configured_ = 0;
 };
 
 }  // namespace pace

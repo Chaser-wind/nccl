@@ -372,7 +372,7 @@ __device__ __forceinline__ uint64_t pp_gin_op_slot_bytes(
     if (cfg == kGinChunkAdaptive) {
         const uint64_t cap = (op_nbytes <= (32ull << 20))
                                  ? (256ull << 10)
-                                 : ((op_nbytes <= (128ull << 20)) ? (512ull << 10) : (1024ull << 10));
+                                 : ((op_nbytes <= (96ull << 20)) ? (384ull << 10) : (512ull << 10));
         eff_sub = (cap < max_sub) ? cap : max_sub;
     } else if (cfg > kGinChunkAdaptive && cfg < max_sub) {
         eff_sub = cfg;
@@ -734,8 +734,11 @@ struct PPSendScheduler {
             if constexpr (kUseGinInter) {
                 if (inter_active > 0) {
                     const int n_gin = params->num_gin_send_buckets;
-                    const bool use_peer_ring =
+                    const bool static_peer_ring =
                         kGinPeerRing && !kGinAsyncFlush &&
+                        (params->num_inter_peers * params->inter_ring <= params->send_ring_depth);
+                    const bool dynamic_peer_ring =
+                        kGinPeerRing && !kGinAsyncFlush && !static_peer_ring &&
                         (n_gin * params->inter_ring <= params->send_ring_depth);
                     ncclGin gin{params->dev_comm, gin_ack_ctx};
                     for (int step = 0; step < n_gin; ++step) {
@@ -768,7 +771,11 @@ struct PPSendScheduler {
                         const uint64_t remote_slot = (next_seq - 1ull) % static_cast<uint64_t>(params->inter_ring);
                         uint64_t local_slot = 0ull;
                         uint32_t flush_flags = 0u;
-                        if (use_peer_ring) {
+                        if (static_peer_ring) {
+                            local_slot =
+                                static_cast<uint64_t>(bkt.dense_peer) * static_cast<uint64_t>(params->inter_ring) +
+                                remote_slot;
+                        } else if (dynamic_peer_ring) {
                             local_slot =
                                 static_cast<uint64_t>(b) * static_cast<uint64_t>(params->inter_ring) +
                                 remote_slot;

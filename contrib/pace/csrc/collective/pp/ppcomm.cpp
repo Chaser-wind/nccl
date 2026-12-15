@@ -213,9 +213,10 @@ int resolve_pp_gin_sms(bool sm_opt) {
 
 size_t resolve_pp_gin_chunk_target_bytes(bool sm_opt, bool& out_explicit) {
     out_explicit = false;
+    const size_t auto_target = sm_opt ? (512ull << 10) : 0u;
     const char* env = std::getenv("PACE_PP_GIN_CHUNK_KB");
     if (env == nullptr || env[0] == '\0') {
-        return sm_opt ? (1024ull << 10) : 0u;
+        return auto_target;
     }
     std::string raw(env);
     size_t start = 0;
@@ -227,20 +228,29 @@ size_t resolve_pp_gin_chunk_target_bytes(bool sm_opt, bool& out_explicit) {
         --end;
     }
     if (start == end) {
-        return sm_opt ? (1024ull << 10) : 0u;
+        return auto_target;
     }
     const std::string trimmed = raw.substr(start, end - start);
     if (trimmed == "auto" || trimmed == "AUTO") {
-        return sm_opt ? (1024ull << 10) : 0u;
+        return auto_target;
     }
     const int chunk_kb = resolve_nonneg_int_env("PACE_PP_GIN_CHUNK_KB", 0);
     if (chunk_kb <= 0) {
-        return sm_opt ? (1024ull << 10) : 0u;
+        return auto_target;
     }
     out_explicit = true;
     size_t bytes = static_cast<size_t>(chunk_kb) * 1024u;
     bytes = (bytes / kSlotUnitBytes) * kSlotUnitBytes;
     return std::max<size_t>(kSlotUnitBytes, bytes);
+}
+
+int resolve_pp_tma_chunk_kb(bool sm_opt) {
+    const int default_kb = sm_opt ? 32 : 16;
+    const int val = resolve_nonneg_int_env("PACE_PP_TMA_CHUNK_KB", default_kb);
+    if (val <= 0) {
+        return default_kb;
+    }
+    return std::max<int>(16, val);
 }
 
 size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
@@ -348,13 +358,6 @@ PPComm::PPComm(int rank,
         HOST_ASSERT(world >= nvl && (world % nvl == 0));
 
         num_inter_peers_ = world - nvl;
-        if (num_sms_ > 0 && num_inter_peers_ > 0) {
-            const int env_ring = resolve_nonneg_int_env("PACE_PP_GIN_RING", 0);
-            if (env_ring > 0) {
-                inter_ring_ = env_ring;
-            }
-        }
-        send_ring_depth_ = (num_inter_peers_ > 0) ? std::max<int>(inter_ring_ * 2, 16) : 0;
 
         // 0-SM always uses PPInterDomainIbEngine; SM mode (num_sms > 0) requests
         // optional all-to-all GIN unless PACE_PP_SM_INTER_BACKEND=ib_verbs.
@@ -365,12 +368,33 @@ PPComm::PPComm(int rank,
         use_gin_inter_ = false;
         gin_split_ctx_ = false;
         const bool sm_opt = resolve_pp_sm_opt();
+        const std::string req_backend =
+            (num_sms_ > 0 && num_inter_peers_ > 0) ? resolve_pp_sm_inter_backend() : std::string("ib_verbs");
         direct_sync_stream_ = resolve_bool_env("PACE_PP_DIRECT_STREAM", sm_opt);
         gin_async_flush_ = resolve_bool_env("PACE_PP_GIN_ASYNC_FLUSH", false);
         gin_peer_ring_ = resolve_bool_env("PACE_PP_GIN_PEER_RING", sm_opt && !gin_async_flush_);
+        gin_exit_flush_ = resolve_bool_env("PACE_PP_GIN_EXIT_FLUSH", !gin_peer_ring_);
         tma_l2_staging_ = resolve_bool_env("PACE_PP_TMA_L2_STAGING", sm_opt);
         use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
+        tma_chunk_kb_ = resolve_pp_tma_chunk_kb(sm_opt);
         gin_sharing_mode_ = 0;
+        if (num_sms_ > 0 && num_inter_peers_ > 0) {
+            const int env_ring = resolve_nonneg_int_env("PACE_PP_GIN_RING", 0);
+            if (env_ring > 0) {
+                inter_ring_ = env_ring;
+            } else if (sm_opt && req_backend != "ib_verbs") {
+                inter_ring_ = std::min<int>(inter_ring_, 4);
+            }
+        }
+        send_ring_depth_ = (num_inter_peers_ > 0) ? std::max<int>(inter_ring_ * 2, 16) : 0;
+        if (num_sms_ > 0 && num_inter_peers_ > 0 && req_backend != "ib_verbs" &&
+            gin_peer_ring_ && !gin_async_flush_) {
+            constexpr int kMaxStaticPeerRingSlots = 64;
+            const int static_slots = num_inter_peers_ * inter_ring_;
+            if (static_slots <= kMaxStaticPeerRingSlots) {
+                send_ring_depth_ = std::max<int>(send_ring_depth_, static_slots);
+            }
+        }
         comm.transport.gin_connection_full = false;
         comm.transport.gin_optional = false;
         comm.transport.gin_allow_shared_ctx = false;
@@ -378,7 +402,6 @@ PPComm::PPComm(int rank,
         comm.transport.gin_qps = 0;
 
         if (num_sms_ > 0 && num_inter_peers_ > 0) {
-            const std::string req_backend = resolve_pp_sm_inter_backend();
             if (req_backend != "ib_verbs") {
                 const int req_gin_sms = resolve_pp_gin_sms(sm_opt);
                 const bool want_split_ctx = resolve_bool_env("PACE_PP_GIN_SPLIT_CTX", sm_opt);
@@ -579,6 +602,12 @@ void PPComm::Destroy() {
             CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
         }
         sm_executor_->destroy();
+    }
+    if (use_gin_inter_ && comm.transport.active && comm.transport.global_comm != nullptr) {
+        NCCLCHECK(ncclAllReduce(
+            nullptr, nullptr, 0, ncclFloat, ncclSum,
+            comm.transport.global_comm, comm.launch.kstream.stream()));
+        CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
     }
     if (gin_seq_buf_ != nullptr) {
         if (comm.transport.active) {
@@ -962,12 +991,18 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
     const int my_rank = comm.topo.rank;
     const int world_size = comm.topo.num_ranks;
 
-    std::vector<P2POpDesc> intra_sends;
-    std::vector<P2POpDesc> intra_recvs;
-    std::vector<P2POpDesc> inter_sends;
-    std::vector<P2POpDesc> inter_recvs;
-    std::vector<P2POpDesc> self_sends;
-    std::vector<P2POpDesc> self_recvs;
+    auto& intra_sends = scratch_intra_sends_;
+    auto& intra_recvs = scratch_intra_recvs_;
+    auto& inter_sends = scratch_inter_sends_;
+    auto& inter_recvs = scratch_inter_recvs_;
+    auto& self_sends = scratch_self_sends_;
+    auto& self_recvs = scratch_self_recvs_;
+    intra_sends.clear();
+    intra_recvs.clear();
+    inter_sends.clear();
+    inter_recvs.clear();
+    self_sends.clear();
+    self_recvs.clear();
 
     for (size_t i = 0; i < send_tensors.size(); ++i) {
         const auto& t = send_tensors[i];
@@ -1012,9 +1047,6 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
 
     auto user_stream = resolve_user_stream(stream_ptr);
     auto join_stream = comm.launch.kstream;
-    auto intra_send_stream = comm.launch.c1_stream;
-    auto intra_recv_stream = comm.launch.c2_stream;
-    auto inter_send_stream = comm.launch.c3_stream;
 
     const bool has_intra_sends = !intra_sends.empty();
     const bool has_intra_recvs = !intra_recvs.empty();
@@ -1068,9 +1100,11 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.gin_split_ctx = gin_split_ctx_;
             sm_in.gin_async_flush = gin_async_flush_;
             sm_in.gin_peer_ring = gin_peer_ring_;
+            sm_in.gin_exit_flush = gin_exit_flush_;
             sm_in.tma_l2_staging = tma_l2_staging_;
             sm_in.use_kernel_cache = use_kernel_cache_;
             sm_in.gin_sharing_mode = gin_sharing_mode_;
+            sm_in.tma_chunk_kb = tma_chunk_kb_;
             sm_in.slot_bytes = slot_bytes_;
             sm_in.inter_slot_bytes = inter_slot_bytes_;
             sm_in.sub_slot_bytes = sub_slot_bytes_;
@@ -1102,6 +1136,10 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
         }
         return done_evt;
     }
+
+    auto intra_send_stream = comm.launch.c1_stream;
+    auto intra_recv_stream = comm.launch.c2_stream;
+    auto inter_send_stream = comm.launch.c3_stream;
 
     EventHandle entry_evt(user_stream);
     if (has_self) {

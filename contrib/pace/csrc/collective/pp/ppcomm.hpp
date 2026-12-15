@@ -130,10 +130,12 @@ private:
     bool gin_split_ctx_ = false;
     bool gin_async_flush_ = false;
     bool gin_peer_ring_ = false;
+    bool gin_exit_flush_ = false;
     bool tma_l2_staging_ = false;
     bool direct_sync_stream_ = false;
     bool use_kernel_cache_ = false;
     int gin_sharing_mode_ = 0;
+    int tma_chunk_kb_ = 16;
     uint64_t* gin_seq_buf_ = nullptr;
     uint64_t* gin_req_buf_ = nullptr;
 
@@ -142,6 +144,13 @@ private:
     std::vector<uint64_t> inter_send_seq_;
     std::vector<uint64_t> inter_recv_seq_;
     uint64_t local_send_cursor_ = 0;
+
+    std::vector<P2POpDesc> scratch_intra_sends_;
+    std::vector<P2POpDesc> scratch_intra_recvs_;
+    std::vector<P2POpDesc> scratch_inter_sends_;
+    std::vector<P2POpDesc> scratch_inter_recvs_;
+    std::vector<P2POpDesc> scratch_self_sends_;
+    std::vector<P2POpDesc> scratch_self_recvs_;
 
     cudaStream_t inter_recv_stream_ = nullptr;
     std::shared_ptr<IbVerbsTransport> inter_ib_transport_;

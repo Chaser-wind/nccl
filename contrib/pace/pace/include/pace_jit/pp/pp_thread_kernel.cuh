@@ -210,7 +210,10 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 const PPWorkItem task = s_cur[kSendDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
                     if constexpr (kUseGinInter && kGinPeerRing && !kGinAsyncFlush) {
-                        if (wg_tid == 0 && gin_unflushed > 0u) {
+                        const bool need_exit_flush =
+                            kGinExitFlush ||
+                            (params.num_inter_peers * params.inter_ring > params.send_ring_depth);
+                        if (wg_tid == 0 && need_exit_flush && gin_unflushed > 0u) {
                             ncclGin gin{params.dev_comm, gin_send_ctx,
                                         pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);

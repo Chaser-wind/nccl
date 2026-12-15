@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 from typing import List, Tuple, Union, Optional
@@ -79,7 +80,16 @@ class SGComm(BaseComm):
             cc_major = 9  # Assume H100.
         is_blackwell = cc_major >= 10
 
-        if is_multinode:
+        mnnvl_env = os.environ.get("NCCL_MNNVL_ENABLE", "").strip()
+        p2p_env = resolve_p2p_domain_size(0)
+        is_mnnvl = (
+            is_multinode
+            and num_local_ranks > 1
+            and p2p_env != 1
+            and (mnnvl_env == "1" or (is_blackwell and mnnvl_env != "0"))
+        )
+
+        if is_multinode and not is_mnnvl:
             sms = 16 if num_sms is None else num_sms
             unroll = 16 if (is_blackwell and sms <= 32) else 4
             return CommConfig(unroll, 4, 4, sms)
@@ -87,8 +97,9 @@ class SGComm(BaseComm):
         sms = 32 if num_sms is None else num_sms
         if is_blackwell:
             unroll = 32 if sms <= 32 else 16
-            return CommConfig(unroll, 4, 2, sms)
-        return CommConfig(4, 4, 2, sms)
+            rdma_ring = 4 if is_mnnvl else 2
+            return CommConfig(unroll, 4, rdma_ring, sms)
+        return CommConfig(4, 4, 4 if is_mnnvl else 2, sms)
 
     def scatter_gather(self, tensor: Union[torch.Tensor, List[torch.Tensor]], scatter_dim = 0, gather_dim = 1, out: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False):
         """

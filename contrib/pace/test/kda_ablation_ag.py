@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""KDA Track A (All-Gather) A/B Ablation & Correctness Suite for GB300.
+
+Usage:
+    torchrun --nproc_per_node=<N> contrib/pace/test/kda_ablation_ag.py <topo>
+    # topo in {nvl16, nvl4, ib2x4, rdma2x4}
+"""
+
+import gc
+import os
+import sys
+import statistics
+from contextlib import contextmanager
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.distributed as dist
+from pace.ag import AGComm, CommConfig
+
+SIZES_MIB = [16, 64, 256]
+
+ALL_KDA_ENV_KEYS = [
+    "PACE_AG_MULTIMEM",
+    "PACE_AG_MM_TMA",
+    "PACE_AG_MM_CONS",
+    "PACE_AG_MM_TMA_CHUNK",
+    "PACE_AG_MM_RING",
+    "PACE_AG_MM_SUBSLOT",
+    "PACE_AG_MM_GRAY",
+    "PACE_AG_MM_PROD_OUT",
+    "PACE_AG_HYPERNODE_DIRECT",
+    "PACE_AG_DIRECT_SLOT_KB",
+    "PACE_AG_DIRECT_SUBSLOT",
+    "PACE_AG_DIRECT_OPT",
+    "PACE_AG_TMA_CHUNK_KB",
+    "PACE_AG_RING_SUBSLOT",
+    "PACE_AG_RDMA_WG",
+    "PACE_AG_RDMA_MIN_SUB_KB",
+]
+
+
+def init_distributed() -> Tuple[int, int, int, int, dist.ProcessGroup]:
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ.get("LOCAL_RANK", rank % torch.cuda.device_count()))
+        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", torch.cuda.device_count()))
+    elif "SLURM_PROCID" in os.environ:
+        rank = int(os.environ["SLURM_PROCID"])
+        world_size = int(os.environ["SLURM_NTASKS"])
+        local_rank = int(os.environ.get("SLURM_LOCALID", rank % torch.cuda.device_count()))
+        local_world_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", torch.cuda.device_count()))
+        os.environ.setdefault("RANK", str(rank))
+        os.environ.setdefault("WORLD_SIZE", str(world_size))
+        os.environ.setdefault("LOCAL_RANK", str(local_rank))
+    else:
+        raise RuntimeError("Launch with torchrun or srun (RANK/WORLD_SIZE or SLURM_PROCID required).")
+
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    return rank, world_size, local_rank, local_world_size, dist.group.WORLD
+
+
+@contextmanager
+def scoped_env(overrides: Dict[str, Optional[str]]):
+    saved = {k: os.environ.get(k) for k in ALL_KDA_ENV_KEYS}
+    try:
+        for k in ALL_KDA_ENV_KEYS:
+            os.environ.pop(k, None)
+        for k, v in overrides.items():
+            if v is not None:
+                os.environ[k] = v
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def build_comm(
+    topo: str,
+    group: dist.ProcessGroup,
+    world_size: int,
+    local_world_size: int,
+) -> Tuple[AGComm, int]:
+    if topo == "nvl16":
+        num_sms = 32
+        cfg = AGComm.get_recommended_config(world_size, world_size, num_sms=num_sms)
+        cfg.p2p_domain_size = 0
+        return AGComm(group, local_world_size, cfg), num_sms
+    if topo == "nvl4":
+        num_sms = 32
+        cfg = AGComm.get_recommended_config(world_size, world_size, num_sms=num_sms)
+        cfg.p2p_domain_size = 0
+        return AGComm(group, local_world_size, cfg), num_sms
+    if topo == "ib2x4":
+        num_sms = 16
+        cfg = AGComm.get_recommended_config(local_world_size, world_size, num_sms=num_sms)
+        cfg.p2p_domain_size = 0
+        return AGComm(group, local_world_size, cfg), num_sms
+    if topo == "rdma2x4":
+        num_sms = 16
+        cfg = AGComm.get_recommended_config(1, world_size, num_sms=num_sms)
+        cfg.p2p_domain_size = 1
+        return AGComm(group, local_world_size, cfg), num_sms
+    raise ValueError(f"Unknown topo '{topo}'. Expected one of: nvl16, nvl4, ib2x4, rdma2x4")
+
+
+def verify_correctness(
+    comm: AGComm,
+    group: dist.ProcessGroup,
+    rank: int,
+    world_size: int,
+    tag: str,
+) -> None:
+    device = torch.device("cuda")
+    torch.manual_seed(1234 + rank)
+
+    # 1. Contiguous BF16 single tensor (16 MiB, 64 MiB, plus odd 16B-aligned size)
+    for total_bytes in (16 * 1024 * 1024, 64 * 1024 * 1024, world_size * (192 * 1024 + 48)):
+        shard_elems = (total_bytes // world_size) // 2
+        inp = torch.randn(shard_elems, dtype=torch.bfloat16, device=device)
+        ref = torch.empty(shard_elems * world_size, dtype=torch.bfloat16, device=device)
+        dist.all_gather_into_tensor(ref, inp, group=group)
+
+        out = torch.zeros_like(ref)
+        res, _ = comm.all_gather(inp, out=out)
+        torch.cuda.synchronize()
+        assert torch.equal(res, ref), f"[{tag}] rank={rank} BF16 contiguous ({total_bytes}B) mismatch"
+
+    # 2. Multi-tensor list BF16 (mixed 16B-aligned sizes, both flat and list out=)
+    list_elems = [8192, 16384 + 8, 32768, 4096 + 16, 65536, 12288]
+    inputs = [torch.randn(n, dtype=torch.bfloat16, device=device) for n in list_elems]
+    refs = [torch.empty(n * world_size, dtype=torch.bfloat16, device=device) for n in list_elems]
+    for inp, ref in zip(inputs, refs):
+        dist.all_gather_into_tensor(ref, inp, group=group)
+
+    flat_res, _ = comm.all_gather(inputs)
+    torch.cuda.synchronize()
+    gathered = comm.get_gathered_tensors(inputs, flat_res)
+    for idx, (g, ref) in enumerate(zip(gathered, refs)):
+        assert torch.equal(g, ref), f"[{tag}] rank={rank} BF16 multi-tensor flat idx={idx} mismatch"
+
+    list_out = [torch.zeros_like(ref) for ref in refs]
+    res_list, _ = comm.all_gather(inputs, out=list_out)
+    torch.cuda.synchronize()
+    for idx, (g, ref) in enumerate(zip(res_list, refs)):
+        assert torch.equal(g, ref), f"[{tag}] rank={rank} BF16 multi-tensor out= idx={idx} mismatch"
+
+    # 3. FSDP2 fp32 -> bf16 cast (single tensor and multi-tensor list)
+    cast_elems = 256 * 1024
+    inp_f32 = torch.randn(cast_elems, dtype=torch.float32, device=device)
+    ref_bf16 = torch.empty(cast_elems * world_size, dtype=torch.bfloat16, device=device)
+    dist.all_gather_into_tensor(ref_bf16, inp_f32.to(torch.bfloat16), group=group)
+    out_bf16 = torch.zeros_like(ref_bf16)
+    res_bf16, _ = comm.all_gather(
+        inp_f32, out=out_bf16, input_dtype_mapping=(torch.float32, torch.bfloat16)
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(res_bf16, ref_bf16), f"[{tag}] rank={rank} fp32->bf16 single mismatch"
+
+    list_f32 = [torch.randn(n, dtype=torch.float32, device=device) for n in (16384, 32768 + 8, 8192)]
+    refs_cast = [torch.empty(t.numel() * world_size, dtype=torch.bfloat16, device=device) for t in list_f32]
+    for t, r in zip(list_f32, refs_cast):
+        dist.all_gather_into_tensor(r, t.to(torch.bfloat16), group=group)
+    outs_cast = [torch.zeros_like(r) for r in refs_cast]
+    res_cast, _ = comm.all_gather(
+        list_f32, out=outs_cast, input_dtype_mapping=(torch.float32, torch.bfloat16)
+    )
+    torch.cuda.synchronize()
+    for idx, (g, r) in enumerate(zip(res_cast, refs_cast)):
+        assert torch.equal(g, r), f"[{tag}] rank={rank} fp32->bf16 multi-tensor idx={idx} mismatch"
+
+    dist.barrier(group=group)
+
+
+def bench_algbw(
+    fn,
+    total_bytes: int,
+    group: dist.ProcessGroup,
+    warmup: int = 10,
+    iters: int = 30,
+) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+
+    times_ms: List[float] = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(iters):
+        dist.barrier(group=group)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times_ms.append(start.elapsed_time(end))
+
+    med_ms = statistics.median(times_ms)
+    t_tensor = torch.tensor([med_ms], dtype=torch.float64, device="cuda")
+    dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX, group=group)
+    max_s = t_tensor.item() * 1e-3
+    return total_bytes / max_s / 1e9
+
+
+def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
+    if topo == "nvl16":
+        return [
+            ("baseline_nvls", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "0",
+                "PACE_AG_MM_RING": "0",
+                "PACE_AG_MM_SUBSLOT": "0",
+                "PACE_AG_MM_GRAY": "0",
+            }),
+            ("baseline_direct", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "0",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "0",
+            }),
+            ("A1_auto", {}),
+            ("A1_tma_tma2_r2_16k", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+            }),
+            ("A1_tma_tma1_r2_16k", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma1",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+            }),
+            ("A1_tma_thr14_r2_16k", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "thread",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+            }),
+            ("A1_tma_tma2_r4_16k", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "4",
+                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+            }),
+            ("A1_tma_tma1_r2_32k", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma1",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_TMA_CHUNK": "32",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+            }),
+            ("A1_tma_tma2_r2_po0", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_TMA_CHUNK": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "0",
+            }),
+            ("A2_direct_64k_opt", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "64",
+                "PACE_AG_DIRECT_SUBSLOT": "1",
+                "PACE_AG_DIRECT_OPT": "1",
+            }),
+        ]
+    if topo == "nvl4":
+        return [
+            ("baseline_direct", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "0",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "0",
+            }),
+            ("A2_auto", {}),
+            ("A2_direct_128k_sub", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "128",
+                "PACE_AG_DIRECT_SUBSLOT": "1",
+                "PACE_AG_DIRECT_OPT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "16",
+            }),
+            ("A2_direct_64k_opt", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "64",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "16",
+            }),
+            ("A2_direct_96k_opt", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "96",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "16",
+            }),
+            ("A2_direct_128k_32k", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "128",
+                "PACE_AG_DIRECT_SUBSLOT": "1",
+                "PACE_AG_DIRECT_OPT": "1",
+                "PACE_AG_TMA_CHUNK_KB": "32",
+            }),
+            ("A2_ring_subslot", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "0",
+                "PACE_AG_RING_SUBSLOT": "1",
+            }),
+            ("A1_nvls_tma_tma2", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_SUBSLOT": "64",
+            }),
+            ("A1_nvls_tma_thr14", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "thread",
+                "PACE_AG_MM_SUBSLOT": "64",
+            }),
+        ]
+    if topo == "rdma2x4":
+        return [
+            ("baseline_rdma", {
+                "PACE_AG_RDMA_WG": "2",
+                "PACE_AG_RDMA_MIN_SUB_KB": "0",
+            }),
+            ("A3_auto", {}),
+            ("A3_wg1_sub32", {
+                "PACE_AG_RDMA_WG": "1",
+                "PACE_AG_RDMA_MIN_SUB_KB": "32",
+            }),
+            ("A3_wg1_sub24", {
+                "PACE_AG_RDMA_WG": "1",
+                "PACE_AG_RDMA_MIN_SUB_KB": "24",
+            }),
+            ("A3_wg1_sub64", {
+                "PACE_AG_RDMA_WG": "1",
+                "PACE_AG_RDMA_MIN_SUB_KB": "64",
+            }),
+            ("A3_wg1_nosub", {
+                "PACE_AG_RDMA_WG": "1",
+                "PACE_AG_RDMA_MIN_SUB_KB": "0",
+            }),
+            ("A3_wg2_sub16", {
+                "PACE_AG_RDMA_WG": "2",
+                "PACE_AG_RDMA_MIN_SUB_KB": "16",
+            }),
+            ("A3_wg2_sub32", {
+                "PACE_AG_RDMA_WG": "2",
+                "PACE_AG_RDMA_MIN_SUB_KB": "32",
+            }),
+        ]
+    if topo == "ib2x4":
+        return [
+            ("baseline_direct", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "0",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "0",
+            }),
+            ("auto_default", {}),
+            ("direct_128k_opt", {
+                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_HYPERNODE_DIRECT": "1",
+                "PACE_AG_DIRECT_SLOT_KB": "128",
+                "PACE_AG_DIRECT_SUBSLOT": "0",
+                "PACE_AG_DIRECT_OPT": "1",
+            }),
+            ("nvls_multinode", {
+                "PACE_AG_MULTIMEM": "1",
+            }),
+        ]
+    raise ValueError(f"Unknown topo '{topo}'. Expected one of: nvl16, nvl4, ib2x4, rdma2x4")
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print("Usage: kda_ablation_ag.py <nvl16|nvl4|ib2x4|rdma2x4>", file=sys.stderr)
+        sys.exit(2)
+    topo = sys.argv[1].strip().lower()
+    rank, world_size, local_rank, local_world_size, group = init_distributed()
+    device = torch.device("cuda")
+
+    if rank == 0:
+        print(f"=== KDA Track A All-Gather Ablation: topo={topo} world={world_size} local={local_world_size} ===",
+              flush=True)
+
+    # Pre-allocate benchmark buffers (BF16)
+    bench_bufs = {}
+    for mib in SIZES_MIB:
+        total_bytes = mib * 1024 * 1024
+        assert total_bytes % (world_size * 2) == 0, f"{mib} MiB not divisible by world_size={world_size}"
+        shard_elems = (total_bytes // world_size) // 2
+        inp = torch.randn(shard_elems, dtype=torch.bfloat16, device=device)
+        out = torch.empty(shard_elems * world_size, dtype=torch.bfloat16, device=device)
+        bench_bufs[mib] = (total_bytes, inp, out)
+
+    # 1. Pure NCCL baseline
+    nccl_bw: Dict[int, float] = {}
+    for mib in SIZES_MIB:
+        total_bytes, inp, out = bench_bufs[mib]
+        nccl_bw[mib] = bench_algbw(
+            lambda i=inp, o=out: dist.all_gather_into_tensor(o, i, group=group),
+            total_bytes,
+            group,
+        )
+
+    results: List[Tuple[str, Dict[int, float]]] = [("pure_nccl", nccl_bw)]
+
+    # 2. PACE Baseline + A/B Candidates
+    for name, env_map in get_candidates(topo):
+        with scoped_env(env_map):
+            comm, num_sms = build_comm(topo, group, world_size, local_world_size)
+            verify_correctness(comm, group, rank, world_size, name)
+            cand_bw: Dict[int, float] = {}
+            for mib in SIZES_MIB:
+                total_bytes, inp, out = bench_bufs[mib]
+                cand_bw[mib] = bench_algbw(
+                    lambda c=comm, i=inp, o=out: c.all_gather(i, out=o),
+                    total_bytes,
+                    group,
+                )
+            results.append((name, cand_bw))
+            del comm
+            gc.collect()
+            torch.cuda.empty_cache()
+            dist.barrier(group=group)
+
+    if rank == 0:
+        header = f"{'Candidate':<24} | {'16 MiB (GB/s / %NCCL)':>22} | {'64 MiB (GB/s / %NCCL)':>22} | {'256 MiB (GB/s / %NCCL)':>23}"
+        print("\n" + header)
+        print("-" * len(header))
+        for name, bw_map in results:
+            cols = []
+            for mib in SIZES_MIB:
+                bw = bw_map[mib]
+                pct = 100.0 * bw / nccl_bw[mib] if nccl_bw[mib] > 0 else 0.0
+                cols.append(f"{bw:7.1f} ({pct:5.1f}%)")
+            print(f"{name:<24} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
+        print("\nALL CORRECTNESS CHECKS PASSED (BF16 contiguous, multi-tensor, fp32->bf16 cast).", flush=True)
+
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

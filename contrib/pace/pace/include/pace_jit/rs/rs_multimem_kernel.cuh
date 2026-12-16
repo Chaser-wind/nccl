@@ -1170,20 +1170,45 @@ pace_reduce_scatter_multimem(
                                     }
                                 } else if constexpr (kInIsBF16) {
                                     const int n_f4 = c_elems >> 2;
-                                    const auto* in_v = reinterpret_cast<const int2*>(smem_stage + (kChunkBytes / 2));
+                                    const auto* in_v4 =
+                                        reinterpret_cast<const int4*>(smem_stage + (kChunkBytes / 2));
                                     auto* out_v = reinterpret_cast<float4*>(smem_stage);
-                                    for (int base = 0; base < n_f4; base += 32) {
-                                        const int i = base + p_lane;
-                                        float4 f{};
-                                        if (i < n_f4) {
-                                            f = rs_bf16x4_to_f4(in_v[i]);
+                                    constexpr int kHalfF4 = kChunkBytes / 32;
+                                    int cur = 0;
+                                    int span = kHalfF4;
+                                    while (cur < n_f4 && span >= 64) {
+                                        const int lim = ((cur + span) < n_f4) ? (cur + span) : n_f4;
+                                        const int j0 = cur >> 1;
+                                        const int j1 = lim >> 1;
+                                        #pragma unroll 4
+                                        for (int j = j0 + p_lane; j < j1; j += 32) {
+                                            float8 f = rs_bf16x8_to_f8(in_v4[j]);
                                             if constexpr (kMul) {
-                                                f = rs_f4_scale(f, extra_mul);
+                                                f = rs_f8_scale(f, extra_mul);
+                                            }
+                                            out_v[j * 2 + 0] = f.low;
+                                            out_v[j * 2 + 1] = f.high;
+                                        }
+                                        cur = lim;
+                                        span >>= 1;
+                                        if (cur < n_f4) {
+                                            __syncwarp();
+                                        }
+                                    }
+                                    if (cur < n_f4) {
+                                        const int j0 = cur >> 1;
+                                        const int rem_v4 = (n_f4 - cur) >> 1;
+                                        float8 f{};
+                                        if (p_lane < rem_v4) {
+                                            f = rs_bf16x8_to_f8(in_v4[j0 + p_lane]);
+                                            if constexpr (kMul) {
+                                                f = rs_f8_scale(f, extra_mul);
                                             }
                                         }
                                         __syncwarp();
-                                        if (i < n_f4) {
-                                            out_v[i] = f;
+                                        if (p_lane < rem_v4) {
+                                            out_v[cur + p_lane * 2 + 0] = f.low;
+                                            out_v[cur + p_lane * 2 + 1] = f.high;
                                         }
                                     }
                                 } else {

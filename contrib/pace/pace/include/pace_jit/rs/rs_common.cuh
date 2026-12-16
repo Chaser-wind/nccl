@@ -316,6 +316,13 @@ __device__ __forceinline__ uint64_t* rs_gstart_ptr(
 }
 
 template <int kWG>
+__device__ __forceinline__ uint64_t* rs_ring_layout_ptr(
+    int local_rank, int* gmem_barrier, void* gin_win_ptr, int num_sms, int sm_id, int wg) {
+    auto* base = reinterpret_cast<uint64_t*>(rs_sig_area_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr));
+    return base + 3 * num_sms * kWG + (sm_id * kWG + wg);
+}
+
+template <int kWG>
 __device__ __forceinline__ uint32_t rs_inter_data_sig_idx(int sm_id, int wg) {
     return static_cast<uint32_t>((sm_id * kWG + wg) * 2);
 }
@@ -989,6 +996,37 @@ __device__ __forceinline__ void rs_dir_copy_contiguous(
         const auto* src = reinterpret_cast<const int4*>(src_in);
         auto* dst = reinterpret_cast<float4*>(dst_wire);
         const size_t main_n = (n_units / kGc) * kGc;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if ((reinterpret_cast<uintptr_t>(dst_wire) & 31u) == 0u) {
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_wire);
+            for (size_t base = warp_id * kWc + lane_id; base < main_n; base += kGc) {
+                int4 v[kU];
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
+                }
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    float8 f = rs_bf16x8_to_f8(v[u]);
+                    if constexpr (kMul) {
+                        f = rs_f8_scale(f, extra_mul);
+                    }
+                    rs_st_stage_u8<kL2Hot>(
+                        d8 + base + static_cast<size_t>(u) * kWarp,
+                        *reinterpret_cast<const rs_u32x8*>(&f));
+                }
+            }
+            #pragma unroll 4
+            for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+                float8 f = rs_bf16x8_to_f8(ld_nc_global(src + idx));
+                if constexpr (kMul) {
+                    f = rs_f8_scale(f, extra_mul);
+                }
+                rs_st_stage_u8<kL2Hot>(d8 + idx, *reinterpret_cast<const rs_u32x8*>(&f));
+            }
+            return;
+        }
+#endif
         for (size_t base = warp_id * kWc + lane_id; base < main_n; base += kGc) {
             int4 v[kU];
             #pragma unroll
@@ -1487,6 +1525,57 @@ __device__ __forceinline__ int2 rs_unified_ld_bf16x4_raw(
         }
         return result;
     }
+}
+
+__device__ __forceinline__ uint32_t rs_ld_acquire_cta_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void rs_st_release_cta_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.cta.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+constexpr uint32_t kRsGinQSize = 8u;
+constexpr uint32_t kRsGinQMask = kRsGinQSize - 1u;
+constexpr uint32_t kRsGinFlagPut = 1u;
+constexpr uint32_t kRsGinFlagAck = 2u;
+constexpr uint32_t kRsGinFlagQuit = 4u;
+
+struct alignas(16) RsGinRingTask {
+    uint64_t dst_off;
+    uint64_t src_off;
+    uint32_t nbytes;
+    uint32_t flags;
+};
+
+struct alignas(16) RsGinRingQueue {
+    RsGinRingTask items[kRsGinQSize];
+    uint32_t head;
+    uint32_t tail;
+};
+
+__device__ __forceinline__ void rs_gin_ring_push(
+    RsGinRingQueue* q, uint32_t& local_head,
+    uint64_t dst_off, uint64_t src_off, uint32_t nbytes, uint32_t flags) {
+    while (local_head - rs_ld_acquire_cta_u32(&q->tail) >= kRsGinQSize) {}
+    RsGinRingTask& slot = q->items[local_head & kRsGinQMask];
+    slot.dst_off = dst_off;
+    slot.src_off = src_off;
+    slot.nbytes = nbytes;
+    slot.flags = flags;
+    ++local_head;
+    rs_st_release_cta_u32(&q->head, local_head);
+}
+
+__device__ __forceinline__ RsGinRingTask rs_gin_ring_pop(
+    RsGinRingQueue* q, uint32_t& local_tail) {
+    while (rs_ld_acquire_cta_u32(&q->head) == local_tail) {}
+    const RsGinRingTask t = q->items[local_tail & kRsGinQMask];
+    ++local_tail;
+    rs_st_release_cta_u32(&q->tail, local_tail);
+    return t;
 }
 
 }  // namespace pace_rs

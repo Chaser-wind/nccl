@@ -11,7 +11,9 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <format>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 
 namespace pace {
 
@@ -23,6 +25,7 @@ constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
 constexpr size_t kAgSimpleRingSigOffset = 1280ull * 1024ull;
 constexpr size_t kAgSimpleRingSigPerSmBytes = 128ull;
+constexpr size_t kAgSringDrainBarOffset = 1472ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgThrBidirSigOffset = 1664ull * 1024ull;
@@ -36,11 +39,31 @@ constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
 static_assert(kAgRingGstartOffset < kAgSimpleRingSigOffset
-              && kAgSimpleRingSigOffset < kAgDualRingSigOffset
+              && kAgSimpleRingSigOffset < kAgSringDrainBarOffset
+              && kAgSringDrainBarOffset < kAgDualRingSigOffset
               && kAgDualRingSigOffset < kAgThrBidirSigOffset
               && kAgThrBidirSigOffset < kAgThrDirectSigOffset
               && kAgThrDirectSigOffset < kAgMultimemSigOffset,
               "Simple-Ring/Dual-Ring/ThrBidir/ThrDirect signal offsets must be strictly ordered in (1 MiB, 2 MiB)");
+
+std::mutex g_ag_sring_dirty_mu;
+std::unordered_set<void*> g_ag_sring_dirty;
+
+void mark_ag_sring_dirty(void* signal_buffer) {
+    if (signal_buffer == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_ag_sring_dirty_mu);
+    g_ag_sring_dirty.insert(signal_buffer);
+}
+
+bool consume_ag_sring_dirty(void* signal_buffer) {
+    if (signal_buffer == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_ag_sring_dirty_mu);
+    return g_ag_sring_dirty.erase(signal_buffer) > 0;
+}
 static_assert(kAgMultimemSigOffset < kAgMultimemNoBarSigOffset
               && kAgMultimemNoBarSigOffset < kAgMmMinPollSigOffset
               && kAgMmMinPollSigOffset < kAgDirectPeerSigOffset,
@@ -796,7 +819,7 @@ AgMmConfig resolve_ag_mm_config(
         cfg.no_barrier = env_is_true(nb_env) ? 1 : 0;
     }
 
-    // Zero-atomic NVSwitch hardware multimem.ld_reduce.min.u64 credit sync (default 1 on sm_90+ single-node NVLS).
+    // Zero-atomic NVSwitch hardware multimem.ld_reduce.min.u64 credit sync (default 0; opt-in via PACE_AG_MM_MIN_POLL=1).
     const bool min_poll_sig_fits =
         (kAgMmMinPollSigOffset + static_cast<size_t>(num_blocks) * kAgMmMinPollSigPerSmBytes)
         <= kAgDirectPeerSigOffset;
@@ -804,7 +827,7 @@ AgMmConfig resolve_ag_mm_config(
     if (!single_node || arch_major < 9 || !min_poll_sig_fits || cfg.no_barrier != 0) {
         cfg.min_poll = 0;
     } else if (env_is_auto(mp_env)) {
-        cfg.min_poll = 1;
+        cfg.min_poll = 0;
     } else {
         cfg.min_poll = env_is_true(mp_env) ? 1 : 0;
     }
@@ -1059,6 +1082,9 @@ struct AgSimpleRingConfig {
     int threads = 512;
     int post_warp = 1;
     int imap = AGCOMM_INPUT_DTYPE_MAPPING_NONE;
+    int out_store = 1;
+    int unroll = 4;
+    int no_exit_wait = 1;
 };
 
 AgSimpleRingConfig resolve_ag_simple_ring_config(
@@ -1085,7 +1111,7 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
     }
     const size_t sig_end =
         kAgSimpleRingSigOffset + static_cast<size_t>(num_blocks) * kAgSimpleRingSigPerSmBytes;
-    if (sig_end > kAgDualRingSigOffset) {
+    if (sig_end > kAgSringDrainBarOffset) {
         return cfg;
     }
 
@@ -1177,6 +1203,28 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
         cfg.threads = (parse_env_int(th_env, 512) == 640) ? 640 : 512;
     }
 
+    const char* os_env = std::getenv("PACE_AG_SRING_OUT_STORE");
+    if (os_env == nullptr || os_env[0] == '\0') {
+        os_env = std::getenv("PACE_AG_SIMPLE_RING_OUT_STORE");
+    }
+    cfg.out_store = (!env_is_auto(os_env) && env_is_false(os_env)) ? 0 : 1;
+
+    const char* u_env = std::getenv("PACE_AG_SRING_UNROLL");
+    if (u_env == nullptr || u_env[0] == '\0') {
+        u_env = std::getenv("PACE_AG_SIMPLE_RING_UNROLL");
+    }
+    if (env_is_auto(u_env)) {
+        cfg.unroll = 4;
+    } else {
+        cfg.unroll = (parse_env_int(u_env, 4) == 2) ? 2 : 4;
+    }
+
+    const char* nxw_env = std::getenv("PACE_AG_SRING_NO_EXIT_WAIT");
+    if (nxw_env == nullptr || nxw_env[0] == '\0') {
+        nxw_env = std::getenv("PACE_AG_SIMPLE_RING_NO_EXIT_WAIT");
+    }
+    cfg.no_exit_wait = (!env_is_auto(nxw_env) && env_is_false(nxw_env)) ? 0 : 1;
+
     return cfg;
 }
 
@@ -1192,6 +1240,9 @@ std::string build_simple_ring_source(
         "#define PACE_AG_SRING_THREADS {}\n"
         "#define PACE_AG_SRING_POST_WARP {}\n"
         "#define PACE_AG_SRING_IMAP {}\n"
+        "#define PACE_AG_SRING_OUT_STORE {}\n"
+        "#define PACE_AG_SRING_UNROLL {}\n"
+        "#define PACE_AG_SRING_NO_EXIT_WAIT {}\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = 1;\n"
@@ -1206,11 +1257,66 @@ std::string build_simple_ring_source(
         cfg.threads,
         cfg.post_warp,
         cfg.imap,
+        cfg.out_store,
+        cfg.unroll,
+        cfg.no_exit_wait,
         num_local_ranks,
         num_ranks,
         nvl_ring,
         rdma_ring,
         slot_bytes);
+}
+
+std::string build_sring_drain_barrier_source(int num_local_ranks) {
+    return std::format(
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <pace_jit/ag/ag_common.cuh>\n"
+        "constexpr int kNumLocalRanks = {};\n"
+        "extern \"C\" __global__ void pace_ag_sring_drain_barrier(\n"
+        "    void* __restrict__ gin_buffer,\n"
+        "    void* __restrict__ signal_buffer,\n"
+        "    int rank,\n"
+        "    int cuda_device_id)\n"
+        "{{\n"
+        "    using namespace pace_jit::ag;\n"
+        "    const int local_rank = rank % kNumLocalRanks;\n"
+        "    uint8_t* local_gin = reinterpret_cast<uint8_t*>(gin_buffer);\n"
+        "    uint8_t* local_bar = reinterpret_cast<uint8_t*>(signal_buffer) + kAgSringDrainBarOffset;\n"
+        "    uint64_t* my_epoch_ptr = reinterpret_cast<uint64_t*>(local_bar);\n"
+        "    uint64_t* my_arrived = reinterpret_cast<uint64_t*>(local_bar + 64u);\n"
+        "    void* const* p2p_tbl = reinterpret_cast<void* const*>(signal_buffer);\n"
+        "    const size_t arrived_off = static_cast<size_t>(\n"
+        "        reinterpret_cast<uint8_t*>(my_arrived + static_cast<size_t>(local_rank) * 4u) - local_gin);\n"
+        "    const uint64_t target = ld_acquire_sys_global(my_epoch_ptr) + 1ull;\n"
+        "    __syncwarp();\n"
+        "    for (int p = static_cast<int>(threadIdx.x); p < kNumLocalRanks; p += 32) {{\n"
+        "        if (p != local_rank) {{\n"
+        "            uint64_t* peer_slot = reinterpret_cast<uint64_t*>(\n"
+        "                reinterpret_cast<uint8_t*>(p2p_tbl[p]) + arrived_off);\n"
+        "            pace_jit::ag::st_release_sys_global(peer_slot, target);\n"
+        "        }}\n"
+        "    }}\n"
+        "    for (int p = static_cast<int>(threadIdx.x); p < kNumLocalRanks; p += 32) {{\n"
+        "        if (p != local_rank) {{\n"
+        "            const uint64_t* slot = my_arrived + static_cast<size_t>(p) * 4u;\n"
+        "            const uint64_t start = clock64();\n"
+        "            while (ld_acquire_sys_global(slot) < target) {{\n"
+        "                if (static_cast<uint64_t>(clock64() - start) > NUM_TIMEOUT_CYCLES) {{\n"
+        "                    printf(\"[rank %d dev %d] ag_sring_drain_barrier timeout peer=%d want=%llu\\n\",\n"
+        "                           rank, cuda_device_id, p, static_cast<unsigned long long>(target));\n"
+        "                    __trap();\n"
+        "                }}\n"
+        "            }}\n"
+        "        }}\n"
+        "    }}\n"
+        "    __syncwarp();\n"
+        "    if (threadIdx.x == 0u) {{\n"
+        "        st_na_global(my_epoch_ptr, target);\n"
+        "    }}\n"
+        "}}\n",
+        num_local_ranks);
 }
 
 std::string build_thr_bidir_source(
@@ -1379,6 +1485,14 @@ std::string build_thread_source(
 
 }  // namespace
 
+void clear_ag_sring_dirty(void* signal_buffer) {
+    if (signal_buffer == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_ag_sring_dirty_mu);
+    g_ag_sring_dirty.erase(signal_buffer);
+}
+
 void allgather_ring_func(
     uint64_t* args_cpu, uint64_t* args_gpu, int num_tensors,
     ncclWindow_t gin_win, void* gin_buffer, void* signal_buffer,
@@ -1434,7 +1548,7 @@ void allgather_ring_func(
     HOST_ASSERT(ring_gstart_end <= kAgSimpleRingSigOffset);
     const size_t simple_ring_sig_end =
         kAgSimpleRingSigOffset + static_cast<size_t>(num_blocks) * kAgSimpleRingSigPerSmBytes;
-    HOST_ASSERT(simple_ring_sig_end <= kAgDualRingSigOffset);
+    HOST_ASSERT(simple_ring_sig_end <= kAgSringDrainBarOffset);
     const size_t dual_ring_sig_end =
         kAgDualRingSigOffset + static_cast<size_t>(num_blocks) * kAgDualRingSigPerSmBytes;
     HOST_ASSERT(dual_ring_sig_end <= kAgThrBidirSigOffset);
@@ -1476,10 +1590,12 @@ void allgather_ring_func(
         total_gathered_bytes);
     if (sring_cfg.enabled) {
         const std::string tag = std::format(
-            "pace_ag_sring_v2_nl{}_nr{}_im{}_r{}_sb{}_sl{}_spc{}_bi{}_th{}_pw{}",
+            "pace_ag_sring_v3_nl{}_nr{}_im{}_r{}_sb{}_sl{}_spc{}_bi{}_th{}_pw{}_os{}_u{}_nxw{}",
             num_local_ranks, num_ranks, sring_cfg.imap, nvl_ring, slot_bytes,
             sring_cfg.slice_bytes, sring_cfg.slices_per_chunk,
-            sring_cfg.bidir, sring_cfg.threads, sring_cfg.post_warp);
+            sring_cfg.bidir, sring_cfg.threads, sring_cfg.post_warp,
+            sring_cfg.out_store, sring_cfg.unroll, sring_cfg.no_exit_wait);
+        HOST_ASSERT(tag.size() < 140);
         const std::string src = build_simple_ring_source(
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes, sring_cfg);
         const auto kernel = rt.compile(tag, src);
@@ -1501,7 +1617,30 @@ void allgather_ring_func(
             signal_buffer,
             rank,
             cuda_device_id);
+        mark_ag_sring_dirty(signal_buffer);
         return;
+    }
+
+    if (consume_ag_sring_dirty(signal_buffer) && single_node && num_local_ranks >= 2) {
+        HOST_ASSERT(kAgSringDrainBarOffset + 64ull + static_cast<size_t>(num_local_ranks) * 32ull
+                    <= kAgDualRingSigOffset);
+        const std::string bar_tag = std::format("pace_ag_sring_drain_v1_nl{}", num_local_ranks);
+        HOST_ASSERT(bar_tag.size() < 140);
+        const std::string bar_src = build_sring_drain_barrier_source(num_local_ranks);
+        const auto bar_kernel = rt.compile(bar_tag, bar_src);
+        rt.launch(
+            bar_kernel,
+            deep_jit::cuda::LaunchOptions{
+                .stream = static_cast<CUstream>(stream),
+                .num_smem_bytes = 0,
+                .grid_dim = dim3(1u, 1u, 1u),
+                .block_dim = dim3(32u, 1u, 1u),
+                .cooperative = false,
+            },
+            gin_buffer,
+            signal_buffer,
+            rank,
+            cuda_device_id);
     }
 
     const bool use_tma = (backend == pace::jit::KernelBackend::TMA)

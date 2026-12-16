@@ -189,6 +189,7 @@ AGComm::~AGComm() {
     // across this clear. Clears the whole global cache (other comms re-capture
     // on next use) — dtors are rare, so the over-eviction is acceptable.
     clear_ag_zero_sm_graph_cache();
+    clear_ag_sring_dirty(comm.buffer.signal_buffer);
 }
 
 std::tuple<std::optional<torch::Tensor>, std::optional<EventHandle>> AGComm::AllGather(const std::vector<torch::Tensor>& src, const std::optional<std::vector<torch::Tensor>>& output_tensors, std::optional<EventHandle>& previous_event, const bool async, const int input_dtype_mapping) {

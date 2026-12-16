@@ -20,6 +20,15 @@
 #ifndef PACE_AG_SRING_IMAP
 #define PACE_AG_SRING_IMAP 0
 #endif
+#ifndef PACE_AG_SRING_OUT_STORE
+#define PACE_AG_SRING_OUT_STORE 1
+#endif
+#ifndef PACE_AG_SRING_UNROLL
+#define PACE_AG_SRING_UNROLL 4
+#endif
+#ifndef PACE_AG_SRING_NO_EXIT_WAIT
+#define PACE_AG_SRING_NO_EXIT_WAIT 1
+#endif
 
 namespace pace_jit::ag {
 
@@ -31,6 +40,9 @@ constexpr bool kAgSimpleRingPostWarp = (PACE_AG_SRING_POST_WARP != 0);
 constexpr int kAgSimpleRingTotalThreads =
     kAgSimpleRingWorkers + (kAgSimpleRingPostWarp ? 32 : 0);
 constexpr int kAgSimpleRingImap = PACE_AG_SRING_IMAP;
+constexpr int kAgSimpleRingOutStore = PACE_AG_SRING_OUT_STORE;
+constexpr int kAgSimpleRingUnroll = (PACE_AG_SRING_UNROLL == 2) ? 2 : 4;
+constexpr bool kAgSimpleRingNoExitWait = (PACE_AG_SRING_NO_EXIT_WAIT != 0);
 
 struct alignas(32) ag_sr_u32x8 {
     uint32_t d0, d1, d2, d3, d4, d5, d6, d7;
@@ -38,12 +50,20 @@ struct alignas(32) ag_sr_u32x8 {
 
 template <int kWorkers>
 __device__ __forceinline__ void ag_sr_worker_barrier() {
-    asm volatile("bar.sync 1, %0;" :: "r"(kWorkers) : "memory");
+    asm volatile("bar.sync 1, %0;" :: "n"(kWorkers) : "memory");
 }
 
 template <int kTotalThreads>
 __device__ __forceinline__ void ag_sr_full_barrier() {
-    asm volatile("bar.sync 0, %0;" :: "r"(kTotalThreads) : "memory");
+    asm volatile("bar.sync 0, %0;" :: "n"(kTotalThreads) : "memory");
+}
+
+__device__ __forceinline__ void ag_sr_fence_release_sys() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.release.sys;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
 }
 
 template <bool kFromInput>
@@ -84,13 +104,18 @@ __device__ __forceinline__ uint8_t ag_sr_ld_u8_byte(const uint8_t* p) {
 }
 
 __device__ __forceinline__ void ag_sr_st_out_u4(uint4* p, const uint4& v) {
-    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+    if constexpr (kAgSimpleRingOutStore != 0) {
+        asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    } else {
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    }
 }
 
 __device__ __forceinline__ void ag_sr_st_peer_u4(uint4* p, const uint4& v) {
     asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
 __device__ __forceinline__ uint4 ag_sr_fp32x8_to_bf16x8(const uint4& lo, const uint4& hi) {
@@ -165,12 +190,19 @@ __device__ __forceinline__ ag_sr_u32x8 ag_sr_load_comm_u8(const ag_sr_u32x8* bas
 }
 
 __device__ __forceinline__ void ag_sr_st_out_u8(ag_sr_u32x8* p, const ag_sr_u32x8& v) {
-    asm volatile(
-        "st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
-        :: "l"(p),
-           "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
-           "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7)
-        : "memory");
+    if constexpr (kAgSimpleRingOutStore != 0) {
+        asm volatile(
+            "st.global.L1::no_allocate.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+            :: "l"(p),
+               "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
+               "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
+    } else {
+        asm volatile(
+            "st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+            :: "l"(p),
+               "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
+               "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
+    }
 }
 
 __device__ __forceinline__ void ag_sr_st_peer_u8(ag_sr_u32x8* p, const ag_sr_u32x8& v) {
@@ -178,8 +210,7 @@ __device__ __forceinline__ void ag_sr_st_peer_u8(ag_sr_u32x8* p, const ag_sr_u32
         "st.global.L1::no_allocate.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
         :: "l"(p),
            "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
-           "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7)
-        : "memory");
+           "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
 }
 #endif
 
@@ -296,7 +327,7 @@ __device__ __forceinline__ void ag_sr_copy_1dst(
     uint8_t* dst,
     size_t nbytes,
     size_t tid) {
-    constexpr int kUnroll = 4;
+    constexpr int kUnroll = kAgSimpleRingUnroll;
     constexpr size_t kWarp = 32;
     constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
     constexpr size_t kGroupChunk = (static_cast<size_t>(kThreads) / kWarp) * kWarpChunk;
@@ -390,7 +421,7 @@ __device__ __forceinline__ void ag_sr_copy_2dst(
     uint8_t* dst_out,
     size_t nbytes,
     size_t tid) {
-    constexpr int kUnroll = 4;
+    constexpr int kUnroll = kAgSimpleRingUnroll;
     constexpr size_t kWarp = 32;
     constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
     constexpr size_t kGroupChunk = (static_cast<size_t>(kThreads) / kWarp) * kWarpChunk;
@@ -412,6 +443,9 @@ __device__ __forceinline__ void ag_sr_copy_2dst(
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             ag_sr_st_peer_u8(p8 + base + static_cast<size_t>(u) * kWarp, v[u]);
+        }
+        #pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
             ag_sr_st_out_u8(o8 + base + static_cast<size_t>(u) * kWarp, v[u]);
         }
     }
@@ -430,6 +464,12 @@ __device__ __forceinline__ void ag_sr_copy_2dst(
             const size_t idx = tail_base + static_cast<size_t>(u) * static_cast<size_t>(kThreads);
             if (idx < n_v8) {
                 ag_sr_st_peer_u8(p8 + idx, tv[u]);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const size_t idx = tail_base + static_cast<size_t>(u) * static_cast<size_t>(kThreads);
+            if (idx < n_v8) {
                 ag_sr_st_out_u8(o8 + idx, tv[u]);
             }
         }
@@ -450,6 +490,9 @@ __device__ __forceinline__ void ag_sr_copy_2dst(
         #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             ag_sr_st_peer_u4(p4 + base + static_cast<size_t>(u) * kWarp, v[u]);
+        }
+        #pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
             ag_sr_st_out_u4(o4 + base + static_cast<size_t>(u) * kWarp, v[u]);
         }
     }
@@ -527,15 +570,18 @@ void pace_ag_simple_ring_kernel(
 
     Layout buf(gin_buffer, sm_id);
     uint64_t* my_sig_blk = ag_simple_ring_sig_block_local(signal_buffer, sm_id);
-    uint64_t* my_head = my_sig_blk + 0;       // offset 0  (sector 0): written by prev_rank
-    uint64_t* my_tail = my_sig_blk + 8;       // offset 64 (sector 1): written by next_rank
-    uint64_t* my_step_ptr = my_sig_blk + 15;  // offset 120: persisted local monotonic step
+    uint64_t* my_head = my_sig_blk + 0;        // offset 0   (sector 0): written by prev_rank
+    uint64_t* my_tail = my_sig_blk + 8;        // offset 64  (sector 2): written by next_rank
+    uint64_t* my_stride_ptr = my_sig_blk + 14; // offset 112 (sector 3): persisted layout tag
+    uint64_t* my_step_ptr = my_sig_blk + 15;   // offset 120 (sector 3): persisted local monotonic step
     uint64_t* next_head = reinterpret_cast<uint64_t*>(
         next_gin_base + static_cast<size_t>(reinterpret_cast<uint8_t*>(my_head) - buf.gin_base));
     uint64_t* prev_tail = reinterpret_cast<uint64_t*>(
         prev_gin_base + static_cast<size_t>(reinterpret_cast<uint8_t*>(my_tail) - buf.gin_base));
 
-    const uint64_t base_step = *my_step_ptr;
+    constexpr uint64_t kLayoutTag =
+        (static_cast<uint64_t>(kAgSimpleRingSliceBytes) << 4u) | static_cast<uint64_t>(kSlots);
+    const uint64_t base_step = ld_acquire_sys_global(my_step_ptr);
     uint64_t tx_step = base_step;
     uint64_t rx_step = base_step;
 
@@ -558,7 +604,7 @@ void pace_ag_simple_ring_kernel(
                     ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                     ++tx_step;
                     if (post_lane == 0u) {
-                        fence_acq_rel_sys();
+                        ag_sr_fence_release_sys();
                         st_relaxed_sys_global(next_head, tx_step);
                     }
                 }
@@ -569,11 +615,10 @@ void pace_ag_simple_ring_kernel(
                         ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                         ++rx_step;
                         ++tx_step;
-                        if (post_lane == 1u) {
-                            st_release_sys_global(prev_tail, rx_step);
-                        } else if (post_lane == 0u) {
-                            fence_acq_rel_sys();
+                        if (post_lane == 0u) {
+                            ag_sr_fence_release_sys();
                             st_relaxed_sys_global(next_head, tx_step);
+                            st_relaxed_sys_global(prev_tail, rx_step);
                         }
                     }
                 }
@@ -582,7 +627,7 @@ void pace_ag_simple_ring_kernel(
                 for (int s = 0; s < n_slices; ++s) {
                     ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                     ++rx_step;
-                    if (post_lane == 1u) {
+                    if (post_lane == 0u) {
                         st_release_sys_global(prev_tail, rx_step);
                     }
                 }
@@ -602,8 +647,15 @@ void pace_ag_simple_ring_kernel(
     uint8_t* out_my_base = out_base + static_cast<uint64_t>(local_rank) * rank_bytes;
     const bool in_place = (kAgSimpleRingImap == kAgImapNone) && (in_base == out_my_base);
 
+    const uint64_t prev_stride = ld_acquire_sys_global(my_stride_ptr);
     uint64_t cached_head = base_step;
-    uint64_t cached_tail = base_step;
+    uint64_t cached_tail = 0ull;
+    if (prev_stride != 0ull && prev_stride != kLayoutTag && base_step > 0ull) {
+        if (tid == 1u) {
+            cached_tail = ag_sr_wait_sig_ge(my_tail, base_step, "sr_stride",
+                                            rank, sm_id, cuda_device_id);
+        }
+    }
 
     for (uint64_t chunk_off = 0ull; chunk_off < sm_bytes; chunk_off += kChunkBytes) {
         const uint64_t chunk_len = ag_min<uint64_t>(kChunkBytes, sm_bytes - chunk_off);
@@ -616,7 +668,8 @@ void pace_ag_simple_ring_kernel(
             const size_t slice_len = static_cast<size_t>(
                 ag_min<uint64_t>(static_cast<uint64_t>(kAgSimpleRingSliceBytes), sm_bytes - slice_off));
 
-            if (tid == 1u && tx_step >= cached_tail + static_cast<uint64_t>(kSlots)) {
+            if (tid == 1u && tx_step >= static_cast<uint64_t>(kSlots) &&
+                cached_tail + static_cast<uint64_t>(kSlots) <= tx_step) {
                 const uint64_t need_tail = tx_step + 1ull - static_cast<uint64_t>(kSlots);
                 cached_tail = ag_sr_wait_sig_ge(my_tail, need_tail, "sr_tail0",
                                                 rank, sm_id, cuda_device_id);
@@ -642,7 +695,7 @@ void pace_ag_simple_ring_kernel(
             ++tx_step;
             if constexpr (!kAgSimpleRingPostWarp) {
                 if (tid == 0u) {
-                    fence_acq_rel_sys();
+                    ag_sr_fence_release_sys();
                     st_relaxed_sys_global(next_head, tx_step);
                 }
             }
@@ -661,7 +714,8 @@ void pace_ag_simple_ring_kernel(
                 if (tid == 0u && cached_head < rx_step + 1ull) {
                     cached_head = ag_sr_wait_sig_ge(my_head, rx_step + 1ull, "sr_head",
                                                     rank, sm_id, cuda_device_id);
-                } else if (tid == 1u && tx_step >= cached_tail + static_cast<uint64_t>(kSlots)) {
+                } else if (tid == 1u && tx_step >= static_cast<uint64_t>(kSlots) &&
+                           cached_tail + static_cast<uint64_t>(kSlots) <= tx_step) {
                     const uint64_t need_tail = tx_step + 1ull - static_cast<uint64_t>(kSlots);
                     cached_tail = ag_sr_wait_sig_ge(my_tail, need_tail, "sr_tail",
                                                     rank, sm_id, cuda_device_id);
@@ -681,11 +735,10 @@ void pace_ag_simple_ring_kernel(
                 ++rx_step;
                 ++tx_step;
                 if constexpr (!kAgSimpleRingPostWarp) {
-                    if (tid == 1u) {
-                        st_release_sys_global(prev_tail, rx_step);
-                    } else if (tid == 0u) {
-                        fence_acq_rel_sys();
+                    if (tid == 0u) {
+                        ag_sr_fence_release_sys();
                         st_relaxed_sys_global(next_head, tx_step);
+                        st_relaxed_sys_global(prev_tail, rx_step);
                     }
                 }
             }
@@ -718,7 +771,7 @@ void pace_ag_simple_ring_kernel(
                 ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                 ++rx_step;
                 if constexpr (!kAgSimpleRingPostWarp) {
-                    if (tid == 1u) {
+                    if (tid == 0u) {
                         st_release_sys_global(prev_tail, rx_step);
                     }
                 }
@@ -726,12 +779,15 @@ void pace_ag_simple_ring_kernel(
         }
     }
 
+    ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
     if (tid == 1u) {
-        if (cached_tail < tx_step) {
-            cached_tail = ag_sr_wait_sig_ge(my_tail, tx_step, "sr_final_tail",
-                                            rank, sm_id, cuda_device_id);
+        if constexpr (!kAgSimpleRingNoExitWait) {
+            if (cached_tail < tx_step) {
+                cached_tail = ag_sr_wait_sig_ge(my_tail, tx_step, "sr_final_tail",
+                                                rank, sm_id, cuda_device_id);
+            }
         }
         st_na_global(my_step_ptr, tx_step);
+        st_na_global(my_stride_ptr, kLayoutTag);
     }
-    ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
 }

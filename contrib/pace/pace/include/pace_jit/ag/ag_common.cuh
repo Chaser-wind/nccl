@@ -196,6 +196,7 @@ constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
 constexpr size_t kAgSimpleRingSigOffset = 1280ull * 1024ull;
 constexpr size_t kAgSimpleRingSigPerSmBytes = 128ull;
+constexpr size_t kAgSringDrainBarOffset = 1472ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgThrBidirSigOffset = 1664ull * 1024ull;
@@ -208,7 +209,8 @@ constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
 static_assert(kAgRingGstartOffset < kAgSimpleRingSigOffset
-              && kAgSimpleRingSigOffset < kAgDualRingSigOffset
+              && kAgSimpleRingSigOffset < kAgSringDrainBarOffset
+              && kAgSringDrainBarOffset < kAgDualRingSigOffset
               && kAgDualRingSigOffset < kAgThrBidirSigOffset
               && kAgThrBidirSigOffset < kAgThrDirectSigOffset
               && kAgThrDirectSigOffset < 2ull * 1024ull * 1024ull,

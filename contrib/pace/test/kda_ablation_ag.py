@@ -25,6 +25,12 @@ ALL_KDA_ENV_KEYS = [
     "PACE_AG_SIMPLE_RING_BIDIR",
     "PACE_AG_SIMPLE_RING_THREADS",
     "PACE_AG_SIMPLE_RING_POST_WARP",
+    "PACE_AG_SIMPLE_RING_OUT_STORE",
+    "PACE_AG_SIMPLE_RING_UNROLL",
+    "PACE_AG_SIMPLE_RING_NO_EXIT_WAIT",
+    "PACE_AG_SRING_OUT_STORE",
+    "PACE_AG_SRING_UNROLL",
+    "PACE_AG_SRING_NO_EXIT_WAIT",
     "PACE_AG_MULTIMEM",
     "PACE_AG_INTERNAL_MM_AUTO_ON",
     "PACE_AG_NLR4_MM_AUTO",
@@ -250,6 +256,36 @@ def verify_correctness(
             f"[{tag}] rank={rank} consecutive call rep={rep} ({total_bytes}B) mismatch"
         )
 
+    # 5. True back-to-back mixed-size calls on the SAME AGComm with NO host sync
+    #    between launches (256M -> 64M -> 16M -> 256M) to verify race-free transitions
+    #    between Simple-Ring (>128M) and NVLS / Dual-Ring TMA (<=128M).
+    mixed_sizes = (
+        256 * 1024 * 1024,
+        64 * 1024 * 1024,
+        16 * 1024 * 1024,
+        256 * 1024 * 1024,
+    )
+    mixed_cases = []
+    for total_bytes in mixed_sizes:
+        shard_elems = (total_bytes // world_size) // 2
+        inp = torch.randn(shard_elems, dtype=torch.bfloat16, device=device)
+        ref = torch.empty(shard_elems * world_size, dtype=torch.bfloat16, device=device)
+        dist.all_gather_into_tensor(ref, inp, group=group)
+        out = torch.zeros_like(ref)
+        mixed_cases.append((total_bytes, inp, out, ref))
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+
+    mixed_results = []
+    for total_bytes, inp, out, _ in mixed_cases:
+        res, _ = comm.all_gather(inp, out=out)
+        mixed_results.append((total_bytes, res))
+    torch.cuda.synchronize()
+    for rep, ((total_bytes, res), (_, _, _, ref)) in enumerate(zip(mixed_results, mixed_cases)):
+        assert torch.equal(res, ref), (
+            f"[{tag}] rank={rank} back-to-back mixed call rep={rep} ({total_bytes}B) mismatch"
+        )
+
     dist.barrier(group=group)
 
 
@@ -283,8 +319,8 @@ def bench_algbw(
 def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
     if topo == "nvl16":
         return [
-            ("W8_auto", {}),
-            ("W8_nvls_128m_minpoll", {
+            ("W9_auto", {}),
+            ("W9_nvls_minpoll0_96k", {
                 "PACE_AG_SIMPLE_RING": "0",
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_PER_SM_MB": "4",
@@ -298,99 +334,132 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_PROD_OUT": "1",
                 "PACE_AG_MM_L2_HOT": "1",
                 "PACE_AG_MM_NO_BARRIER": "0",
-                "PACE_AG_MM_MIN_POLL": "1",
+                "PACE_AG_MM_MIN_POLL": "0",
             }),
-            ("W8_sring_128k_spc2_pw1", {
+            ("W9_sring_256k_spc2_out1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+            }),
+            ("W9_sring_256k_spc2_out0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "0",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+            }),
+            ("W9_sring_128k_spc4_out1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "4",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
             }),
-            ("W8_sring_256k_spc2_pw1", {
+            ("W9_sring_256k_spc2_u2", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "2",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
             }),
-            ("W8_sring_512k_spc1_pw1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-            }),
-            ("W8_sring_256k_bidir_pw1", {
+            ("W9_sring_256k_spc2_exw0", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
             }),
-            ("W8_sring_256k_640t_pw1", {
+            ("W9_sring_256k_640t", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "640",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
             }),
         ]
     if topo == "nvl4":
         return [
-            ("W8_auto", {}),
-            ("W8_sring_256k_spc2_pw1", {
+            ("W9_auto", {}),
+            ("W9_sring_512k_spc2_out1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+            }),
+            ("W9_sring_512k_spc2_out0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "0",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+            }),
+            ("W9_sring_256k_spc2_out1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
             }),
-            ("W8_sring_512k_spc1_pw1", {
+            ("W9_sring_512k_spc2_exw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+            }),
+            ("W9_sring_512k_spc1_out1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-            }),
-            ("W8_sring_512k_spc2_pw1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-            }),
-            ("W8_sring_256k_bidir_pw1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-            }),
-            ("W8_sring_128k_spc2_pw1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-            }),
-            ("W8_sring_256k_pw0", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "0",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
             }),
         ]
     if topo == "rdma2x4":
@@ -402,22 +471,12 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_RDMA_GIN_OPT": "0",
                 "PACE_AG_RDMA_16M_SMS": "0",
             }),
-            ("W3_auto_direct32", {}),
-            ("W3_rdma_direct64", {
+            ("W9_auto", {}),
+            ("W9_rdma_direct64", {
                 "PACE_AG_RDMA_DIRECT_MAX_MB": "64",
                 "PACE_AG_RDMA_GIN_OPT": "2",
             }),
-            ("W3_rdma_direct_8sm", {
-                "PACE_AG_RDMA_DIRECT_MAX_MB": "32",
-                "PACE_AG_RDMA_DIRECT_SMS": "8",
-                "PACE_AG_RDMA_GIN_OPT": "2",
-            }),
-            ("W3_rdma_direct_16sm", {
-                "PACE_AG_RDMA_DIRECT_MAX_MB": "32",
-                "PACE_AG_RDMA_DIRECT_SMS": "16",
-                "PACE_AG_RDMA_GIN_OPT": "2",
-            }),
-            ("W3_rdma_ring_only", {
+            ("W9_rdma_ring_only", {
                 "PACE_AG_RDMA_DIRECT_MAX_MB": "0",
                 "PACE_AG_RDMA_WG": "1",
                 "PACE_AG_RDMA_MIN_SUB_KB": "64",
@@ -437,11 +496,11 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_RING_L2_HOT": "0",
                 "PACE_AG_RDMA_GIN_OPT": "0",
             }),
-            ("W3_auto_hybrid128", {}),
-            ("W3_hybrid64", {
+            ("W9_auto", {}),
+            ("W9_hybrid64", {
                 "PACE_AG_IB_HYBRID_MB": "64",
             }),
-            ("W3_direct_l2_128k_gin2", {
+            ("W9_direct_l2_128k_gin2", {
                 "PACE_AG_MULTIMEM": "0",
                 "PACE_AG_IB_HYBRID_MB": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "1",
@@ -449,10 +508,6 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_DIRECT_SUBSLOT": "0",
                 "PACE_AG_DIRECT_OPT": "1",
                 "PACE_AG_RING_L2_HOT": "1",
-                "PACE_AG_RDMA_GIN_OPT": "2",
-            }),
-            ("W3_nvls_all", {
-                "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_RDMA_GIN_OPT": "2",
             }),
         ]

@@ -94,6 +94,12 @@
 #ifndef PACE_SG_TMA3D_V8_SELF
 #define PACE_SG_TMA3D_V8_SELF 0
 #endif
+#ifndef PACE_SG_TMA3D_V8_SELF_DELAY
+#define PACE_SG_TMA3D_V8_SELF_DELAY 0
+#endif
+#ifndef PACE_SG_TMA3D_GIN_SKIP_CREDIT
+#define PACE_SG_TMA3D_GIN_SKIP_CREDIT 0
+#endif
 #ifndef PACE_SG_TMA3D_IB_V8_LOCAL
 #define PACE_SG_TMA3D_IB_V8_LOCAL 0
 #endif
@@ -119,6 +125,8 @@ constexpr int kChunkBytes = PACE_SG_TMA3D_CHUNK_BYTES;
 constexpr bool kPipeSig = (PACE_SG_TMA3D_PIPE_SIG != 0);
 constexpr int kGinOpt = PACE_SG_TMA3D_GIN_OPT;
 constexpr bool kGinSplitCtx = (PACE_SG_TMA3D_GIN_SPLIT_CTX != 0) && (kNumNodes > 1);
+constexpr bool kGinSkipCredit = (PACE_SG_TMA3D_GIN_SKIP_CREDIT != 0) && (kGinOpt != 0);
+constexpr uint32_t kGinOptFlags = kGinSkipCredit ? ncclGinOptFlagsMaySkipCreditCheck : ncclGinOptFlagsDefault;
 constexpr int kDeferSelf = PACE_SG_TMA3D_DEFER_SELF;
 constexpr size_t kRdmaSubSlotBytes = static_cast<size_t>(PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES);
 constexpr size_t kRdmaLeadBytes = static_cast<size_t>(PACE_SG_TMA3D_RDMA_LEAD_BYTES);
@@ -146,6 +154,8 @@ constexpr bool kIbV8Local =
     (PACE_SG_TMA3D_IB_V8_LOCAL != 0) && kMultiNodeHier && !kTma2W && !kThreadRecv && !kRdmaPeerShard;
 constexpr bool kV8Self =
     (PACE_SG_TMA3D_V8_SELF != 0) && !kIbV8Local && !kThreadRecv && !(kNumNodes == 1 && kNlr == 1) && !kRdmaPeerShard;
+constexpr bool kV8SelfDelay =
+    (PACE_SG_TMA3D_V8_SELF_DELAY != 0) && kV8Self && (kNumNodes > 1) && (kNlr == 1);
 constexpr bool kSelfWarp =
     (PACE_SG_TMA3D_SELF_WARP != 0) && !kIbV8Local && !kV8Self && !kThreadRecv && !(kNumNodes == 1 && kNlr == 1) && !kRdmaPeerShard;
 constexpr bool kExternalSelf = kSelfWarp || kV8Self || kIbV8Local;
@@ -301,6 +311,19 @@ __device__ __forceinline__ void gin_unlock_opt(int* lock_ptr) {
         pace_sg::sg_gin_unlock(lock_ptr);
     } else {
         (void)lock_ptr;
+    }
+}
+
+template <typename GinT, typename SigOp>
+__device__ __forceinline__ void sg_gin_signal_opt(
+    GinT& gin, const ncclTeam& world, int peer, SigOp sig_op) {
+    if constexpr (kGinSkipCredit) {
+        gin.signal(world, peer, sig_op,
+                   ncclCoopThread{}, ncclGin_None{},
+                   cuda::thread_scope_system, cuda::thread_scope_device,
+                   ncclGinOptFlagsMaySkipCreditCheck);
+    } else {
+        gin.signal(world, peer, sig_op);
     }
 }
 
@@ -846,6 +869,14 @@ pace_sg_tma_3d_kernel(
     if (kV8Self && warp_id >= kV8SelfBaseWarp) {
         if constexpr (kV8Self) {
             const int self_tid = static_cast<int>(threadIdx.x) - kBaseThreads;
+            if constexpr (kV8SelfDelay) {
+                if (seg_batch > 0 && lane_id == 0) {
+                    while (*reinterpret_cast<volatile int*>(&s_rdma_started) == 0) {
+                        __nanosleep(32);
+                    }
+                }
+                __syncwarp();
+            }
             const size_t total_sh = S_chunk * H_chunk;
             size_t sh_start = 0, sh_end = 0;
             get_work_range(total_sh, static_cast<int>(num_sms), static_cast<int>(sm_id), sh_start, sh_end);
@@ -1977,12 +2008,17 @@ pace_sg_tma_3d_kernel(
                                            gin_win, shard_send_off(gslot_v),
                                            nbytes, ncclGin_SignalInc{sig_ready_w},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                           cuda::thread_scope_system, cuda::thread_scope_device,
-                                           ncclGinOptFlagsDefault);
+                                           cuda::thread_scope_system, cuda::thread_scope_system,
+                                           kGinOptFlags);
                             } else {
                                 gin_tx.put(world, peer_node, gin_win, shard_remote_recv_off(gslot_v),
                                            gin_win, shard_send_off(gslot_v),
                                            nbytes, ncclGin_SignalInc{sig_ready_w});
+                            }
+                            if constexpr (kGinSkipCredit) {
+                                if ((gslot_v & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                    gin_tx.flush(ncclCoopThread{});
+                                }
                             }
                             gin_unlock_opt(&s_gin_lock);
                         };
@@ -2140,8 +2176,8 @@ pace_sg_tma_3d_kernel(
                                         const uint32_t cnt = ack_pending + 1u;
                                         if (cnt >= eff_coalesce || (slot_idx + 1 == seg_batch)) {
                                             gin_lock_opt(&s_gin_lock);
-                                            gin_rx.signal(world, peer_node,
-                                                          ncclGin_SignalAdd{sig_picked_w, static_cast<uint64_t>(cnt)});
+                                            sg_gin_signal_opt(gin_rx, world, peer_node,
+                                                              ncclGin_SignalAdd{sig_picked_w, static_cast<uint64_t>(cnt)});
                                             gin_unlock_opt(&s_gin_lock);
                                             ack_pending = 0u;
                                         } else {
@@ -2149,8 +2185,14 @@ pace_sg_tma_3d_kernel(
                                         }
                                     } else {
                                         gin_lock_opt(&s_gin_lock);
-                                        gin_rx.signal(world, peer_node, ncclGin_SignalInc{sig_picked_w});
+                                        sg_gin_signal_opt(gin_rx, world, peer_node, ncclGin_SignalInc{sig_picked_w});
                                         gin_unlock_opt(&s_gin_lock);
+                                    }
+                                    if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                                        const size_t gslot_rx = gstart_id + static_cast<size_t>(slot_idx);
+                                        if ((gslot_rx & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                            gin_rx.flush(ncclCoopThread{});
+                                        }
                                     }
                                 }
                                 const void* smem_slot = recv_smem + static_cast<size_t>(stage) * kChunkBytes;
@@ -2240,6 +2282,8 @@ pace_sg_tma_3d_kernel(
                         uint32_t send_iter = 0;
                         int slot0_puts_issued = 0;
                         (void)slot0_puts_issued;
+                        uint32_t tx_flush_cnt_2w = 0u;
+                        (void)tx_flush_cnt_2w;
                         auto issue_rdma_put_2w = [&](int target_node, size_t gslot_v, size_t nbytes) {
                             gin_lock_pipe(lock_w);
                             if constexpr (kGinOpt != 0) {
@@ -2247,15 +2291,23 @@ pace_sg_tma_3d_kernel(
                                           gin_win, rdma_send_offset(target_node, gslot_v),
                                           nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()},
                                           ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                          cuda::thread_scope_system, cuda::thread_scope_device,
-                                          ncclGinOptFlagsDefault);
+                                          cuda::thread_scope_system, cuda::thread_scope_system,
+                                          kGinOptFlags);
                             } else {
                                 gin_w.put(world, target_node, gin_win, rdma_recv_offset(node_id, gslot_v),
                                           gin_win, rdma_send_offset(target_node, gslot_v),
                                           nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
                             }
+                            if constexpr (kGinSkipCredit) {
+                                if ((gslot_v & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                    if (++tx_flush_cnt_2w == static_cast<uint32_t>(my_nodes)) {
+                                        gin_w.flush(ncclCoopThread{});
+                                        tx_flush_cnt_2w = 0u;
+                                    }
+                                }
+                            }
                             gin_unlock_pipe(lock_w);
-                            if constexpr (!kExternalSelf && kDeferSelf == 1) {
+                            if constexpr ((!kExternalSelf && kDeferSelf == 1) || kV8SelfDelay) {
                                 if (w == 0 && slot0_puts_issued < my_nodes) {
                                     ++slot0_puts_issued;
                                     if (slot0_puts_issued == my_nodes) {
@@ -2541,8 +2593,8 @@ pace_sg_tma_3d_kernel(
                                             const uint32_t cnt = recv_ack_pending[src_node] + 1u;
                                             if (cnt >= eff_coalesce || (slot_idx + 1 == seg_batch)) {
                                                 gin_lock_pipe(lock_w);
-                                                gin_w.signal(world, src_node,
-                                                             ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                                sg_gin_signal_opt(gin_w, world, src_node,
+                                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                                 gin_unlock_pipe(lock_w);
                                                 recv_ack_pending[src_node] = 0u;
                                             } else {
@@ -2550,7 +2602,7 @@ pace_sg_tma_3d_kernel(
                                             }
                                         } else {
                                             gin_lock_pipe(lock_w);
-                                            gin_w.signal(world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                            sg_gin_signal_opt(gin_w, world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                             gin_unlock_pipe(lock_w);
                                         }
                                     }
@@ -2630,6 +2682,8 @@ pace_sg_tma_3d_kernel(
                     (void)tx_q_head;
                     int slot0_puts_issued = 0;
                     (void)slot0_puts_issued;
+                    uint32_t tx_flush_cnt_1w = 0u;
+                    (void)tx_flush_cnt_1w;
                     auto issue_rdma_put = [&](int target_node, size_t gslot_v, size_t nbytes) {
                         if constexpr (kGinPostWarp) {
                             pace_sg::sg_gin_tx_push(
@@ -2641,16 +2695,24 @@ pace_sg_tma_3d_kernel(
                                            gin_win, rdma_send_offset(target_node, gslot_v),
                                            nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                           cuda::thread_scope_system, cuda::thread_scope_device,
-                                           ncclGinOptFlagsDefault);
+                                           cuda::thread_scope_system, cuda::thread_scope_system,
+                                           kGinOptFlags);
                             } else {
                                 gin_tx.put(world, target_node, gin_win, rdma_recv_offset(node_id, gslot_v),
                                            gin_win, rdma_send_offset(target_node, gslot_v),
                                            nbytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
                             }
+                            if constexpr (kGinSkipCredit) {
+                                if ((gslot_v & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                    if (++tx_flush_cnt_1w == static_cast<uint32_t>(kRemNodes)) {
+                                        gin_tx.flush(ncclCoopThread{});
+                                        tx_flush_cnt_1w = 0u;
+                                    }
+                                }
+                            }
                             gin_unlock_opt(&s_gin_lock);
                         }
-                        if constexpr (!kExternalSelf && kDeferSelf == 1) {
+                        if constexpr ((!kExternalSelf && kDeferSelf == 1) || kV8SelfDelay) {
                             if (slot0_puts_issued < kNumNodes - 1) {
                                 ++slot0_puts_issued;
                                 if (slot0_puts_issued == kNumNodes - 1) {
@@ -2937,8 +2999,8 @@ pace_sg_tma_3d_kernel(
                                                 pace_sg::sg_gin_rx_push(gin_rx_q, rx_q_head, src_node, cnt);
                                             } else {
                                                 gin_lock_opt(&s_gin_lock);
-                                                gin_rx.signal(world, src_node,
-                                                              ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                                sg_gin_signal_opt(gin_rx, world, src_node,
+                                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                                 gin_unlock_opt(&s_gin_lock);
                                             }
                                             recv_ack_pending[src_node] = 0u;
@@ -2950,7 +3012,7 @@ pace_sg_tma_3d_kernel(
                                             pace_sg::sg_gin_rx_push(gin_rx_q, rx_q_head, src_node, 1u);
                                         } else {
                                             gin_lock_opt(&s_gin_lock);
-                                            gin_rx.signal(world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                            sg_gin_signal_opt(gin_rx, world, src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                             gin_unlock_opt(&s_gin_lock);
                                         }
                                     }
@@ -2982,6 +3044,12 @@ pace_sg_tma_3d_kernel(
                             emit_self_store_tiles(recv_meta, recv_smem, out_tmap, out_ptr, rank, t0, nt,
                                                   num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_row_bytes, recv_iter);
                         }
+                        if constexpr (!kGinPostWarp && kGinSkipCredit && kGinSplitCtx) {
+                            const size_t gslot_rx = gstart_id + static_cast<size_t>(slot_idx);
+                            if ((gslot_rx & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                gin_rx.flush(ncclCoopThread{});
+                            }
+                        }
                     }
                     if constexpr (kGinPostWarp) {
                         pace_sg::sg_gin_rx_push(gin_rx_q, rx_q_head, -1, 0u);
@@ -2992,22 +3060,32 @@ pace_sg_tma_3d_kernel(
                 if constexpr (kGinPostWarp) {
                     if (lane_id == 0) {
                         uint32_t tx_q_tail = 0;
+                        uint32_t tx_flush_cnt = 0u;
+                        (void)tx_flush_cnt;
                         while (true) {
                             const pace_sg::SgGinTxTask task = pace_sg::sg_gin_tx_pop(gin_tx_q, tx_q_tail);
                             if (task.dst_node < 0) break;
-                            fence_acq_rel_sys();
+                            fence_release_sys();
                             gin_lock_opt(&s_gin_lock);
                             if constexpr (kGinOpt != 0) {
                                 gin_tx.put(world, task.dst_node, gin_win, rdma_recv_offset(node_id, task.gslot),
                                            gin_win, rdma_send_offset(task.dst_node, task.gslot),
                                            static_cast<size_t>(task.nbytes), ncclGin_SignalInc{rdma_ready_sig_w_index()},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                           cuda::thread_scope_system, cuda::thread_scope_device,
-                                           ncclGinOptFlagsDefault);
+                                           cuda::thread_scope_system, cuda::thread_scope_system,
+                                           kGinOptFlags);
                             } else {
                                 gin_tx.put(world, task.dst_node, gin_win, rdma_recv_offset(node_id, task.gslot),
                                            gin_win, rdma_send_offset(task.dst_node, task.gslot),
                                            static_cast<size_t>(task.nbytes), ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                            }
+                            if constexpr (kGinSkipCredit) {
+                                if ((task.gslot & static_cast<uint64_t>(255)) == static_cast<uint64_t>(255)) {
+                                    if (++tx_flush_cnt == static_cast<uint32_t>(kRemNodes)) {
+                                        gin_tx.flush(ncclCoopThread{});
+                                        tx_flush_cnt = 0u;
+                                    }
+                                }
                             }
                             gin_unlock_opt(&s_gin_lock);
                         }
@@ -3034,17 +3112,30 @@ pace_sg_tma_3d_kernel(
                 if constexpr (kGinPostWarp) {
                     if (lane_id == 0) {
                         uint32_t rx_q_tail = 0;
+                        uint32_t rx_ops = 0u;
+                        (void)rx_ops;
                         while (true) {
                             const pace_sg::SgGinRxTask task = pace_sg::sg_gin_rx_pop(gin_rx_q, rx_q_tail);
                             if (task.src_node < 0) break;
                             gin_lock_opt(&s_gin_lock);
                             if (task.cnt == 1u) {
-                                gin_rx.signal(world, task.src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                sg_gin_signal_opt(gin_rx, world, task.src_node, ncclGin_SignalInc{rdma_picked_sig_w_index()});
                             } else {
-                                gin_rx.signal(world, task.src_node,
-                                              ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(task.cnt)});
+                                sg_gin_signal_opt(gin_rx, world, task.src_node,
+                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(task.cnt)});
+                            }
+                            if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                                if (++rx_ops >= 256u * static_cast<uint32_t>(kRemNodes)) {
+                                    gin_rx.flush(ncclCoopThread{});
+                                    rx_ops = 0u;
+                                }
                             }
                             gin_unlock_opt(&s_gin_lock);
+                        }
+                        if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                            if (seg_batch > 0 && (((gstart_id + static_cast<size_t>(seg_batch)) >> 8) != (gstart_id >> 8))) {
+                                gin_rx.flush(ncclCoopThread{});
+                            }
                         }
                     }
                 }
@@ -3675,8 +3766,8 @@ pace_sg_tma_3d_kernel(
                                         const uint32_t cnt = recv_ack_pending[src_node] + 1u;
                                         if (cnt >= eff_coalesce || (slot_idx + 1 == seg_batch)) {
                                             gin_lock_opt(&s_gin_lock);
-                                            gin_rx.signal(world, src_node * kNlr + local_rank,
-                                                          ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                            sg_gin_signal_opt(gin_rx, world, src_node * kNlr + local_rank,
+                                                              ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                             gin_unlock_opt(&s_gin_lock);
                                             recv_ack_pending[src_node] = 0u;
                                         } else {
@@ -3684,8 +3775,8 @@ pace_sg_tma_3d_kernel(
                                         }
                                     } else {
                                         gin_lock_opt(&s_gin_lock);
-                                        gin_rx.signal(world, src_node * kNlr + local_rank,
-                                                      ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                        sg_gin_signal_opt(gin_rx, world, src_node * kNlr + local_rank,
+                                                          ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                         gin_unlock_opt(&s_gin_lock);
                                     }
                                 }
@@ -3710,6 +3801,12 @@ pace_sg_tma_3d_kernel(
                                     mbarrier_arrive(&rmeta.empty[done_stage]);
                                 }
                                 ++recv_iter;
+                            }
+                        }
+                        if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                            const size_t gslot_rx = gstart_id + static_cast<size_t>(slot_idx);
+                            if ((gslot_rx & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                gin_rx.flush(ncclCoopThread{});
                             }
                         }
                     }
@@ -4246,11 +4343,17 @@ pace_sg_tma_3d_kernel(
                                         gin_tx.put(world, target, gin_win, dst_base, gin_win, src_base,
                                                    batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()},
                                                    ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                                   cuda::thread_scope_system, cuda::thread_scope_device,
-                                                   is_last_ready ? ncclGinOptFlagsDefault : ncclGinOptFlagsAggregateRequests);
+                                                   cuda::thread_scope_system, cuda::thread_scope_system,
+                                                   is_last_ready ? kGinOptFlags : (kGinOptFlags | ncclGinOptFlagsAggregateRequests));
                                     } else {
                                         gin_tx.put(world, target, gin_win, dst_base, gin_win, src_base,
                                                    batch_bytes, ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                                    }
+                                }
+                                if constexpr (kGinSkipCredit) {
+                                    if (sent_cnt == kNumNodes - 1 &&
+                                        (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                        gin_tx.flush(ncclCoopThread{});
                                     }
                                 }
                                 gin_unlock_opt(&s_gin_lock);
@@ -4596,8 +4699,8 @@ pace_sg_tma_3d_kernel(
                                                 pace_sg::sg_gin_rx_push(gin_rx_q, rx_q_head, src_node, cnt);
                                             } else {
                                                 gin_lock_opt(&s_gin_lock);
-                                                gin_rx.signal(world, src_node * kNlr + local_rank,
-                                                              ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                                sg_gin_signal_opt(gin_rx, world, src_node * kNlr + local_rank,
+                                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                                 gin_unlock_opt(&s_gin_lock);
                                             }
                                             recv_ack_pending[src_node] = 0u;
@@ -4609,8 +4712,8 @@ pace_sg_tma_3d_kernel(
                                             pace_sg::sg_gin_rx_push(gin_rx_q, rx_q_head, src_node, 1u);
                                         } else {
                                             gin_lock_opt(&s_gin_lock);
-                                            gin_rx.signal(world, src_node * kNlr + local_rank,
-                                                          ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                            sg_gin_signal_opt(gin_rx, world, src_node * kNlr + local_rank,
+                                                              ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                             gin_unlock_opt(&s_gin_lock);
                                         }
                                     }
@@ -4657,6 +4760,11 @@ pace_sg_tma_3d_kernel(
                                               num_h_tiles, S_chunk, H_chunk, box_H, box_S, tile_row_bytes, recv_iter);
                     }
                 }
+                if constexpr (!kGinPostWarp && kGinSkipCredit && kGinSplitCtx) {
+                    if (lane_id == 0 && (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                        gin_rx.flush(ncclCoopThread{});
+                    }
+                }
             }
             if (lane_id == 0) {
                 if constexpr (kGinPostWarp) {
@@ -4668,23 +4776,33 @@ pace_sg_tma_3d_kernel(
             if constexpr (kGinPostWarp) {
                 if (lane_id == 0) {
                     uint32_t tx_q_tail = 0;
+                    uint32_t tx_flush_cnt = 0u;
+                    (void)tx_flush_cnt;
                     while (true) {
                         const pace_sg::SgGinTxTask task = pace_sg::sg_gin_tx_pop(gin_tx_q, tx_q_tail);
                         if (task.dst_node < 0) break;
                         const int target = task.dst_node * kNlr + local_rank;
                         const uint64_t dst_base = rdma_recv_offset(node_id, static_cast<size_t>(task.gslot));
                         const uint64_t src_base = rdma_send_offset(task.dst_node, static_cast<size_t>(task.gslot));
-                        fence_acq_rel_sys();
+                        fence_release_sys();
                         gin_lock_opt(&s_gin_lock);
                         if constexpr (kGinOpt != 0) {
                             gin_tx.put(world, target, gin_win, dst_base, gin_win, src_base,
                                        static_cast<size_t>(task.nbytes), ncclGin_SignalInc{rdma_ready_sig_w_index()},
                                        ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                       cuda::thread_scope_system, cuda::thread_scope_device,
-                                       ncclGinOptFlagsDefault);
+                                       cuda::thread_scope_system, cuda::thread_scope_system,
+                                       kGinOptFlags);
                         } else {
                             gin_tx.put(world, target, gin_win, dst_base, gin_win, src_base,
                                        static_cast<size_t>(task.nbytes), ncclGin_SignalInc{rdma_ready_sig_w_index()});
+                        }
+                        if constexpr (kGinSkipCredit) {
+                            if ((task.gslot & static_cast<uint64_t>(255)) == static_cast<uint64_t>(255)) {
+                                if (++tx_flush_cnt == static_cast<uint32_t>(kRemNodes)) {
+                                    gin_tx.flush(ncclCoopThread{});
+                                    tx_flush_cnt = 0u;
+                                }
+                            }
                         }
                         gin_unlock_opt(&s_gin_lock);
                     }
@@ -4701,18 +4819,31 @@ pace_sg_tma_3d_kernel(
             if constexpr (kGinPostWarp) {
                 if (lane_id == 0) {
                     uint32_t rx_q_tail = 0;
+                    uint32_t rx_ops = 0u;
+                    (void)rx_ops;
                     while (true) {
                         const pace_sg::SgGinRxTask task = pace_sg::sg_gin_rx_pop(gin_rx_q, rx_q_tail);
                         if (task.src_node < 0) break;
                         gin_lock_opt(&s_gin_lock);
                         if (task.cnt == 1u) {
-                            gin_rx.signal(world, task.src_node * kNlr + local_rank,
-                                          ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                            sg_gin_signal_opt(gin_rx, world, task.src_node * kNlr + local_rank,
+                                              ncclGin_SignalInc{rdma_picked_sig_w_index()});
                         } else {
-                            gin_rx.signal(world, task.src_node * kNlr + local_rank,
-                                          ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(task.cnt)});
+                            sg_gin_signal_opt(gin_rx, world, task.src_node * kNlr + local_rank,
+                                              ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(task.cnt)});
+                        }
+                        if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                            if (++rx_ops >= 256u * static_cast<uint32_t>(kRemNodes)) {
+                                gin_rx.flush(ncclCoopThread{});
+                                rx_ops = 0u;
+                            }
                         }
                         gin_unlock_opt(&s_gin_lock);
+                    }
+                    if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                        if (seg_batch > 0 && (((gstart_id + static_cast<size_t>(seg_batch)) >> 8) != (gstart_id >> 8))) {
+                            gin_rx.flush(ncclCoopThread{});
+                        }
                     }
                 }
             }

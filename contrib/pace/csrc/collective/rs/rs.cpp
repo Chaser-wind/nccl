@@ -1507,7 +1507,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             is_pure_rdma && (!rdma_direct) && (rdma_ring_thr_env != 0);
         const bool rdma_ring_dt_2wg =
             rdma_ring_thr && use_wg && (kRSRingWarpGroups >= 2) &&
-            (resolve_rs_int_env("PACE_RS_RDMA_DT_2WG", /*default_val=*/0, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_RDMA_DT_2WG", /*default_val=*/1, /*max_val=*/1) != 0);
         const int rdma_ring_dt_threads_req =
             (rdma_ring_thr && !rdma_ring_dt_2wg)
                 ? resolve_rs_int_env("PACE_RS_RDMA_RING_DT_THREADS", /*default_val=*/256, /*max_val=*/512)

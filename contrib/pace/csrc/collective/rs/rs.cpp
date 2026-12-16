@@ -376,7 +376,7 @@ bool resolve_rs_multimem(
             if (ib_auto == 2) {
                 const int ib_ring_mb =
                     resolve_rs_int_env("PACE_RS_IB_RING_THRESH_MB", /*default_val=*/128, /*max_val=*/4096);
-                if (ib_ring_mb > 0) {
+                if (ib_ring_mb > 0 && num_local_ranks <= 4) {
                     return total_in_bytes <= (static_cast<size_t>(ib_ring_mb) * 1024ULL * 1024ULL);
                 }
                 return true;

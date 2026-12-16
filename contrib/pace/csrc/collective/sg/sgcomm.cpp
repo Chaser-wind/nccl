@@ -172,21 +172,22 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 if (ib_u > 0) {
                     eff_unroll = ib_u;
                 } else if (ib_u < 0 && tma_opt != 0 && comm.topo.num_ranks <= 32) {
-                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 8);
-                    const int target_alloc_u = (ib_large_u > 0) ? std::max<int>(8, ib_large_u) : 8;
+                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 6);
+                    const int target_alloc_u = (ib_large_u > 0) ? std::max<int>(4, ib_large_u) : 6;
                     if (eff_unroll == 16 || eff_unroll == 32) {
                         eff_unroll = target_alloc_u;
                     }
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks == 1) {
-                // Pure RDMA (p2p_domain_size=1): default PACE_SG_RDMA_UNSPLIT=0 keeps eff_unroll=16
-                // (512 MiB comm buffer, 256 KiB per-SM slot supporting 32K/64K/128K/256K puts).
+                // Pure RDMA (p2p_domain_size=1): when PACE_SG_RDMA_UNSPLIT=0, size slot & ring to fit
+                // comfortably inside GB300 126 MiB L2 (u=4, R=4 -> 67 MiB; u=4, R=6 -> 100 MiB).
                 const int rdma_sms = parse_env_int("PACE_SG_RDMA_SMS", 0);
                 if (rdma_sms > 0) {
                     eff_num_sms = rdma_sms;
                 }
                 const int rdma_u = parse_env_int("PACE_SG_RDMA_UNROLL", 0);
                 const int rdma_put_kb = parse_env_int("PACE_SG_RDMA_PUT_KB", 0);
+                const int rdma_unsplit = parse_env_int("PACE_SG_RDMA_UNSPLIT", 0);
                 if (rdma_u > 0) {
                     eff_unroll = rdma_u;
                 } else if (rdma_put_kb > 0) {
@@ -194,18 +195,24 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                         64, std::max<int>(1, static_cast<int>(ceil_div(static_cast<size_t>(rdma_put_kb), static_cast<size_t>(16)))));
                     eff_unroll = std::max<int>(eff_unroll, put_u);
                 } else if (tma_opt != 0 && comm.topo.num_ranks <= 32 && eff_num_sms <= 32) {
-                    const int rdma_unsplit = parse_env_int("PACE_SG_RDMA_UNSPLIT", 0);
                     const int rdma_adaptive = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
                     if (rdma_unsplit != 0 && rdma_adaptive != 0) {
                         const int rdma_large_u = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
                         if (rdma_large_u > eff_unroll) {
                             eff_unroll = rdma_large_u;
                         }
+                    } else if (rdma_unsplit == 0) {
+                        const int subslot_kb = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", 64);
+                        const int need_u = std::min<int>(
+                            16, std::max<int>(4, static_cast<int>(ceil_div(static_cast<size_t>(subslot_kb), static_cast<size_t>(16)))));
+                        eff_unroll = need_u;
                     }
                 }
                 const int rdma_ring_ov = parse_env_int("PACE_SG_RDMA_RING", 0);
                 if (rdma_ring_ov > 0) {
                     eff_rdma_ring = rdma_ring_ov;
+                } else if (tma_opt != 0 && rdma_unsplit == 0 && comm.topo.num_ranks <= 32 && eff_num_sms <= 32) {
+                    eff_rdma_ring = 4;
                 }
             }
         }

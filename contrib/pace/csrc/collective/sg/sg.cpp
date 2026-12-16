@@ -1824,11 +1824,11 @@ void SgEnvCache::reload() {
     pipe_sig_env = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
     has_defer_self = has_env("PACE_SG_DEFER_SELF");
     defer_self_env = parse_env_int("PACE_SG_DEFER_SELF", 0);
-    rdma_pipe_stage = (parse_env_int("PACE_SG_RDMA_PIPE_STAGE", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+    rdma_pipe_stage = parse_env_int("PACE_SG_RDMA_PIPE_STAGE", -1);
     rdma_shard_slot_kb_raw = parse_env_int("PACE_SG_RDMA_SHARD_SLOT_KB", 512);
     rdma_unsplit = (parse_env_int("PACE_SG_RDMA_UNSPLIT", 0) != 0) ? 1 : 0;
     has_ib_unroll = has_env("PACE_SG_IB_UNROLL");
-    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 8);
+    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 6);
     has_rdma_unroll = has_env("PACE_SG_RDMA_UNROLL");
     rdma_adaptive_unroll = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
     rdma_large_unroll = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
@@ -2740,7 +2740,9 @@ void scattergather_kernel_func(
                 const int defer_self_raw = env.has_defer_self ? env.defer_self_env : default_defer_self;
                 const int defer_self = (defer_self_raw == 2) ? 2 : ((defer_self_raw != 0) ? 1 : 0);
                 const int ooo_recv = env.ooo_recv;
-                const int rdma_pipe_stage = env.rdma_pipe_stage;
+                const int rdma_pipe_stage = (env.rdma_pipe_stage >= 0)
+                    ? (env.rdma_pipe_stage != 0 ? 1 : 0)
+                    : ((tma_opt != 0 && num_local_ranks >= 2) ? 1 : 0);
                 const int gin_split_ctx_req =
                     (gin_split_ctx_override >= 0) ? gin_split_ctx_override : env.gin_split_ctx_env;
                 const int gin_split_ctx =

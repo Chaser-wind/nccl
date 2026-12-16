@@ -21,11 +21,136 @@ enum class SgKernelMode : int {
     kTma1d = 3,
     kThreadP2p = 4,
     kThreadMultiNode = 5,
+    kSimpleP2p = 6,
 };
 
 struct SgNoExitAckState {
     bool dirty = false;
     SgKernelMode last_mode = SgKernelMode::kNone;
+    uint64_t last_layout_tag = 0;
+};
+
+struct SgTmapKey {
+    uintptr_t ptr = 0;
+    uint64_t D_u64 = 0;
+    uint64_t H_full = 0;
+    uint64_t S_full = 0;
+    uint64_t stride_h = 0;
+    uint64_t stride_s = 0;
+    uint32_t box_H = 0;
+    uint32_t box_S = 0;
+    uint32_t l2_promo = 0;
+
+    bool operator==(const SgTmapKey& o) const {
+        return ptr == o.ptr && D_u64 == o.D_u64 && H_full == o.H_full &&
+               S_full == o.S_full && stride_h == o.stride_h && stride_s == o.stride_s &&
+               box_H == o.box_H && box_S == o.box_S && l2_promo == o.l2_promo;
+    }
+};
+
+struct SgTmapLruCache {
+    static constexpr int kCap = 8;
+    struct Entry {
+        bool valid = false;
+        uint64_t stamp = 0;
+        SgTmapKey key{};
+        CUtensorMap tmap{};
+    };
+    Entry entries[kCap]{};
+    uint64_t clock = 0;
+
+    bool lookup(const SgTmapKey& key, CUtensorMap* out) {
+        for (int i = 0; i < kCap; ++i) {
+            if (entries[i].valid && entries[i].key == key) {
+                entries[i].stamp = ++clock;
+                *out = entries[i].tmap;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(const SgTmapKey& key, const CUtensorMap& tmap) {
+        int victim = 0;
+        uint64_t min_stamp = UINT64_MAX;
+        for (int i = 0; i < kCap; ++i) {
+            if (!entries[i].valid) {
+                victim = i;
+                break;
+            }
+            if (entries[i].stamp < min_stamp) {
+                min_stamp = entries[i].stamp;
+                victim = i;
+            }
+        }
+        entries[victim].valid = true;
+        entries[victim].stamp = ++clock;
+        entries[victim].key = key;
+        entries[victim].tmap = tmap;
+    }
+};
+
+struct SgEnvCache {
+    bool initialized = false;
+    int tma_opt = 1;
+    int rdma_peer_shard_req = 0;
+    int thr_recv = 0;
+    int rdma_thr_stage = 0;
+    int sp2p_slice_kb = 256;
+    int sp2p_out_mode = 0;
+    int dt_threads_raw = 512;
+    int dt_post_warp = 1;
+    int dt_slot_kb = 0;
+    int dt_ring_req = 0;
+    int signal_batch_override = 0;
+    int ooo_recv = 1;
+    int gin_opt_raw = 2;
+    int gin_split_ctx_env = 1;
+    int ack_coalesce_dt_raw = 2;
+    int ack_coalesce_tma_raw = 2;
+    int rdma_fast_flush = 1;
+    int xor_order = 1;
+    int interleave_peers_env = -1;
+    int l2_req = -1;
+    int rdma_put_kb = 0;
+    bool has_rdma_subslot_kb = false;
+    int rdma_subslot_kb_env = 0;
+    bool has_rdma_lead_kb = false;
+    int rdma_lead_kb_env = 0;
+    bool has_no_exit_ack = false;
+    int no_exit_ack_env = 1;
+    bool has_mnnvl_unroll = false;
+    int mnnvl_adaptive_unroll = 1;
+    int mnnvl_work_unroll = 0;
+    int chunk_kb_req = 16;
+    int tma_2w_env = 0;
+    bool has_gin_post_warp = false;
+    int gin_post_warp_env = 1;
+    bool has_v8_self = false;
+    int v8_self_env = 0;
+    bool has_ib_v8_local = false;
+    int ib_v8_local_env = 0;
+    int self_warp_env = 0;
+    int stages_override = 0;
+    bool has_pipe_sig = false;
+    int pipe_sig_env = 1;
+    bool has_defer_self = false;
+    int defer_self_env = 0;
+    int rdma_pipe_stage = 1;
+    int rdma_shard_slot_kb_raw = 512;
+    int rdma_unsplit = 0;
+    bool has_ib_unroll = false;
+    int ib_large_unroll = 16;
+    bool has_rdma_unroll = false;
+    int rdma_adaptive_unroll = 1;
+    int rdma_large_unroll = 32;
+
+    void reload();
+};
+
+struct SgHostCache {
+    SgEnvCache env{};
+    SgTmapLruCache tmap_cache{};
 };
 
 void clear_sg_zero_sm_graph_cache();
@@ -93,7 +218,8 @@ void scattergather_kernel_func(
     int kernel_backend = 0,
     uint64_t in_D_bytes = 0,
     int gin_split_ctx_override = -1,
-    SgNoExitAckState* no_exit_ack_state = nullptr);
+    SgNoExitAckState* no_exit_ack_state = nullptr,
+    SgHostCache* host_cache = nullptr);
 
 }  // namespace pace
 

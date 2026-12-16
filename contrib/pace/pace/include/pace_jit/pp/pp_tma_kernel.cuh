@@ -468,7 +468,7 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                                 static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_send_buckets);
                         }
                     }
-                    PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing, kGinLeadChunk> sched;
+                    PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing, kGinLeadChunk, kGinLeadSubBytes> sched;
                     sched.init(params, s_p2p, s_send_state, gin_send_state, my_local, sm_id);
                     uint32_t local_head = 0u;
                     uint32_t load_iter = 0u;
@@ -523,7 +523,7 @@ pace_pp_tma_kernel(pace_jit::pp::PPBatchParams params)
                                 static_cast<size_t>(sm_id) * static_cast<size_t>(params.num_gin_recv_buckets);
                         }
                     }
-                    PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinLeadChunk> sched;
+                    PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinLeadChunk, kGinLeadSubBytes> sched;
                     sched.init(params, s_p2p, s_recv_state, gin_recv_state, my_local, sm_id);
                     uint32_t local_head = 0u;
                     uint32_t load_iter = 0u;

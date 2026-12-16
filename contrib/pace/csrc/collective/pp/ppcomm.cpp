@@ -262,6 +262,80 @@ bool resolve_pp_gin_lead_chunk(bool sm_opt) {
     return resolve_bool_env("PACE_PP_GIN_PIPE_PUT", sm_opt);
 }
 
+int resolve_pp_gin_lead_kb(bool lead_chunk) {
+    if (!lead_chunk) {
+        return 0;
+    }
+    constexpr int kDefaultLeadKb = 64;
+    const char* env = std::getenv("PACE_PP_GIN_LEAD_KB");
+    if (env == nullptr || env[0] == '\0') {
+        return kDefaultLeadKb;
+    }
+    std::string raw(env);
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return kDefaultLeadKb;
+    }
+    const std::string trimmed = raw.substr(start, end - start);
+    if (trimmed == "auto" || trimmed == "AUTO") {
+        return kDefaultLeadKb;
+    }
+    const int val = resolve_nonneg_int_env("PACE_PP_GIN_LEAD_KB", kDefaultLeadKb);
+    if (val <= 0) {
+        return 0;
+    }
+    const int clamped = std::min<int>(256, std::max<int>(16, val));
+    return (clamped / 16) * 16;
+}
+
+uint64_t resolve_pp_gin_thread_stage_max_bytes() {
+    const char* env = std::getenv("PACE_PP_GIN_THREAD_STAGE");
+    if (env == nullptr || env[0] == '\0') {
+        return 0u;
+    }
+    std::string val(env);
+    size_t start = 0;
+    while (start < val.size() && std::isspace(static_cast<unsigned char>(val[start]))) {
+        ++start;
+    }
+    size_t end = val.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(val[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
+        return 0u;
+    }
+    val = val.substr(start, end - start);
+    for (char& c : val) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (val == "0" || val == "false" || val == "off" || val == "auto") {
+        return 0u;
+    }
+    if (val == "1" || val == "true" || val == "on" || val == "all") {
+        return UINT64_MAX;
+    }
+    if (val == "small" || val == "32m") {
+        return 32ull << 20;
+    }
+    errno = 0;
+    char* endptr = nullptr;
+    const long long mib = std::strtoll(val.c_str(), &endptr, 10);
+    if (errno != 0 || endptr != val.c_str() + val.size() || mib < 0 || mib > INT_MAX) {
+        throw std::invalid_argument(
+            "Invalid PACE_PP_GIN_THREAD_STAGE='" + std::string(env) +
+            "'; expected '0', '1', 'small', 'auto', or threshold in MiB");
+    }
+    return static_cast<uint64_t>(mib) << 20;
+}
+
 size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
     const char* env = std::getenv("PACE_PP_GIN_CHUNK_KB");
     if (env == nullptr || env[0] == '\0') {
@@ -384,8 +458,11 @@ PPComm::PPComm(int rank,
         gin_peer_ring_ = resolve_bool_env("PACE_PP_GIN_PEER_RING", sm_opt && !gin_async_flush_);
         gin_exit_flush_ = resolve_bool_env("PACE_PP_GIN_EXIT_FLUSH", !gin_peer_ring_);
         gin_lead_chunk_ = resolve_pp_gin_lead_chunk(sm_opt);
+        gin_lead_kb_ = resolve_pp_gin_lead_kb(gin_lead_chunk_);
+        gin_lead_chunk_ = (gin_lead_kb_ > 0);
+        gin_thread_stage_max_bytes_ = resolve_pp_gin_thread_stage_max_bytes();
         tma_l2_staging_ = resolve_bool_env("PACE_PP_TMA_L2_STAGING", sm_opt);
-        tma_2w_ = resolve_bool_env("PACE_PP_TMA_2W", sm_opt);
+        tma_2w_ = resolve_bool_env("PACE_PP_TMA_2W", false);
         use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
         tma_chunk_kb_ = resolve_pp_tma_chunk_kb(sm_opt);
         gin_sharing_mode_ = 0;
@@ -533,36 +610,43 @@ int PPComm::Connect(pybind11::bytearray head_info) {
     const int rc = comm.Connect(std::move(head_info));
     if (num_inter_peers_ > 0) {
         if (num_sms_ > 0 && inter_gin_sms_ > 0 && comm.transport.gin_active) {
-            use_gin_inter_ = true;
             const int nctx = static_cast<int>(comm.transport.dev_comm.ginContextCount);
-            if (gin_split_ctx_ && nctx < 2 * inter_gin_sms_) {
-                gin_split_ctx_ = false;
-            }
-            gin_sharing_mode_ = resolve_pp_gin_sharing_mode(
-                resolve_pp_sm_opt(), gin_split_ctx_, nctx, inter_gin_sms_);
-            const size_t seq_entries =
-                static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(num_inter_peers_) * 2 +
-                static_cast<size_t>(inter_gin_sms_);
-            const size_t req_offset_u64 = (seq_entries + 1u) & ~size_t(1u);
-            const size_t req_entries_u64 =
-                static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(send_ring_depth_) * 2u;
-            const size_t seq_bytes = (req_offset_u64 + req_entries_u64) * sizeof(uint64_t);
-            try {
-                CUDACHECK(cudaMalloc(&gin_seq_buf_, seq_bytes));
-                gin_req_buf_ = gin_seq_buf_ + req_offset_u64;
-                CUDACHECK(cudaMemsetAsync(gin_seq_buf_, 0, seq_bytes, comm.launch.kstream.stream()));
-                CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
-            } catch (...) {
-                if (gin_seq_buf_ != nullptr) {
-                    cudaFree(gin_seq_buf_);
-                    gin_seq_buf_ = nullptr;
+            const bool shared_sigs_ok =
+                (nctx >= inter_gin_sms_) ||
+                (static_cast<size_t>(comm.transport.dev_comm.ginSignalCount) >=
+                 2u * static_cast<size_t>(num_inter_peers_) * static_cast<size_t>(inter_gin_sms_));
+            if (shared_sigs_ok) {
+                use_gin_inter_ = true;
+                if (gin_split_ctx_ && nctx < 2 * inter_gin_sms_) {
+                    gin_split_ctx_ = false;
                 }
-                gin_req_buf_ = nullptr;
-                use_gin_inter_ = false;
-                comm.Destroy();
-                throw;
+                gin_sharing_mode_ = resolve_pp_gin_sharing_mode(
+                    resolve_pp_sm_opt(), gin_split_ctx_, nctx, inter_gin_sms_);
+                const size_t seq_entries =
+                    static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(num_inter_peers_) * 2 +
+                    static_cast<size_t>(inter_gin_sms_);
+                const size_t req_offset_u64 = (seq_entries + 1u) & ~size_t(1u);
+                const size_t req_entries_u64 =
+                    static_cast<size_t>(inter_gin_sms_) * static_cast<size_t>(send_ring_depth_) * 2u;
+                const size_t seq_bytes = (req_offset_u64 + req_entries_u64) * sizeof(uint64_t);
+                try {
+                    CUDACHECK(cudaMalloc(&gin_seq_buf_, seq_bytes));
+                    gin_req_buf_ = gin_seq_buf_ + req_offset_u64;
+                    CUDACHECK(cudaMemsetAsync(gin_seq_buf_, 0, seq_bytes, comm.launch.kstream.stream()));
+                    CUDACHECK(cudaStreamSynchronize(comm.launch.kstream.stream()));
+                } catch (...) {
+                    if (gin_seq_buf_ != nullptr) {
+                        cudaFree(gin_seq_buf_);
+                        gin_seq_buf_ = nullptr;
+                    }
+                    gin_req_buf_ = nullptr;
+                    use_gin_inter_ = false;
+                    comm.Destroy();
+                    throw;
+                }
             }
-        } else {
+        }
+        if (!use_gin_inter_) {
             use_gin_inter_ = false;
             PPInterConfig cfg;
             cfg.my_rank = comm.topo.rank;
@@ -1115,6 +1199,8 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.gin_peer_ring = gin_peer_ring_;
             sm_in.gin_exit_flush = gin_exit_flush_;
             sm_in.gin_lead_chunk = gin_lead_chunk_;
+            sm_in.gin_lead_kb = gin_lead_kb_;
+            sm_in.gin_thread_stage_max_bytes = gin_thread_stage_max_bytes_;
             sm_in.tma_l2_staging = tma_l2_staging_;
             sm_in.tma_2w = tma_2w_;
             sm_in.use_kernel_cache = use_kernel_cache_;

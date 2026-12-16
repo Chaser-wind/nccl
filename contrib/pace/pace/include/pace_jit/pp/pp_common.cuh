@@ -45,8 +45,8 @@ constexpr uint32_t kTaskGinFlushOnly = 1u << 6;
 constexpr uint32_t kTaskGinSlotShift = 16u;
 constexpr uint32_t kTaskGinSlotMask = 0xFFFFu;
 constexpr uint64_t kGinChunkAdaptive = 1ull;
-constexpr uint64_t kGinLeadSubBytes = 65536ull;      // 64 KiB lead-in sub-slot per SM
-constexpr uint64_t kGinLeadMinOpBytes = 32ull << 20; // Enable lead-in for >= 32 MiB ops
+constexpr uint64_t kDefaultGinLeadSubBytes = 65536ull;  // 64 KiB lead-in sub-slot per SM
+constexpr uint64_t kGinLeadMinOpBytes = 8ull << 20;     // Enable lead-in for >= 8 MiB ops
 
 static_assert(sizeof(ncclGinRequest_t) == 2 * sizeof(uint64_t), "ncclGinRequest_t size mismatch");
 
@@ -383,7 +383,7 @@ __device__ __forceinline__ uint64_t pp_gin_op_slot_bytes(
     return static_cast<uint64_t>(params->inter_gin_sms) * eff_sub;
 }
 
-template <bool kGinLeadChunk>
+template <bool kGinLeadChunk, uint64_t kLeadSubBytes = kDefaultGinLeadSubBytes>
 __device__ __forceinline__ void pp_gin_slot_range(
     const PPBatchParams* params,
     uint64_t op_nbytes,
@@ -392,13 +392,11 @@ __device__ __forceinline__ void pp_gin_slot_range(
     uint64_t& out_chunk_bytes)
 {
     const uint64_t steady_slot = pp_gin_op_slot_bytes(params, op_nbytes);
-    if constexpr (kGinLeadChunk) {
+    if constexpr (kGinLeadChunk && kLeadSubBytes > 0ull) {
         const uint64_t lead_slot =
-            static_cast<uint64_t>(params->inter_gin_sms) * kGinLeadSubBytes;
-        const uint64_t ring_cap =
-            static_cast<uint64_t>(params->inter_ring) * steady_slot;
+            static_cast<uint64_t>(params->inter_gin_sms) * kLeadSubBytes;
         if (op_nbytes >= kGinLeadMinOpBytes &&
-            op_nbytes > ring_cap &&
+            op_nbytes > steady_slot &&
             steady_slot >= (lead_slot << 1)) {
             if (slot_idx == 0) {
                 out_byte_off = 0ull;
@@ -508,7 +506,7 @@ __device__ __forceinline__ uint8_t* intra_sub_slot_ptr(
 // buckets with CTA-rotated order and inter-domain GIN or IB buckets).
 template <int kNumLocalRanks, int kIntraRing, bool kUseGinInter = false,
           bool kGinSplitCtx = false, bool kGinAsyncFlush = false, bool kGinPeerRing = false,
-          bool kGinLeadChunk = false>
+          bool kGinLeadChunk = false, uint64_t kLeadSubBytes = kDefaultGinLeadSubBytes>
 struct PPSendScheduler {
     const PPBatchParams* params;
     void* const* s_p2p;
@@ -596,7 +594,7 @@ struct PPSendScheduler {
         while (op_idx < op_count) {
             const PPGinOp op = get_gin_op(bucket_idx, op_idx);
             uint64_t slot_byte_off = 0ull, chunk_bytes = 0ull;
-            pp_gin_slot_range<kGinLeadChunk>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
+            pp_gin_slot_range<kGinLeadChunk, kLeadSubBytes>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
             if (chunk_bytes == 0ull) {
                 ++op_idx;
                 slot_idx = 0;
@@ -805,7 +803,7 @@ struct PPSendScheduler {
                         const PPGinOp op = get_gin_op(b, op_idx);
                         const int slot_idx = gin_state[b].chunk_idx;
                         uint64_t slot_byte_off = 0ull, chunk_bytes = 0ull;
-                        pp_gin_slot_range<kGinLeadChunk>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
+                        pp_gin_slot_range<kGinLeadChunk, kLeadSubBytes>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
                         uint64_t slice_off = 0ull, slice_len = 0ull;
                         compute_inter_sm_slice(chunk_bytes, sm_id, params->inter_gin_sms, slice_off, slice_len);
 
@@ -936,7 +934,8 @@ struct PPSendScheduler {
 // Non-blocking multi-peer Recv scheduler (handles intra-domain NVLink peer
 // buckets with CTA-rotated order and inter-domain GIN or IB peer buckets).
 template <int kNumLocalRanks, int kIntraRing, bool kUseGinInter = false,
-          bool kGinSplitCtx = false, bool kGinLeadChunk = false>
+          bool kGinSplitCtx = false, bool kGinLeadChunk = false,
+          uint64_t kLeadSubBytes = kDefaultGinLeadSubBytes>
 struct PPRecvScheduler {
     const PPBatchParams* params;
     void* const* s_p2p;
@@ -1023,7 +1022,7 @@ struct PPRecvScheduler {
         while (op_idx < op_count) {
             const PPGinOp op = get_gin_op(bucket_idx, op_idx);
             uint64_t slot_byte_off = 0ull, chunk_bytes = 0ull;
-            pp_gin_slot_range<kGinLeadChunk>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
+            pp_gin_slot_range<kGinLeadChunk, kLeadSubBytes>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
             if (chunk_bytes == 0ull) {
                 ++op_idx;
                 slot_idx = 0;
@@ -1210,7 +1209,7 @@ struct PPRecvScheduler {
                         const PPGinOp op = get_gin_op(b, op_idx);
                         const int slot_idx = gin_state[b].chunk_idx;
                         uint64_t slot_byte_off = 0ull, chunk_bytes = 0ull;
-                        pp_gin_slot_range<kGinLeadChunk>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
+                        pp_gin_slot_range<kGinLeadChunk, kLeadSubBytes>(params, op.nbytes, slot_idx, slot_byte_off, chunk_bytes);
                         uint64_t slice_off = 0ull, slice_len = 0ull;
                         compute_inter_sm_slice(chunk_bytes, sm_id, params->inter_gin_sms, slice_off, slice_len);
 

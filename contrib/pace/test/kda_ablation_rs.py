@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 11 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 12 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -67,9 +67,11 @@ MANAGED_ENV_VARS = (
     "PACE_RS_RDMA_RING_LEAD64",
     "PACE_RS_RDMA_RING_TAIL64",
     "PACE_RS_RDMA_RING_DT_THREADS",
+    "PACE_RS_RDMA_DT_2WG",
     "PACE_RS_RDMA_COMP_WARPS",
     "PACE_RS_GIN_OPT",
     "PACE_RS_GIN_SPLIT_CTX",
+    "PACE_RS_GIN_SKIP_CREDIT",
     "PACE_RS_RING_SUB_KB",
     "PACE_RS_RING_WIN",
     "PACE_RS_RING_BIDIR",
@@ -226,22 +228,68 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "rdma2x4":
         return 16, [
             (
-                "W10_tma_ref",
+                "W11_ref_l64_ginpw1",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DT": "0",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "0",
-                    "PACE_RS_RDMA_RING_THR": "0",
-                    "PACE_RS_RDMA_RING_GINPW": "0",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
+                    "PACE_RS_RDMA_SUB_KB": "512",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
-                "W11_auto",
+                "W12_auto",
                 {},
             ),
             (
-                "W11_dt_512k_l0_t0",
+                "W12_dt_512k_l0_ginpw1",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                },
+            ),
+            (
+                "W12_dt_256k_l0_ginpw1",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_SUB_KB": "256",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                },
+            ),
+            (
+                "W12_dt_128k_l0_ginpw1",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_SUB_KB": "128",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                },
+            ),
+            (
+                "W12_dt_512k_l0_ginpw0",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_RING_DT": "1",
@@ -249,91 +297,56 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_GINPW": "0",
                     "PACE_RS_RDMA_RING_LEAD64": "0",
                     "PACE_RS_RDMA_RING_TAIL64": "0",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
                     "PACE_RS_RDMA_SUB_KB": "512",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
                 },
             ),
             (
-                "W11_dt_512k_l64_t0",
+                "W12_dt_256k_l0_ginpw0",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_RING_DT": "1",
                     "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_RING_GINPW": "0",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
                     "PACE_RS_RDMA_RING_TAIL64": "0",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
-                    "PACE_RS_RDMA_SUB_KB": "512",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                },
-            ),
-            (
-                "W11_dt_512k_l64_t64",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DT": "1",
-                    "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_RING_TAIL64": "1",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
-                    "PACE_RS_RDMA_SUB_KB": "512",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                },
-            ),
-            (
-                "W11_dt_256k_l64_t64",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DT": "1",
-                    "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_RING_TAIL64": "1",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
                     "PACE_RS_RDMA_SUB_KB": "256",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
                 },
             ),
             (
-                "W11_dt512t_512k_l64",
+                "W12_skip_credit0",
+                {
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
+                },
+            ),
+            (
+                "W12_dt_2wg",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_DT_2WG": "1",
                     "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_RING_TAIL64": "0",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "512",
-                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
                 },
             ),
             (
-                "W11_dt_512k_l64_ginpw1",
+                "W12_dt_2wg_128k",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_DT_2WG": "1",
                     "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_RING_TAIL64": "0",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
-                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
+                    "PACE_RS_RDMA_SUB_KB": "128",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                },
-            ),
-            (
-                "W11_dt_all_sizes",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DT": "1",
-                    "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_RING_TAIL64": "0",
-                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "1",
                 },
             ),
         ]
@@ -627,14 +640,12 @@ def main() -> None:
         with pace_env(env_cfg):
             check_all = (
                 ("W10_auto" in label)
-                or ("W11_auto" in label)
+                or ("W12_auto" in label)
                 or ("W10_nvls_opt1" in label)
                 or ("W10_nvls_opt4" in label)
                 or ("W10_sring_512k_spc2" in label)
-                or ("W11_dt_512k_l64_t64" in label)
-                or ("W11_dt512t_512k_l64" in label)
-                or ("W11_dt_512k_l64_ginpw1" in label)
-                or ("W11_dt_all_sizes" in label)
+                or ("W12_dt_256k_l0_ginpw1" in label)
+                or ("W12_dt_2wg" in label)
             )
             verify_fsdp2_and_bf16(
                 comm, group, rank, world_size, label, check_all_dtypes=check_all, topo=topo

@@ -32,6 +32,7 @@ enum class RsRdmaDirtyKind : int {
     DirectBase = 4,
     DirectOoo = 5,
     DirectThrMixed = 6,
+    Ring2Wg = 7,
 };
 
 struct RsRdmaDirtyState {
@@ -283,6 +284,18 @@ void launch_rs_rdma_drain_barrier(
         "                gin_rx, ack_sig, ostep * static_cast<uint64_t>(kDirPeers),\n"
         "                rank, rank, cuda_device_id, \"rdma_dr_ooo\", 0,\n"
         "                devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "        }}\n"
+        "    }} else if constexpr (kKind == 7) {{\n"
+        "        for (int wg = 0; wg < 2; ++wg) {{\n"
+        "            const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(0, gmem_barrier, gin_win_ptr, kAllocSms, sm_id, wg));\n"
+        "            if (gstart > 0ULL) {{\n"
+        "                ncclGin gin_wg = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, wg != 0);\n"
+        "                const uint32_t ack_sig = rs_inter_ack_sig_idx<kWG>(sm_id, wg);\n"
+        "                rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                    gin_wg, ack_sig, gstart * static_cast<uint64_t>(kDirPeers),\n"
+        "                    rank, rank, cuda_device_id, \"rdma_dr_ring2\", wg,\n"
+        "                    devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "            }}\n"
         "        }}\n"
         "    }}\n"
         "}}\n",
@@ -599,7 +612,9 @@ std::string build_rs_cfg_preamble(
     bool rdma_no_exit_ack = false,
     bool rdma_ring_ginpw = false,
     bool rdma_ring_tail64 = false,
-    int rdma_ring_dt_threads = 256) {
+    int rdma_ring_dt_threads = 256,
+    bool gin_skip_credit = false,
+    bool rdma_ring_dt_2wg = false) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
@@ -648,6 +663,8 @@ std::string build_rs_cfg_preamble(
         "#define PACE_RS_HAS_RDMA_RING_GINPW 1\n"
         "#define PACE_RS_HAS_RDMA_RING_TAIL64 1\n"
         "#define PACE_RS_HAS_RDMA_RING_DT_THREADS 1\n"
+        "#define PACE_RS_HAS_GIN_SKIP_CREDIT 1\n"
+        "#define PACE_RS_HAS_RDMA_RING_DT_2WG 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -713,6 +730,8 @@ std::string build_rs_cfg_preamble(
         "constexpr bool kRdmaRingGinPw = {};\n"
         "constexpr bool kRdmaRingTail64 = {};\n"
         "constexpr int kRdmaRingDtThreads = {};\n"
+        "constexpr bool kGinSkipCredit = {};\n"
+        "constexpr bool kRdmaRingDt2Wg = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -777,7 +796,9 @@ std::string build_rs_cfg_preamble(
         rdma_no_exit_ack ? "true" : "false",
         rdma_ring_ginpw ? "true" : "false",
         rdma_ring_tail64 ? "true" : "false",
-        rdma_ring_dt_threads);
+        rdma_ring_dt_threads,
+        gin_skip_credit ? "true" : "false",
+        rdma_ring_dt_2wg ? "true" : "false");
 }
 
 }  // namespace
@@ -1423,7 +1444,14 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const int default_gin_split_ctx = is_pure_rdma ? 1 : 0;
         const bool gin_split_ctx =
             (num_nodes > 1) &&
+            (static_cast<uint32_t>(devComm.ginContextCount) >= 2u * static_cast<uint32_t>(active_sms)) &&
             (resolve_rs_int_env("PACE_RS_GIN_SPLIT_CTX", /*default_val=*/default_gin_split_ctx, /*max_val=*/1) != 0);
+        const bool gin_skip_credit_safe =
+            (num_nodes > 1) && (rdma_ring * std::max<int>(1, num_nodes - 1) < 512);
+        const int default_gin_skip_credit = (is_pure_rdma && gin_opt != 0) ? 1 : 0;
+        const bool gin_skip_credit =
+            gin_skip_credit_safe &&
+            (resolve_rs_int_env("PACE_RS_GIN_SKIP_CREDIT", /*default_val=*/default_gin_skip_credit, /*max_val=*/1) != 0);
         const uint32_t base_gin_sigs =
             (static_cast<uint32_t>(kRSRingWarpGroups) + 1u) * 2u * static_cast<uint32_t>(std::max<int>(1, num_sms));
         const uint32_t ooo_need_sigs =
@@ -1475,16 +1503,18 @@ void reduce_scatter_func(const int& type, const int& red_op,
                        : resolve_rs_int_env("PACE_RS_RDMA_RING_THR", /*default_val=*/default_rdma_ring_dt, /*max_val=*/1));
         const bool rdma_ring_thr =
             is_pure_rdma && (!rdma_direct) && (rdma_ring_thr_env != 0);
+        const bool rdma_ring_dt_2wg =
+            rdma_ring_thr && use_wg && (kRSRingWarpGroups >= 2) &&
+            (resolve_rs_int_env("PACE_RS_RDMA_DT_2WG", /*default_val=*/0, /*max_val=*/1) != 0);
         const int rdma_ring_dt_threads_req =
-            rdma_ring_thr
+            (rdma_ring_thr && !rdma_ring_dt_2wg)
                 ? resolve_rs_int_env("PACE_RS_RDMA_RING_DT_THREADS", /*default_val=*/256, /*max_val=*/512)
                 : 256;
         const int rdma_ring_dt_threads = (rdma_ring_dt_threads_req >= 512) ? 512 : 256;
         const bool rdma_ring_pw =
             rdma_ring_thr &&
             (resolve_rs_int_env("PACE_RS_RDMA_RING_PW", /*default_val=*/1, /*max_val=*/1) != 0);
-        const int default_rdma_ring_lead64 =
-            (rdma_ring_thr && total_in_bytes > 96ULL * 1024ULL * 1024ULL) ? 1 : 0;
+        const int default_rdma_ring_lead64 = 0;
         const bool rdma_ring_lead64 =
             rdma_ring_thr &&
             (resolve_rs_int_env("PACE_RS_RDMA_RING_LEAD64", /*default_val=*/default_rdma_ring_lead64, /*max_val=*/1) != 0);
@@ -1539,7 +1569,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             nlr4_thread_ring ? 512 :
             rdma_direct_pw ? 416 :
             rdma_direct_thr ? rdma_direct_threads :
-            rdma_ring_thr ? (rdma_ring_dt_threads + (rdma_ring_pw ? 32 : 0)) :
+            rdma_ring_thr ? ((rdma_ring_dt_2wg ? 2 : 1) * (rdma_ring_dt_threads + (rdma_ring_pw ? 32 : 0))) :
             peer_pull ? 352 :
             rdma_tma_ring_ginpw_active ? (tma_wg_threads + 32) :
             (tma_num_wg * tma_wg_threads);
@@ -1571,7 +1601,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
             ((rdma_no_exit_ack ? 1u : 0u) << 20u) |
             ((rdma_ring_ginpw ? 1u : 0u) << 21u) |
             ((rdma_ring_tail64 ? 1u : 0u) << 22u) |
-            (((rdma_ring_thr && rdma_ring_dt_threads >= 512) ? 1u : 0u) << 23u);
+            (((rdma_ring_thr && rdma_ring_dt_threads >= 512) ? 1u : 0u) << 23u) |
+            ((gin_skip_credit ? 1u : 0u) << 24u) |
+            ((rdma_ring_dt_2wg ? 1u : 0u) << 25u);
         const uint32_t tma_cfg_mask =
             (static_cast<uint32_t>(out_mode & 3) << 0u) |
             (static_cast<uint32_t>(tma_num_wg & 3) << 2u) |
@@ -1593,7 +1625,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (static_cast<uint64_t>(rdma_direct_sub_kb & 0x3FF) << 41u) |
             (static_cast<uint64_t>(rdma_lead_kb & 0x1FF) << 51u);
         const std::string tag = std::format(
-            "pace_rs_tma_v12_l{}_r{}_v{}_d{}_s{:x}_m{}_f{:x}_c{:x}_k{:x}",
+            "pace_rs_tma_v13_l{}_r{}_v{}_d{}_s{:x}_m{}_f{:x}_c{:x}_k{:x}",
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes, num_sms,
             tma_flag_mask, tma_cfg_mask, tma_kb_mask);
         HOST_ASSERT(tag.size() < 96);
@@ -1616,12 +1648,12 @@ void reduce_scatter_func(const int& type, const int& red_op,
             /*mm_tma_prods=*/1, /*mm_cons_threads=*/0, /*mm_min_poll=*/false,
             rdma_direct_sub_kb, rdma_direct_pipe, rdma_direct_smem_bytes, rdma_lead_kb, rdma_agg,
             rdma_direct_pw, rdma_ring_pw, rdma_no_exit_ack, rdma_ring_ginpw,
-            rdma_ring_tail64, rdma_ring_dt_threads);
+            rdma_ring_tail64, rdma_ring_dt_threads, gin_skip_credit, rdma_ring_dt_2wg);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
 
         if (is_pure_rdma) {
             const RsRdmaDirtyKind cur_kind =
-                !rdma_direct ? RsRdmaDirtyKind::Ring :
+                !rdma_direct ? (rdma_ring_dt_2wg ? RsRdmaDirtyKind::Ring2Wg : RsRdmaDirtyKind::Ring) :
                 rdma_direct_pw ? RsRdmaDirtyKind::DirectPw :
                 rdma_direct_thr ? (rdma_direct_pipe ? RsRdmaDirtyKind::DirectThrMixed
                                                     : RsRdmaDirtyKind::DirectBase) :

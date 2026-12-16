@@ -108,6 +108,12 @@ constexpr bool kRdmaNoExitAck = false;
 #ifndef PACE_RS_HAS_RDMA_RING_GINPW
 constexpr bool kRdmaRingGinPw = false;
 #endif
+#ifndef PACE_RS_HAS_GIN_SKIP_CREDIT
+constexpr bool kGinSkipCredit = false;
+#endif
+#ifndef PACE_RS_HAS_RDMA_RING_DT_2WG
+constexpr bool kRdmaRingDt2Wg = false;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -272,18 +278,22 @@ constexpr bool kRdmaRingThrActive =
     (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
 constexpr bool kRdmaRingPwActive =
     kRdmaRingThrActive && pace_rs_cfg::kRdmaRingPw;
+constexpr bool kRdmaRingDt2WgActive =
+    kRdmaRingThrActive && pace_rs_cfg::kRdmaRingDt2Wg && pace_rs_cfg::kUseWG && (pace_rs_cfg::kWG >= 2);
 constexpr bool kRdmaTmaRingGinPwActive =
     (!pace_rs_cfg::kRdmaDirect) && (!pace_rs_cfg::kRdmaRingThr) &&
     pace_rs_cfg::kRdmaRingGinPw && (pace_rs_cfg::kTmaWG == 1) &&
     (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
 constexpr int kTmaGinPostWarp = kTmaWgWarps;
 constexpr int kRdmaDirThrEff = (pace_rs_cfg::kRdmaDirectThreads >= 512) ? 512 : 256;
-constexpr int kRdmaRingDtEff = (pace_rs_cfg::kRdmaRingDtThreads >= 512) ? 512 : 256;
+constexpr int kRdmaRingDtEff = (!kRdmaRingDt2WgActive && pace_rs_cfg::kRdmaRingDtThreads >= 512) ? 512 : 256;
+constexpr uint32_t kGinOptFlags =
+    pace_rs_cfg::kGinSkipCredit ? ncclGinOptFlagsMaySkipCreditCheck : ncclGinOptFlagsDefault;
 constexpr int kTmaLaunchThreads =
     pace_rs_cfg::kNlr4ThreadRing ? 512 :
     kRdmaDirectPwActive ? 416 :
     kRdmaDirectThrActive ? kRdmaDirThrEff :
-    kRdmaRingThrActive ? (kRdmaRingDtEff + (kRdmaRingPwActive ? 32 : 0)) :
+    kRdmaRingThrActive ? ((kRdmaRingDt2WgActive ? 2 : 1) * (kRdmaRingDtEff + (kRdmaRingPwActive ? 32 : 0))) :
     pace_rs_cfg::kPeerPull ? kPeerPullLaunchThreads :
     kRdmaTmaRingGinPwActive ? (kTmaWgThreads + 32) :
     (pace_rs_cfg::kTmaWG * kTmaWgThreads);
@@ -1353,7 +1363,7 @@ pace_reduce_scatter_tma_ring(
 
     __shared__ int s_gin_lock;
     __shared__ int s_ooo_arrived_p;
-    __shared__ RsGinRingQueue s_ring_gin_q;
+    __shared__ RsGinRingQueue s_ring_gin_q[kRdmaRingDt2WgActive ? 2 : 1];
     __shared__ int s_hd_arrived_order[kSingleNodeDirect ? kNumLocalRanks : 1];
     __shared__ uint64_t s_in_ptrs[kSingleTensor ? 1 : kMaxTensors];
     __shared__ size_t s_prefix_units[kSingleTensor ? 1 : kMaxTensors];
@@ -1362,8 +1372,12 @@ pace_reduce_scatter_tma_ring(
 
     if (threadIdx.x == 0) {
         s_gin_lock = 0;
-        s_ring_gin_q.head = 0u;
-        s_ring_gin_q.tail = 0u;
+        s_ring_gin_q[0].head = 0u;
+        s_ring_gin_q[0].tail = 0u;
+        if constexpr (kRdmaRingDt2WgActive) {
+            s_ring_gin_q[1].head = 0u;
+            s_ring_gin_q[1].tail = 0u;
+        }
     }
     if constexpr (!kSingleTensor) {
         for (int i = static_cast<int>(threadIdx.x); i < static_cast<int>(nargs); i += static_cast<int>(blockDim.x)) {
@@ -1787,7 +1801,6 @@ pace_reduce_scatter_tma_ring(
             constexpr bool kFp32ToBf16 = (!kInIsBF16) && kOutIsBF16;
 
             const size_t tid = static_cast<size_t>(threadIdx.x);
-            const bool can_split = rs_gin_can_split<kGinSplitCtx>(devComm);
             const uint32_t dir_ooo_base =
                 static_cast<uint32_t>(alloc_sms * (kWG + 1) * 2 + sm_id * kNumNodes);
             const uint32_t dir_slot_ack_base =
@@ -1894,16 +1907,15 @@ pace_reduce_scatter_tma_ring(
                                 static_cast<size_t>(sender_slot_at_dst) * peer_stride_bytes;
                             const uint32_t peer_data_sig =
                                 dir_ooo_base + static_cast<uint32_t>(sender_slot_at_dst);
-                            rs_fence_release_sys();
-                            if (!can_split) {
+                            if constexpr (!kGinSplitCtx) {
                                 rs_gin_lock(&s_gin_lock);
                             }
                             gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
                                        seg_wire_bytes, ncclGin_SignalInc{peer_data_sig},
                                        ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                       cuda::thread_scope_system, cuda::thread_scope_device,
-                                       ncclGinOptFlagsDefault);
-                            if (!can_split) {
+                                       cuda::thread_scope_device, cuda::thread_scope_system,
+                                       kGinOptFlags);
+                            if constexpr (!kGinSplitCtx) {
                                 rs_gin_unlock(&s_gin_lock);
                             }
                         }
@@ -2080,20 +2092,20 @@ pace_reduce_scatter_tma_ring(
                         }
 
                         asm volatile("bar.sync 3, %0;" :: "n"(kDirRecvThreads) : "memory");
-                        const bool is_ack_thread = can_split ? (rtid == 32ULL) : (rtid == 0ULL);
+                        const bool is_ack_thread = kGinSplitCtx ? (rtid == 32ULL) : (rtid == 0ULL);
                         if (is_ack_thread) {
                             const bool defer_acc_ack = (!use_smem_acc) && kFp32ToBf16 && (p == fp32_bf16_acc_peer) && (!is_last);
                             if (!defer_acc_ack) {
                                 const uint32_t cur_ack_sig =
                                     dir_slot_ack_base + static_cast<uint32_t>(gstep & 3ULL);
                                 const int src_rank = (p < rank) ? p : (p + 1);
-                                if (!can_split) {
+                                if constexpr (!kGinSplitCtx) {
                                     rs_gin_lock(&s_gin_lock);
                                 }
                                 gin_rx.signal(world, src_rank, ncclGin_SignalInc{cur_ack_sig},
                                               ncclCoopThread{}, ncclGin_None{},
                                               cuda::thread_scope_system, cuda::thread_scope_device,
-                                              ncclGinOptFlagsDefault);
+                                              kGinOptFlags);
                                 if ((!use_smem_acc) && kFp32ToBf16 && is_last && fp32_bf16_acc_peer >= 0 &&
                                     fp32_bf16_acc_peer != p) {
                                     const int acc_src =
@@ -2101,9 +2113,9 @@ pace_reduce_scatter_tma_ring(
                                     gin_rx.signal(world, acc_src, ncclGin_SignalInc{cur_ack_sig},
                                                   ncclCoopThread{}, ncclGin_None{},
                                                   cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  kGinOptFlags);
                                 }
-                                if (!can_split) {
+                                if constexpr (!kGinSplitCtx) {
                                     rs_gin_unlock(&s_gin_lock);
                                 }
                             }
@@ -2258,7 +2270,6 @@ pace_reduce_scatter_tma_ring(
                     sm_recv_base_off + rslot * ring_stride_bytes +
                     static_cast<size_t>(sender_slot_at_dst) * peer_stride_bytes;
                 stage_peer_seg(dst_peer, seg_u_off, seg_units, gin_win_u8 + my_send_off);
-                __threadfence_system();
                 __syncthreads();
                 if (threadIdx.x == 0) {
                     if constexpr (kRdmaAgg) {
@@ -2266,14 +2277,14 @@ pace_reduce_scatter_tma_ring(
                         gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
                                    seg_wire_bytes, ncclGin_SignalInc{data_sig},
                                    ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                   cuda::thread_scope_system, cuda::thread_scope_device,
-                                   ring_now ? ncclGinOptFlagsDefault : ncclGinOptFlagsAggregateRequests);
+                                   cuda::thread_scope_device, cuda::thread_scope_system,
+                                   kGinOptFlags | (ring_now ? 0u : ncclGinOptFlagsAggregateRequests));
                     } else {
                         gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
                                    seg_wire_bytes, ncclGin_SignalInc{data_sig},
                                    ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                   cuda::thread_scope_system, cuda::thread_scope_device,
-                                   ncclGinOptFlagsDefault);
+                                   cuda::thread_scope_device, cuda::thread_scope_system,
+                                   kGinOptFlags);
                     }
                 }
             }
@@ -2287,13 +2298,12 @@ pace_reduce_scatter_tma_ring(
                         gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig},
                                       ncclCoopThread{}, ncclGin_None{},
                                       cuda::thread_scope_system, cuda::thread_scope_device,
-                                      (p + 1 == kDirPeers) ? ncclGinOptFlagsDefault
-                                                           : ncclGinOptFlagsAggregateRequests);
+                                      kGinOptFlags | ((p + 1 == kDirPeers) ? 0u : ncclGinOptFlagsAggregateRequests));
                     } else {
                         gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig},
                                       ncclCoopThread{}, ncclGin_None{},
                                       cuda::thread_scope_system, cuda::thread_scope_device,
-                                      ncclGinOptFlagsDefault);
+                                      kGinOptFlags);
                     }
                 }
             }
@@ -2481,30 +2491,63 @@ pace_reduce_scatter_tma_ring(
     if constexpr (kRdmaRingThrActive) {
         static_assert(!kRdmaRingThrActive || (kNumNodes > 1 && kNumLocalRanks == 1),
                       "RS Direct-Thread RDMA Ring requires pure RDMA");
+        constexpr int kRtNumWg = kRdmaRingDt2WgActive ? 2 : 1;
         constexpr int kRtThreads = kRdmaRingDtEff;
+        constexpr int kRtWgTotalThreads = kRtThreads + (kRdmaRingPwActive ? 32 : 0);
         constexpr size_t kOutUnitBytes = kUnitElems * kOutElemBytes;
         constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
         constexpr size_t kSmHalfBytes = kWgStride * static_cast<size_t>(kSafeRdmaRing) * kSlotBytes;
+        constexpr size_t kWgHalfBytes = kSmHalfBytes / static_cast<size_t>(kRtNumWg);
 
-        ncclGin gin_tx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, false);
-        ncclGin gin_rx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true);
+        const int wg = (kRtNumWg == 1)
+                           ? 0
+                           : static_cast<int>(threadIdx.x / static_cast<unsigned int>(kRtWgTotalThreads));
+        const size_t tid = (kRtNumWg == 1)
+                               ? static_cast<size_t>(threadIdx.x)
+                               : static_cast<size_t>(threadIdx.x % static_cast<unsigned int>(kRtWgTotalThreads));
+        const int comp_bar = wg + 1;
+        const int wg_bar = (kRtNumWg == 1) ? 0 : (wg + 3);
+
+        size_t wg_u_start = sm_u_start;
+        size_t wg_u_end = sm_u_end;
+        if constexpr (kRtNumWg == 2) {
+            const size_t sm_pairs = sm_units >> 1;
+            const size_t half_pairs = (sm_pairs + 1ULL) >> 1;
+            const size_t split_u = half_pairs << 1;
+            const size_t clamped_split = (split_u < sm_units) ? split_u : sm_units;
+            if (wg == 0) {
+                wg_u_end = sm_u_start + clamped_split;
+            } else {
+                wg_u_start = sm_u_start + clamped_split;
+            }
+        }
+        const size_t wg_units = wg_u_end - wg_u_start;
+
+        ncclGin gin_tx = (kRtNumWg == 1)
+                             ? rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, false)
+                             : rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, wg != 0);
+        ncclGin gin_rx = (kRtNumWg == 1)
+                             ? rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true)
+                             : gin_tx;
         ncclTeam world = ncclTeamWorld(devComm);
 
-        const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0));
-        const bool ccw = (num_sms >= 2) && (kNumRanks >= 2) && ((sm_id & 1) != 0);
+        const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg));
+        const bool ccw = (kRtNumWg == 2)
+                             ? ((kNumRanks >= 2) && (((sm_id + wg) & 1) != 0))
+                             : ((num_sms >= 2) && (kNumRanks >= 2) && ((sm_id & 1) != 0));
         const int rdma_next = ccw
                                   ? (rank == 0 ? (kNumRanks - 1) : (rank - 1))
                                   : (rank == kNumRanks - 1 ? 0 : (rank + 1));
         const int rdma_prev = ccw
                                   ? (rank == kNumRanks - 1 ? 0 : (rank + 1))
                                   : (rank == 0 ? (kNumRanks - 1) : (rank - 1));
-        const uint32_t data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, 0);
-        const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, 0);
+        const uint32_t data_sig_idx = rs_inter_data_sig_idx<kWG>(sm_id, wg);
+        const uint32_t ack_sig_idx = rs_inter_ack_sig_idx<kWG>(sm_id, wg);
 
         constexpr size_t kTargetSegs = (kRdmaOpt == 0) ? 2ULL : ((kRdmaOpt == 2) ? 8ULL : 4ULL);
         constexpr size_t kRdmaMinBytes = (kRdmaOpt >= 2) ? 32768ULL : 65536ULL;
         constexpr int kEffRdmaSubKb = (kRdmaSubKb > 0) ? kRdmaSubKb : kRingSubKb;
-        constexpr size_t kMaxRdmaSlotBytes = kWgStride * kSlotBytes;
+        constexpr size_t kMaxRdmaSlotBytes = (kWgStride / static_cast<size_t>(kRtNumWg)) * kSlotBytes;
         constexpr size_t kAutoMaxRdmaBytes =
             (kRdmaOpt >= 1) ? ((524288ULL < kMaxRdmaSlotBytes) ? 524288ULL : kMaxRdmaSlotBytes) : kSlotBytes;
         constexpr size_t kAvailSlotUnits =
@@ -2515,7 +2558,7 @@ pace_reduce_scatter_tma_ring(
                 ? ((total_in_bytes <= 96ULL * 1024ULL * 1024ULL) ? 131072ULL : 524288ULL)
                 : 0ULL;
         const size_t eff_slot_units = rs_tma_select_eff_slot_units(
-            sm_units, kAvailSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs,
+            wg_units, kAvailSlotUnits, kChunkUnits, kWireUnitBytes, kTargetSegs,
             kRdmaMinBytes, rdma_cap_bytes, kEffRdmaSubKb);
         const size_t eff_rdma_slot_bytes = eff_slot_units * kWireUnitBytes;
         const bool use_wide_rdma_slot = (eff_slot_units > kSlotUnits);
@@ -2523,8 +2566,8 @@ pace_reduce_scatter_tma_ring(
         constexpr size_t kLead64Units = 65536ULL / kWireUnitBytes;
         constexpr size_t kTail64Units = 65536ULL / kWireUnitBytes;
         const size_t lead_units =
-            (kRdmaRingLead64 && eff_slot_units > kLead64Units && sm_units > kLead64Units) ? kLead64Units : 0ULL;
-        const size_t rem_after_lead = sm_units - lead_units;
+            (kRdmaRingLead64 && eff_slot_units > kLead64Units && wg_units > kLead64Units) ? kLead64Units : 0ULL;
+        const size_t rem_after_lead = wg_units - lead_units;
         const size_t natural_last = (eff_slot_units > 0ULL) ? (rem_after_lead % eff_slot_units) : 0ULL;
         const bool natural_last_small = (natural_last > 0ULL && natural_last <= kTail64Units);
         const size_t tail_units =
@@ -2536,65 +2579,77 @@ pace_reduce_scatter_tma_ring(
         const size_t lead_segs = (lead_units > 0ULL) ? 1ULL : 0ULL;
         const size_t tail_segs = (tail_units > 0ULL) ? 1ULL : 0ULL;
         const size_t mid_segs = ceil_div<size_t>(mid_units, eff_slot_units);
-        const size_t my_segs = (sm_units == 0ULL) ? 0ULL : (lead_segs + mid_segs + tail_segs);
+        const size_t my_segs = (wg_units == 0ULL) ? 0ULL : (lead_segs + mid_segs + tail_segs);
 
         auto get_seg_range = [&](size_t s_idx, size_t& seg_u_off, size_t& seg_units) {
             if (lead_units > 0ULL && s_idx == 0ULL) {
-                seg_u_off = sm_u_start;
+                seg_u_off = wg_u_start;
                 seg_units = lead_units;
             } else if (tail_units > 0ULL && s_idx == my_segs - 1ULL) {
-                seg_u_off = sm_u_end - tail_units;
+                seg_u_off = wg_u_end - tail_units;
                 seg_units = tail_units;
             } else {
                 const size_t m_idx = s_idx - lead_segs;
                 const size_t m_off = m_idx * eff_slot_units;
                 const size_t m_rem = mid_units - m_off;
-                seg_u_off = sm_u_start + lead_units + m_off;
+                seg_u_off = wg_u_start + lead_units + m_off;
                 seg_units = (m_rem < eff_slot_units) ? m_rem : eff_slot_units;
             }
         };
 
         auto mode3_send_off = [&](int slot) -> size_t {
-            if (use_wide_rdma_slot) {
+            if constexpr (kRtNumWg == 2) {
                 return static_cast<size_t>(sm_id) * kSmHalfBytes +
+                       static_cast<size_t>(wg) * kWgHalfBytes +
                        static_cast<size_t>(slot) * eff_rdma_slot_bytes;
+            } else {
+                if (use_wide_rdma_slot) {
+                    return static_cast<size_t>(sm_id) * kSmHalfBytes +
+                           static_cast<size_t>(slot) * eff_rdma_slot_bytes;
+                }
+                return rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
+                    alloc_sms, sm_id, 0, slot);
             }
-            return rs_rdma_send_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                alloc_sms, sm_id, 0, slot);
         };
         auto mode3_recv_off = [&](int slot) -> size_t {
-            if (use_wide_rdma_slot) {
+            if constexpr (kRtNumWg == 2) {
                 return static_cast<size_t>(alloc_sms + sm_id) * kSmHalfBytes +
+                       static_cast<size_t>(wg) * kWgHalfBytes +
                        static_cast<size_t>(slot) * eff_rdma_slot_bytes;
+            } else {
+                if (use_wide_rdma_slot) {
+                    return static_cast<size_t>(alloc_sms + sm_id) * kSmHalfBytes +
+                           static_cast<size_t>(slot) * eff_rdma_slot_bytes;
+                }
+                return rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
+                    alloc_sms, sm_id, 0, slot);
             }
-            return rs_rdma_recv_byte_offset<kSlotBytes, kNumLocalRanks, kNvlRing, kRdmaRing, kUseWG, kWG>(
-                alloc_sms, sm_id, 0, slot);
         };
 
         auto* gin_win_u8 = reinterpret_cast<uint8_t*>(gin_win_ptr);
-        const size_t tid = static_cast<size_t>(threadIdx.x);
 
-        uint64_t* layout_ptr = rs_ring_layout_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0);
-        const uint64_t cur_layout = (static_cast<uint64_t>(eff_rdma_slot_bytes) << 2u) | 1ULL;
+        uint64_t* layout_ptr = rs_ring_layout_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
+        const uint64_t cur_layout =
+            (static_cast<uint64_t>(eff_rdma_slot_bytes) << 3u) |
+            (static_cast<uint64_t>(kRtNumWg) << 1u) | 1ULL;
         const uint64_t prev_layout = __ldg(layout_ptr);
         if (prev_layout != 0ULL && prev_layout != cur_layout && gstart > 0ULL) {
             if (tid == 0ULL) {
                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
                     gin_rx, ack_sig_idx, gstart * static_cast<uint64_t>(kNumNodes - 1),
-                    rank, rdma_next, cuda_device_id, "_w_lchg", 0,
+                    rank, rdma_next, cuda_device_id, "_w_lchg", wg,
                     devComm, local_rank, node_id, arrival_sig_base, round_n);
             }
-            __syncthreads();
+            asm volatile("bar.sync %0, %1;" :: "r"(wg_bar), "n"(kRtWgTotalThreads) : "memory");
         }
 
         if constexpr (kRdmaRingPwActive) {
-            constexpr int kRtTotalThreads = kRtThreads + 32;
             if constexpr (kRdmaRingGinPw) {
                 if (tid == 0ULL) {
-                    s_ring_gin_q.head = 0u;
-                    s_ring_gin_q.tail = 0u;
+                    s_ring_gin_q[wg].head = 0u;
+                    s_ring_gin_q[wg].tail = 0u;
                 }
-                asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                asm volatile("bar.sync %0, %1;" :: "r"(wg_bar), "n"(kRtWgTotalThreads) : "memory");
             }
             if (tid < static_cast<size_t>(kRtThreads)) {
                 uint64_t cached_data_sig = 0ULL;
@@ -2645,7 +2700,7 @@ pace_reduce_scatter_tma_ring(
                                 }
                             }
                         }
-                        asm volatile("bar.sync 1, %0;" :: "n"(kRtThreads) : "memory");
+                        asm volatile("bar.sync %0, %1;" :: "r"(comp_bar), "n"(kRtThreads) : "memory");
 
                         const uint8_t* src_peer = has_peer_in ? (gin_win_u8 + mode3_recv_off(read_slot)) : nullptr;
                         uint8_t* dst_seg = is_final_out ? (out_base + seg_u_off * kOutUnitBytes)
@@ -2697,23 +2752,23 @@ pace_reduce_scatter_tma_ring(
                         }
 
                         if constexpr (kRdmaRingGinPw) {
-                            asm volatile("bar.sync 1, %0;" :: "n"(kRtThreads) : "memory");
+                            asm volatile("bar.sync %0, %1;" :: "r"(comp_bar), "n"(kRtThreads) : "memory");
                             if (tid == 0ULL && (!is_final_out || has_peer_in)) {
                                 const uint32_t flags =
                                     ((!is_final_out) ? kRsGinFlagPut : 0u) |
                                     (has_peer_in ? kRsGinFlagAck : 0u);
                                 const uint64_t dst_off = (!is_final_out) ? static_cast<uint64_t>(mode3_recv_off(write_slot)) : 0ULL;
                                 const uint64_t src_off = (!is_final_out) ? static_cast<uint64_t>(mode3_send_off(write_slot)) : 0ULL;
-                                rs_gin_ring_push(&s_ring_gin_q, q_head, dst_off, src_off,
+                                rs_gin_ring_push(&s_ring_gin_q[wg], q_head, dst_off, src_off,
                                                  static_cast<uint32_t>(seg_wire_bytes), flags);
                             }
                         } else {
-                            asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                            asm volatile("bar.sync %0, %1;" :: "r"(wg_bar), "n"(kRtWgTotalThreads) : "memory");
                         }
                     });
                 if constexpr (kRdmaRingGinPw) {
                     if (tid == 0ULL) {
-                        rs_gin_ring_push(&s_ring_gin_q, q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
+                        rs_gin_ring_push(&s_ring_gin_q[wg], q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
                     }
                 }
             } else {
@@ -2721,24 +2776,29 @@ pace_reduce_scatter_tma_ring(
                     if (tid == static_cast<size_t>(kRtThreads)) {
                         uint32_t q_tail = 0u;
                         for (;;) {
-                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q, q_tail);
+                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q[wg], q_tail);
                             if (t.flags & kRsGinFlagQuit) {
                                 break;
                             }
+                            if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                                rs_gin_lock(&s_gin_lock);
+                            }
                             if (t.flags & kRsGinFlagPut) {
-                                rs_fence_release_sys();
                                 gin_tx.put(world, rdma_next, gin_win, static_cast<size_t>(t.dst_off),
                                            gin_win, static_cast<size_t>(t.src_off),
                                            static_cast<size_t>(t.nbytes), ncclGin_SignalInc{data_sig_idx},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                           cuda::thread_scope_system, cuda::thread_scope_device,
-                                           ncclGinOptFlagsDefault);
+                                           cuda::thread_scope_device, cuda::thread_scope_system,
+                                           kGinOptFlags);
                             }
                             if (t.flags & kRsGinFlagAck) {
                                 gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
                                               ncclCoopThread{}, ncclGin_None{},
                                               cuda::thread_scope_system, cuda::thread_scope_device,
-                                              ncclGinOptFlagsDefault);
+                                              kGinOptFlags);
+                            }
+                            if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                                rs_gin_unlock(&s_gin_lock);
                             }
                         }
                     }
@@ -2756,39 +2816,44 @@ pace_reduce_scatter_tma_ring(
                             const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
                             const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
 
-                            asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                            asm volatile("bar.sync %0, %1;" :: "r"(wg_bar), "n"(kRtWgTotalThreads) : "memory");
                             if (tid == static_cast<size_t>(kRtThreads) && (!is_final_out || has_peer_in)) {
+                                if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                                    rs_gin_lock(&s_gin_lock);
+                                }
                                 if (!is_final_out) {
-                                    rs_fence_release_sys();
                                     const size_t dst_off = mode3_recv_off(write_slot);
                                     const size_t src_off = mode3_send_off(write_slot);
                                     gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
                                                seg_wire_bytes, ncclGin_SignalInc{data_sig_idx},
                                                ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                               cuda::thread_scope_system, cuda::thread_scope_device,
-                                               ncclGinOptFlagsDefault);
+                                               cuda::thread_scope_device, cuda::thread_scope_system,
+                                               kGinOptFlags);
                                 }
                                 if (has_peer_in) {
                                     gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
                                                   ncclCoopThread{}, ncclGin_None{},
                                                   cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  kGinOptFlags);
+                                }
+                                if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                                    rs_gin_unlock(&s_gin_lock);
                                 }
                             }
                         });
                 }
             }
 
-            asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+            asm volatile("bar.sync %0, %1;" :: "r"(wg_bar), "n"(kRtWgTotalThreads) : "memory");
             if (tid == 0ULL && my_segs > 0) {
                 if constexpr (!kRdmaNoExitAck) {
                     const uint64_t final_rdma_ack =
                         (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                        gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", wg,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
-                st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0),
+                st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                              gstart + static_cast<uint64_t>(my_segs));
                 st_na_global(layout_ptr, cur_layout);
             }
@@ -2828,7 +2893,7 @@ pace_reduce_scatter_tma_ring(
                             devComm, local_rank, node_id, arrival_sig_base, round_n);
                     }
                 }
-                __syncthreads();
+                asm volatile("bar.sync %0, %1;" :: "r"(comp_bar), "n"(kRtThreads) : "memory");
 
                 const uint8_t* src_peer = has_peer_in ? (gin_win_u8 + mode3_recv_off(read_slot)) : nullptr;
                 uint8_t* dst_seg = is_final_out ? (out_base + seg_u_off * kOutUnitBytes)
@@ -2879,33 +2944,42 @@ pace_reduce_scatter_tma_ring(
                     }
                 }
 
-                if (!is_final_out) {
-                    __threadfence_system();
-                }
-                __syncthreads();
+                asm volatile("bar.sync %0, %1;" :: "r"(comp_bar), "n"(kRtThreads) : "memory");
 
-                if (threadIdx.x == 0 && (!is_final_out || has_peer_in)) {
+                if (tid == 0ULL && (!is_final_out || has_peer_in)) {
+                    if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                        rs_gin_lock(&s_gin_lock);
+                    }
                     if (!is_final_out) {
                         const size_t dst_off = mode3_recv_off(write_slot);
                         const size_t src_off = mode3_send_off(write_slot);
                         gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
-                                   seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
+                                   seg_wire_bytes, ncclGin_SignalInc{data_sig_idx},
+                                   ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                   cuda::thread_scope_device, cuda::thread_scope_system,
+                                   kGinOptFlags);
                     }
                     if (has_peer_in) {
-                        gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
+                        gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
+                                      ncclCoopThread{}, ncclGin_None{},
+                                      cuda::thread_scope_system, cuda::thread_scope_device,
+                                      kGinOptFlags);
+                    }
+                    if constexpr (kRtNumWg > 1 && !kGinSplitCtx) {
+                        rs_gin_unlock(&s_gin_lock);
                     }
                 }
             });
 
-        if (threadIdx.x == 0 && my_segs > 0) {
+        if (tid == 0ULL && my_segs > 0) {
             if constexpr (!kRdmaNoExitAck) {
                 const uint64_t final_rdma_ack =
                     (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", wg,
                     devComm, local_rank, node_id, arrival_sig_base, round_n);
             }
-            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0),
+            st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                          gstart + static_cast<uint64_t>(my_segs));
             st_na_global(layout_ptr, cur_layout);
         }
@@ -4924,7 +4998,6 @@ pace_reduce_scatter_tma_ring(
     //   - Ring-TMA: Bidirectional Pipelined RDMA Ring with Split TX/RX GIN & adaptive sub-slot
     // =========================================================================
     else if constexpr (kNumNodes > 1 && kNumLocalRanks == 1) {
-        const bool can_split_gin = rs_gin_can_split<kGinSplitCtx>(devComm);
         ncclGin gin_tx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, false);
         ncclGin gin_rx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true);
         ncclTeam world = ncclTeamWorld(devComm);
@@ -5043,7 +5116,6 @@ pace_reduce_scatter_tma_ring(
                                     ++released_iter;
                                 }
                                 asm volatile("fence.proxy.async.global;" ::: "memory");
-                                asm volatile("fence.acq_rel.sys;" ::: "memory");
                                 pre_issued = true;
                             } else {
                                 tma_store_wait_complete<0>();
@@ -5052,7 +5124,6 @@ pace_reduce_scatter_tma_ring(
                                     ++released_iter;
                                 }
                                 asm volatile("fence.proxy.async.global;" ::: "memory");
-                                asm volatile("fence.acq_rel.sys;" ::: "memory");
                                 pre_issued = false;
                             }
                         } else {
@@ -5062,19 +5133,24 @@ pace_reduce_scatter_tma_ring(
                                 ++released_iter;
                             }
                             asm volatile("fence.proxy.async.global;" ::: "memory");
-                            asm volatile("fence.acq_rel.sys;" ::: "memory");
                         }
                         store_iter = peer_end_iter;
                         const uint32_t sig_id =
                             kRdmaOoo ? (dir_ooo_base + static_cast<uint32_t>(sender_slot_at_dst)) : dir_data_sig_idx;
                         if constexpr (kRdmaOoo) {
-                            if (!can_split_gin) rs_gin_lock(&s_gin_lock);
+                            if constexpr (!kGinSplitCtx) rs_gin_lock(&s_gin_lock);
                             gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
-                                       seg_wire_bytes, ncclGin_SignalInc{sig_id});
-                            if (!can_split_gin) rs_gin_unlock(&s_gin_lock);
+                                       seg_wire_bytes, ncclGin_SignalInc{sig_id},
+                                       ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                       cuda::thread_scope_device, cuda::thread_scope_system,
+                                       kGinOptFlags);
+                            if constexpr (!kGinSplitCtx) rs_gin_unlock(&s_gin_lock);
                         } else {
                             gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
-                                       seg_wire_bytes, ncclGin_SignalInc{sig_id});
+                                       seg_wire_bytes, ncclGin_SignalInc{sig_id},
+                                       ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                       cuda::thread_scope_device, cuda::thread_scope_system,
+                                       kGinOptFlags);
                         }
                     }
                 } else {
@@ -5238,12 +5314,15 @@ pace_reduce_scatter_tma_ring(
                             rs_tma_comp_sync(comp_bar_id);
                         }
                         if (comp_tid == 0) {
-                            if (!can_split_gin) rs_gin_lock(&s_gin_lock);
+                            if constexpr (!kGinSplitCtx) rs_gin_lock(&s_gin_lock);
                             for (int p = 0; p < kDirPeers; ++p) {
                                 const int peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
-                                gin_rx.signal(world, peer, ncclGin_SignalInc{dir_ooo_ack_idx});
+                                gin_rx.signal(world, peer, ncclGin_SignalInc{dir_ooo_ack_idx},
+                                              ncclCoopThread{}, ncclGin_None{},
+                                              cuda::thread_scope_system, cuda::thread_scope_device,
+                                              kGinOptFlags);
                             }
-                            if (!can_split_gin) rs_gin_unlock(&s_gin_lock);
+                            if constexpr (!kGinSplitCtx) rs_gin_unlock(&s_gin_lock);
                         }
                     }
                 } else {
@@ -5256,7 +5335,10 @@ pace_reduce_scatter_tma_ring(
                         if (lane_id == 0) {
                             for (int p = 0; p < kDirPeers; ++p) {
                                 const int peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
-                                gin_rx.signal(world, peer, ncclGin_SignalInc{dir_ack_sig_idx});
+                                gin_rx.signal(world, peer, ncclGin_SignalInc{dir_ack_sig_idx},
+                                              ncclCoopThread{}, ncclGin_None{},
+                                              cuda::thread_scope_system, cuda::thread_scope_device,
+                                              kGinOptFlags);
                             }
                         }
                     } else {
@@ -5380,7 +5462,7 @@ pace_reduce_scatter_tma_ring(
                     if (lane_id == 0) {
                         uint32_t q_tail = 0u;
                         for (;;) {
-                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q, q_tail);
+                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q[0], q_tail);
                             if (t.flags & kRsGinFlagQuit) {
                                 break;
                             }
@@ -5389,14 +5471,14 @@ pace_reduce_scatter_tma_ring(
                                            gin_win, static_cast<size_t>(t.src_off),
                                            static_cast<size_t>(t.nbytes), ncclGin_SignalInc{data_sig_idx},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
-                                           cuda::thread_scope_system, cuda::thread_scope_device,
-                                           ncclGinOptFlagsDefault);
+                                           cuda::thread_scope_device, cuda::thread_scope_system,
+                                           kGinOptFlags);
                             }
                             if (t.flags & kRsGinFlagAck) {
                                 gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
                                               ncclCoopThread{}, ncclGin_None{},
                                               cuda::thread_scope_system, cuda::thread_scope_device,
-                                              ncclGinOptFlagsDefault);
+                                              kGinOptFlags);
                             }
                         }
                     }
@@ -5453,7 +5535,7 @@ pace_reduce_scatter_tma_ring(
                                     }
                                     dst_seg = gin_win_u8 + mode3_send_off(write_slot);
                                 }
-                                tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
+                                tma_store_step(dst_seg, seg_units, is_final_out, false);
                                 if (lane_id == 0 && (!is_final_out || has_peer_in)) {
                                     const uint32_t flags =
                                         ((!is_final_out) ? kRsGinFlagPut : 0u) |
@@ -5462,7 +5544,7 @@ pace_reduce_scatter_tma_ring(
                                         (!is_final_out) ? static_cast<uint64_t>(mode3_recv_off(write_slot)) : 0ULL;
                                     const uint64_t src_off =
                                         (!is_final_out) ? static_cast<uint64_t>(mode3_send_off(write_slot)) : 0ULL;
-                                    rs_gin_ring_push(&s_ring_gin_q, q_head, dst_off, src_off,
+                                    rs_gin_ring_push(&s_ring_gin_q[0], q_head, dst_off, src_off,
                                                      static_cast<uint32_t>(seg_wire_bytes), flags);
                                 }
                             } else {
@@ -5470,7 +5552,7 @@ pace_reduce_scatter_tma_ring(
                             }
                         });
                     if (wg_warp == kTmaStoreWarp && lane_id == 0) {
-                        rs_gin_ring_push(&s_ring_gin_q, q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
+                        rs_gin_ring_push(&s_ring_gin_q[0], q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
                     }
                 }
             } else {
@@ -5532,10 +5614,16 @@ pace_reduce_scatter_tma_ring(
                                     const size_t dst_off = mode3_recv_off(write_slot);
                                     const size_t src_off = mode3_send_off(write_slot);
                                     gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
-                                               seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
+                                               seg_wire_bytes, ncclGin_SignalInc{data_sig_idx},
+                                               ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                               cuda::thread_scope_system, cuda::thread_scope_system,
+                                               kGinOptFlags);
                                 }
                                 if (has_peer_in) {
-                                    gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
+                                    gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
+                                                  ncclCoopThread{}, ncclGin_None{},
+                                                  cuda::thread_scope_system, cuda::thread_scope_device,
+                                                  kGinOptFlags);
                                 }
                                 rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
                             }

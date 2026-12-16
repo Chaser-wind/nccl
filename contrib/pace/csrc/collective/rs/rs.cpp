@@ -679,7 +679,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (pp_sig_need_bytes <= 512ULL * 1024ULL);
         const bool peer_pull =
             peer_pull_fits &&
-            (resolve_rs_int_env("PACE_RS_PEER_PULL", /*default_val=*/1, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_PEER_PULL", /*default_val=*/0, /*max_val=*/1) != 0);
         const int peer_pull_sub_kb =
             peer_pull
                 ? resolve_rs_int_env("PACE_RS_PEER_PULL_SUB_KB", /*default_val=*/0, /*max_val=*/512)

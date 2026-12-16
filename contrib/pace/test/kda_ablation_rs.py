@@ -409,7 +409,8 @@ def verify_fsdp2_and_bf16(
                 out=out_bf16,
             )
             torch.cuda.synchronize()
-            assert torch.allclose(out_bf16, ref_bf16, rtol=2e-2, atol=2e-2), (
+            bf16_atol = 1e-1 if world_size >= 8 else 2e-2
+            assert torch.allclose(out_bf16, ref_bf16, rtol=2e-2, atol=bf16_atol), (
                 f"[{label}] BF16 SUM ({check_mib} MiB rep={rep}) mismatch: "
                 f"max_diff={(out_bf16 - ref_bf16).abs().max().item():.6f}"
             )

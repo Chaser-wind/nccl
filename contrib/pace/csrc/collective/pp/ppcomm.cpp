@@ -385,7 +385,7 @@ PPComm::PPComm(int rank,
         gin_exit_flush_ = resolve_bool_env("PACE_PP_GIN_EXIT_FLUSH", !gin_peer_ring_);
         gin_lead_chunk_ = resolve_pp_gin_lead_chunk(sm_opt);
         tma_l2_staging_ = resolve_bool_env("PACE_PP_TMA_L2_STAGING", sm_opt);
-        tma_2w_ = resolve_bool_env("PACE_PP_TMA_2W", false);
+        tma_2w_ = resolve_bool_env("PACE_PP_TMA_2W", sm_opt);
         use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
         tma_chunk_kb_ = resolve_pp_tma_chunk_kb(sm_opt);
         gin_sharing_mode_ = 0;

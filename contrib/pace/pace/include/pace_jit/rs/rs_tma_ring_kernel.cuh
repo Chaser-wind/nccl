@@ -3253,7 +3253,7 @@ pace_reduce_scatter_tma_ring(
                     const uint64_t need_ack =
                         (gstep + 1ULL - static_cast<uint64_t>(dir_ring)) * static_cast<uint64_t>(kDirPeers);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_tx, eff_ack_sig_idx, need_ack, rank, rank, cuda_device_id, "rdir_ack", 0,
+                        gin_rx, eff_ack_sig_idx, need_ack, rank, rank, cuda_device_id, "rdir_ack", 0,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
 
@@ -3292,7 +3292,7 @@ pace_reduce_scatter_tma_ring(
                                     uint32_t scan = remaining_mask;
                                     while (scan != 0u) {
                                         const int p_slot = __ffs(static_cast<int>(scan)) - 1;
-                                        if (gin_rx.readSignal(dir_ooo_base + static_cast<uint32_t>(p_slot)) >= ep) {
+                                        if (gin_tx.readSignal(dir_ooo_base + static_cast<uint32_t>(p_slot)) >= ep) {
                                             found = p_slot;
                                             break;
                                         }
@@ -3356,7 +3356,7 @@ pace_reduce_scatter_tma_ring(
                     } else {
                         if (comp_tid == 0) {
                             rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                gin_rx, dir_data_sig_idx, ep * static_cast<uint64_t>(kDirPeers),
+                                gin_tx, dir_data_sig_idx, ep * static_cast<uint64_t>(kDirPeers),
                                 rank, rank, cuda_device_id, "rdir_data", 0,
                                 devComm, local_rank, node_id, arrival_sig_base, round_n);
                         }
@@ -3372,7 +3372,7 @@ pace_reduce_scatter_tma_ring(
                 const uint64_t final_ack =
                     (init_dir_step + static_cast<uint64_t>(num_segs)) * static_cast<uint64_t>(kDirPeers);
                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_tx, eff_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
+                    gin_rx, eff_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                 st_na_global(dir_step_ptr, init_dir_step + static_cast<uint64_t>(num_segs));
             }
@@ -3466,7 +3466,7 @@ pace_reduce_scatter_tma_ring(
                         if (has_peer_in) {
                             if (lane_id == 0) {
                                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_rx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
+                                    gin_tx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
                                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                             }
                             src_peer = gin_win_u8 + mode3_recv_off(read_slot);
@@ -3477,7 +3477,7 @@ pace_reduce_scatter_tma_ring(
                         if (!is_final_out) {
                             if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
                                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_tx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                    gin_rx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
                                     rank, rdma_next, cuda_device_id, "_w_ack", _w,
                                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                             }
@@ -3506,7 +3506,7 @@ pace_reduce_scatter_tma_ring(
                 const uint64_t final_rdma_ack =
                     (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_tx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
                     devComm, local_rank, node_id, arrival_sig_base, round_n);
             }
 

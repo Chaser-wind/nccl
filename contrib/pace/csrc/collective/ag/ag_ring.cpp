@@ -1195,15 +1195,11 @@ void allgather_ring_func(
                 use_peer_pull = peer_pull_cap_ok;
                 use_hypernode_direct = false;
             }
-        } else if (env_is_auto(pp_env) && peer_pull_cap_ok) {
-            // Auto dispatch on single-node 1x4 NVLink: prefer 1-Hop L2-Hot Peer-Pull TMA
-            // (stages own slice once in local L2 << 126 MiB) with clean fallback to Dual-Ring.
-            use_peer_pull = true;
-            use_hypernode_direct = false;
         } else {
-            // PACE_AG_PEER_PULL=0 with auto direct/mode: use adaptive Dual-Ring TMA.
+            // Auto dispatch on single-node 1x4 NVLink: Dual-Ring TMA <= 128 MiB (365.8 / 616.4 GB/s)
+            // and 32K Direct-Push TMA > 128 MiB (680+ GB/s). Peer-Pull remains opt-in via env.
             use_peer_pull = false;
-            use_hypernode_direct = false;
+            use_hypernode_direct = (total_gathered_bytes > (128ull * 1024ull * 1024ull));
         }
     } else {
         if (peer_pull_cap_ok && !env_is_auto(pp_env) && env_is_true(pp_env)) {

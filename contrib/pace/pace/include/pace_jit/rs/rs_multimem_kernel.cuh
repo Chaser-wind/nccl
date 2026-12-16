@@ -1290,13 +1290,13 @@ pace_reduce_scatter_multimem(
                                     devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                                 if (has_rdma_out && rdma_push_seq >= static_cast<uint64_t>(kRdmaRing)) {
                                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                        gin_tx, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                        gin_rx, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
                                         rank, rdma_next_peer, cuda_device_id, "mm_rdma_ack", _n,
                                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                                 }
                                 if (has_rdma_in) {
                                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                        gin_rx, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
+                                        gin_tx, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
                                         cuda_device_id, "mm_rdma_data", _n,
                                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                                 }
@@ -1682,13 +1682,13 @@ pace_reduce_scatter_multimem(
                                 devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
                             if (has_rdma_out && rdma_push_seq >= static_cast<uint64_t>(kRdmaRing)) {
                                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_tx, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                    gin_rx, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
                                     rank, rdma_next_peer, cuda_device_id, "mm_rdma_ack", _n,
                                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                             }
                             if (has_rdma_in) {
                                 rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_rx, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
+                                    gin_tx, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
                                     cuda_device_id, "mm_rdma_data", _n,
                                     devComm, local_rank, node_id, arrival_sig_base, round_n);
                             }

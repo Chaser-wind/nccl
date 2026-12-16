@@ -107,15 +107,16 @@ def pace_env(overrides: Dict[str, str]):
                 os.environ[k] = v
 
 
-def get_comm_key(topo: str, env_cfg: Dict[str, str], default_sms: int) -> Tuple[str, str, str, str, int]:
+def get_comm_key(topo: str, env_cfg: Dict[str, str], default_sms: int) -> Tuple[str, str, str, str, str, int]:
     mm_env = str(env_cfg.get("PACE_RS_MULTIMEM", "auto")).lower()
     nlr4_auto = str(env_cfg.get("PACE_RS_NLR4_MM_AUTO", "auto")).lower()
     mm_per_sm_mb = str(env_cfg.get("PACE_RS_MM_PER_SM_MB", "auto")).lower()
     split_ctx = str(env_cfg.get("PACE_RS_GIN_SPLIT_CTX", "auto")).lower()
+    dt_2wg = str(env_cfg.get("PACE_RS_RDMA_DT_2WG", "0")).lower()
     eff_sms = int(env_cfg.get("_NUM_SMS", default_sms))
     if topo != "nvl4":
         nlr4_auto = "auto"
-    return (mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, eff_sms)
+    return (mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, dt_2wg, eff_sms)
 
 
 def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
@@ -624,7 +625,7 @@ def main() -> None:
             torch.cuda.synchronize()
             dist.barrier()
             comm_env: Dict[str, str] = {}
-            mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, eff_sms = want_comm_key
+            mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, _dt_2wg, eff_sms = want_comm_key
             if mm_env != "auto":
                 comm_env["PACE_RS_MULTIMEM"] = mm_env
             if nlr4_auto != "auto":

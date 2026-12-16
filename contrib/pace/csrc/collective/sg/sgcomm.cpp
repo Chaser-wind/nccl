@@ -96,9 +96,8 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                     }
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks == 1) {
-                // Pure RDMA (p2p_domain_size=1): allow A/B testing SM budget (e.g. 8/16/24/32),
-                // fixed put size (PACE_SG_RDMA_PUT_KB), & unroll, and size buffer for adaptive
-                // unsplit RDMA puts (128K @ 16M, 256K @ 64M, 512K @ 256M -> u=32).
+                // Pure RDMA (p2p_domain_size=1): default PACE_SG_RDMA_UNSPLIT=0 keeps eff_unroll=16
+                // (512 MiB comm buffer, 256 KiB per-SM slot supporting 32K/64K/128K/256K puts).
                 const int rdma_sms = parse_env_int("PACE_SG_RDMA_SMS", 0);
                 if (rdma_sms > 0) {
                     eff_num_sms = rdma_sms;
@@ -112,9 +111,9 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                         64, std::max<int>(1, static_cast<int>(ceil_div(static_cast<size_t>(rdma_put_kb), static_cast<size_t>(16)))));
                     eff_unroll = std::max<int>(eff_unroll, put_u);
                 } else if (tma_opt != 0 && comm.topo.num_ranks <= 32 && eff_num_sms <= 32) {
-                    const int rdma_unsplit = parse_env_int("PACE_SG_RDMA_UNSPLIT", 1);
+                    const int rdma_unsplit = parse_env_int("PACE_SG_RDMA_UNSPLIT", 0);
                     const int rdma_adaptive = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
-                    if (rdma_unsplit != 0 || rdma_adaptive != 0) {
+                    if (rdma_unsplit != 0 && rdma_adaptive != 0) {
                         const int rdma_large_u = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
                         if (rdma_large_u > eff_unroll) {
                             eff_unroll = rdma_large_u;

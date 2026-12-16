@@ -30,6 +30,8 @@
 #include <vector>
 #include <string>
 #include <stdexcept>
+#include <mutex>
+#include <unordered_map>
 #include "collective/sg/tensor_layout.hpp"
 
 // Signal buffer layout for SG kernel args:
@@ -42,6 +44,36 @@
 #define SG_ARGS_OFFSET (512 * 1024)  // 512KB offset into signal buffer for SG args
 
 namespace pace {
+
+namespace {
+
+std::mutex& sg_split_ctx_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const SGComm*, int>& sg_split_ctx_map() {
+    static std::unordered_map<const SGComm*, int> m;
+    return m;
+}
+
+void set_sg_comm_split_ctx(const SGComm* self, int val) {
+    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
+    sg_split_ctx_map()[self] = val;
+}
+
+int get_sg_comm_split_ctx(const SGComm* self) {
+    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
+    auto it = sg_split_ctx_map().find(self);
+    return (it != sg_split_ctx_map().end()) ? it->second : -1;
+}
+
+void erase_sg_comm_split_ctx(const SGComm* self) {
+    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
+    sg_split_ctx_map().erase(self);
+}
+
+}  // namespace
 
 SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, std::vector<int> topo_key, bool use_graph, bool force_graph_capture, int min_graph_nodes, bool d2d_over_p2p, int kernel_backend, int p2p_domain_size, int zero_sm_rdma_backend): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_graph(use_graph), force_graph_capture(force_graph_capture), min_graph_nodes(min_graph_nodes), d2d_over_p2p(d2d_over_p2p) {
     comm.transport.zero_sm_rdma_backend_req = static_cast<ZeroSmRdmaBackend>(zero_sm_rdma_backend);
@@ -183,6 +215,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         const bool want_split_ctx =
             (num_nodes > 1 && eff_num_sms > 0 &&
              parse_env_int("PACE_SG_GIN_SPLIT_CTX", tma_opt ? 1 : 0) != 0);
+        set_sg_comm_split_ctx(this, want_split_ctx ? 1 : 0);
         if (want_split_ctx) {
             comm.transport.gin_allow_shared_ctx = true;
             comm.transport.gin_qps = static_cast<uint32_t>(std::max<int>(GIN_QPS, 2 * eff_num_sms));
@@ -210,6 +243,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
 }
 
 SGComm::~SGComm() {
+    erase_sg_comm_split_ctx(this);
     clear_sg_zero_sm_graph_cache();
 }
 
@@ -349,7 +383,8 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             comm.launch.unroll, comm.launch.nvl_ring, comm.launch.rdma_ring, capture_round_n,
             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
             comm.transport.dev_comm, comm.launch.num_sms > 0 ? comm.launch.num_sms : 16, launch_stream,
-            scatter_dim, comm.launch.kernel_backend, static_cast<uint64_t>(size2 * esize));
+            scatter_dim, comm.launch.kernel_backend, static_cast<uint64_t>(size2 * esize),
+            get_sg_comm_split_ctx(this));
     } else {
         void* peer_scratch = nullptr;
         if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {

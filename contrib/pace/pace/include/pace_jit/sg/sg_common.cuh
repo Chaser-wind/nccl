@@ -899,4 +899,101 @@ __device__ __forceinline__ void sg_v8_self_copy(
     }
 }
 
+__device__ __forceinline__ uint32_t sg_ld_acquire_cta_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void sg_st_release_cta_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.cta.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+constexpr uint32_t kSgGinQSize = 8u;
+constexpr uint32_t kSgGinQMask = kSgGinQSize - 1u;
+
+struct alignas(16) SgGinTxTask {
+    uint64_t gslot;
+    int32_t dst_node;
+    uint32_t nbytes;
+};
+
+struct alignas(16) SgGinTxQueue {
+    SgGinTxTask items[kSgGinQSize];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t pad[2];
+};
+
+struct alignas(8) SgGinRxTask {
+    int32_t src_node;
+    uint32_t cnt;
+};
+
+struct alignas(16) SgGinRxQueue {
+    SgGinRxTask items[kSgGinQSize];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t pad[2];
+};
+
+__device__ __forceinline__ void sg_gin_tx_push(
+    SgGinTxQueue* q, uint32_t& local_head, uint64_t gslot, int32_t dst_node, uint32_t nbytes) {
+    while (local_head - sg_ld_acquire_cta_u32(&q->tail) >= kSgGinQSize) {}
+    const uint32_t idx = local_head & kSgGinQMask;
+    q->items[idx].gslot = gslot;
+    q->items[idx].dst_node = dst_node;
+    q->items[idx].nbytes = nbytes;
+    ++local_head;
+    sg_st_release_cta_u32(&q->head, local_head);
+}
+
+__device__ __forceinline__ SgGinTxTask sg_gin_tx_pop(SgGinTxQueue* q, uint32_t& local_tail) {
+    while (sg_ld_acquire_cta_u32(&q->head) == local_tail) {}
+    const uint32_t idx = local_tail & kSgGinQMask;
+    const SgGinTxTask t = q->items[idx];
+    ++local_tail;
+    sg_st_release_cta_u32(&q->tail, local_tail);
+    return t;
+}
+
+__device__ __forceinline__ bool sg_gin_tx_try_pop(
+    SgGinTxQueue* q, uint32_t& local_tail, SgGinTxTask& out) {
+    if (sg_ld_acquire_cta_u32(&q->head) == local_tail) return false;
+    const uint32_t idx = local_tail & kSgGinQMask;
+    out = q->items[idx];
+    ++local_tail;
+    sg_st_release_cta_u32(&q->tail, local_tail);
+    return true;
+}
+
+__device__ __forceinline__ void sg_gin_rx_push(
+    SgGinRxQueue* q, uint32_t& local_head, int32_t src_node, uint32_t cnt) {
+    while (local_head - sg_ld_acquire_cta_u32(&q->tail) >= kSgGinQSize) {}
+    const uint32_t idx = local_head & kSgGinQMask;
+    q->items[idx].src_node = src_node;
+    q->items[idx].cnt = cnt;
+    ++local_head;
+    sg_st_release_cta_u32(&q->head, local_head);
+}
+
+__device__ __forceinline__ SgGinRxTask sg_gin_rx_pop(SgGinRxQueue* q, uint32_t& local_tail) {
+    while (sg_ld_acquire_cta_u32(&q->head) == local_tail) {}
+    const uint32_t idx = local_tail & kSgGinQMask;
+    const SgGinRxTask t = q->items[idx];
+    ++local_tail;
+    sg_st_release_cta_u32(&q->tail, local_tail);
+    return t;
+}
+
+__device__ __forceinline__ bool sg_gin_rx_try_pop(
+    SgGinRxQueue* q, uint32_t& local_tail, SgGinRxTask& out) {
+    if (sg_ld_acquire_cta_u32(&q->head) == local_tail) return false;
+    const uint32_t idx = local_tail & kSgGinQMask;
+    out = q->items[idx];
+    ++local_tail;
+    sg_st_release_cta_u32(&q->tail, local_tail);
+    return true;
+}
+
 }  // namespace pace_sg

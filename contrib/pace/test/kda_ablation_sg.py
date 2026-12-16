@@ -34,6 +34,7 @@ ALL_PACE_SG_ENV_KEYS = (
     "PACE_SG_TMA_PIPE_SIG",
     "PACE_SG_GIN_OPT",
     "PACE_SG_GIN_SPLIT_CTX",
+    "PACE_SG_GIN_POST_WARP",
     "PACE_SG_DEFER_SELF",
     "PACE_SG_OOO_RECV",
     "PACE_SG_SELF_WARP",
@@ -247,14 +248,37 @@ def _verify_strided_and_multitensor(
         assert torch.equal(out, ref), f"[rank {rank}] ring-wraparound mismatch at rep={rep}"
 
 
+def _verify_mixed_size_sequence(
+    comm: SGComm, bench_data: Dict[int, dict], sizes: List[int], rank: int, name: str
+) -> None:
+    """Verify consecutive mixed-size calls on the SAME SGComm (catches GIN ctx polarity & gstart bugs)."""
+    avail = [mb for mb in (256, 64, 16, 256, 16, 64, 256, 16) if mb in bench_data]
+    if len(avail) < 2:
+        avail = list(sizes) + list(reversed(sizes))
+    for step, mb in enumerate(avail):
+        d = bench_data[mb]
+        out_s0g1 = torch.empty_like(d["ref_s0g1"])
+        comm.scatter_gather([d["x_s0g1"]], 0, 1, out=[out_s0g1])
+        torch.cuda.synchronize()
+        assert torch.equal(out_s0g1, d["ref_s0g1"]), (
+            f"[rank {rank}] {name} mixed-size step={step} ({mb}MiB) s0g1 mismatch!"
+        )
+        out_s1g0 = torch.empty_like(d["ref_s1g0"])
+        comm.scatter_gather([d["x_s1g0"]], 1, 0, out=[out_s1g0])
+        torch.cuda.synchronize()
+        assert torch.equal(out_s1g0, d["ref_s1g0"]), (
+            f"[rank {rank}] {name} mixed-size step={step} ({mb}MiB) s1g0 mismatch!"
+        )
+
+
 def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List[dict]:
-    """Return list of Wave 8 candidate specs: {name, num_sms, p2p, env, auto_default?}."""
+    """Return list of Wave 9 candidate specs: {name, num_sms, p2p, env, auto_default?}."""
     if topo == "nvl16":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
-            {"name": "w8_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w9_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w8_tma1w_clean",
+                "name": "w9_tma_u32_l2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
@@ -262,199 +286,243 @@ def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List
                     "PACE_SG_DIRECT_THREAD": "0",
                     "PACE_SG_TMA_2W": "0",
                     "PACE_SG_SELF_WARP": "0",
-                    "PACE_SG_DEFER_SELF": "0",
-                    "PACE_SG_L2_HOT": "0",
+                    "PACE_SG_MNNVL_UNROLL": "32",
+                    "PACE_SG_L2_HOT": "1",
                     "PACE_SG_OOO_RECV": "1",
                 },
             },
             {
-                "name": "w8_dt544_128k_r4_pw1",
+                "name": "w9_tma_u48_l2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_DT_THREADS": "512",
-                    "PACE_SG_DT_POST_WARP": "1",
-                    "PACE_SG_DT_SLOT_KB": "128",
-                    "PACE_SG_DT_RING": "4",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_SELF_WARP": "0",
+                    "PACE_SG_MNNVL_UNROLL": "48",
+                    "PACE_SG_L2_HOT": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
             {
-                "name": "w8_dt544_256k_r2_pw1",
+                "name": "w9_tma_u64_l2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_DT_THREADS": "512",
-                    "PACE_SG_DT_POST_WARP": "1",
-                    "PACE_SG_DT_SLOT_KB": "256",
-                    "PACE_SG_DT_RING": "2",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_SELF_WARP": "0",
+                    "PACE_SG_MNNVL_UNROLL": "64",
+                    "PACE_SG_L2_HOT": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
             {
-                "name": "w8_dt544_512k_r2_pw1",
+                "name": "w9_tma_u64_sb2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_DT_THREADS": "512",
-                    "PACE_SG_DT_POST_WARP": "1",
-                    "PACE_SG_DT_SLOT_KB": "512",
-                    "PACE_SG_DT_RING": "2",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_SELF_WARP": "0",
+                    "PACE_SG_MNNVL_UNROLL": "64",
+                    "PACE_SG_SIGNAL_BATCH": "2",
+                    "PACE_SG_L2_HOT": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
             {
-                "name": "w8_dt544_256k_r2_l2off",
+                "name": "w9_tma_u128_l2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_DT_THREADS": "512",
-                    "PACE_SG_DT_POST_WARP": "1",
-                    "PACE_SG_DT_SLOT_KB": "256",
-                    "PACE_SG_DT_RING": "2",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_SELF_WARP": "0",
+                    "PACE_SG_MNNVL_UNROLL": "128",
+                    "PACE_SG_MNNVL_RING": "2",
+                    "PACE_SG_L2_HOT": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "0",
-                },
-            },
-            {
-                "name": "w8_dt512_256k_r2_pw0",
-                "num_sms": 32,
-                "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_DT_THREADS": "512",
-                    "PACE_SG_DT_POST_WARP": "0",
-                    "PACE_SG_DT_SLOT_KB": "256",
-                    "PACE_SG_DT_RING": "2",
-                    "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
         ]
     if topo == "nvl4":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
-            {"name": "w8_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w9_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     if topo == "ib2x4":
         return [
             {"name": "baseline_16sm", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
-            {"name": "w8_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w9_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w8_tma1w_ref",
+                "name": "w9_tma1w_ref",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
                     "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "0",
                     "PACE_SG_SELF_WARP": "0",
                 },
             },
             {
-                "name": "w8_tma2w_s3",
+                "name": "w9_tma1w_ginpw",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_TMA_2W": "1",
-                    "PACE_SG_TMA_STAGES": "3",
-                    "PACE_SG_SELF_WARP": "1",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
+                    "PACE_SG_IB_UNROLL": "8",
+                    "PACE_SG_SELF_WARP": "0",
                 },
             },
             {
-                "name": "w8_tma2w_s2",
+                "name": "w9_tma1w_ginpw_u16",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_TMA_2W": "1",
-                    "PACE_SG_TMA_STAGES": "2",
-                    "PACE_SG_SELF_WARP": "1",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
+                    "PACE_SG_IB_LARGE_UNROLL": "16",
+                    "PACE_SG_SELF_WARP": "0",
+                },
+            },
+            {
+                "name": "w9_tma1w_ginpw_u24",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
+                    "PACE_SG_IB_LARGE_UNROLL": "24",
+                    "PACE_SG_SELF_WARP": "0",
+                },
+            },
+            {
+                "name": "w9_tma1w_splitctx",
+                "num_sms": 16,
+                "p2p": 0,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
+                    "PACE_SG_GIN_SPLIT_CTX": "1",
+                    "PACE_SG_IB_RING": "4",
+                    "PACE_SG_IB_LARGE_UNROLL": "16",
+                    "PACE_SG_SELF_WARP": "0",
                 },
             },
         ]
     if topo == "rdma2x4":
         return [
             {"name": "baseline_16sm", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "0"}},
-            {"name": "w8_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w9_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w8_tma1w_sub64",
+                "name": "w9_tma1w_sub64",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
                     "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "0",
                     "PACE_SG_RDMA_SUBSLOT_KB": "64",
                     "PACE_SG_RDMA_LEAD_KB": "0",
                     "PACE_SG_SELF_WARP": "0",
                 },
             },
             {
-                "name": "w8_tma1w_sub32",
+                "name": "w9_tma1w_ginpw_sub64",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
                     "PACE_SG_TMA_2W": "0",
-                    "PACE_SG_RDMA_SUBSLOT_KB": "32",
-                    "PACE_SG_RDMA_LEAD_KB": "0",
-                    "PACE_SG_SELF_WARP": "0",
-                },
-            },
-            {
-                "name": "w8_tma1w_lead32_sub64",
-                "num_sms": 16,
-                "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
                     "PACE_SG_RDMA_SUBSLOT_KB": "64",
-                    "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
                     "PACE_SG_SELF_WARP": "0",
                 },
             },
             {
-                "name": "w8_tma2w_sub32",
+                "name": "w9_tma1w_ginpw_lead32",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_TMA_2W": "1",
-                    "PACE_SG_RDMA_SUBSLOT_KB": "32",
-                    "PACE_SG_RDMA_LEAD_KB": "0",
-                    "PACE_SG_SELF_WARP": "1",
-                },
-            },
-            {
-                "name": "w8_tma2w_lead32_sub64",
-                "num_sms": 16,
-                "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
                     "PACE_SG_RDMA_SUBSLOT_KB": "64",
                     "PACE_SG_RDMA_LEAD_KB": "32",
-                    "PACE_SG_SELF_WARP": "1",
+                    "PACE_SG_SELF_WARP": "0",
+                },
+            },
+            {
+                "name": "w9_tma1w_ginpw_sub128",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
+                    "PACE_SG_GIN_POST_WARP": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "128",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
+                    "PACE_SG_SELF_WARP": "0",
+                },
+            },
+            {
+                "name": "w9_dt544_ginpw_sub64",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_DT_THREADS": "512",
+                    "PACE_SG_DT_POST_WARP": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "64",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
+                },
+            },
+            {
+                "name": "w9_dt544_ginpw_lead32",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_DT_THREADS": "512",
+                    "PACE_SG_DT_POST_WARP": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "64",
+                    "PACE_SG_RDMA_LEAD_KB": "32",
+                },
+            },
+            {
+                "name": "w9_dt544_ginpw_sub128",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_DT_THREADS": "512",
+                    "PACE_SG_DT_POST_WARP": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "128",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
                 },
             },
         ]
@@ -585,6 +653,7 @@ def main() -> None:
                 comm = SGComm(group, local_world_size, config=cfg)
             try:
                 _verify_strided_and_multitensor(comm, group, rank, world_size)
+                _verify_mixed_size_sequence(comm, bench_data, args.sizes, rank, name)
                 for mb in args.sizes:
                     d = bench_data[mb]
                     # 1. Contiguous s0g1 (10x consecutive strict torch.equal stress check)

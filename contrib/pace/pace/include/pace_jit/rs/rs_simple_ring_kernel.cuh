@@ -22,14 +22,29 @@ constexpr bool kSimpleRingBidir = false;
 #ifndef PACE_RS_HAS_SIMPLE_RING_THREADS
 constexpr int kSimpleRingThreads = 512;
 #endif
+#ifndef PACE_RS_HAS_SIMPLE_RING_POST_WARP
+constexpr bool kSimpleRingPostWarp = true;
+#endif
 }  // namespace pace_rs_cfg
 
 namespace pace_rs {
 
-constexpr int kRsSimpleRingSlots = 8;
-constexpr int kRsSimpleRingThreads =
+constexpr int kRsSimpleRingWorkers =
     (pace_rs_cfg::kSimpleRingThreads >= 640) ? 640 : 512;
-constexpr int kRsSimpleRingUnroll = (kRsSimpleRingThreads == 512) ? 4 : 2;
+constexpr bool kRsSimpleRingPostWarp = pace_rs_cfg::kSimpleRingPostWarp;
+constexpr int kRsSimpleRingTotalThreads =
+    kRsSimpleRingWorkers + (kRsSimpleRingPostWarp ? 32 : 0);
+constexpr int kRsSimpleRingUnroll = (kRsSimpleRingWorkers == 512) ? 4 : 2;
+
+template <int kWorkers>
+__device__ __forceinline__ void rs_sr_sub_barrier() {
+    asm volatile("bar.sync 1, %0;" :: "n"(kWorkers) : "memory");
+}
+
+template <int kTotalThreads>
+__device__ __forceinline__ void rs_sr_full_barrier() {
+    asm volatile("bar.sync 0, %0;" :: "n"(kTotalThreads) : "memory");
+}
 
 struct alignas(128) RsSimpleRingSig {
     uint64_t head;
@@ -77,24 +92,6 @@ __device__ __forceinline__ rs_sr_u32x8 rs_sr_ld_cs_u8(const rs_sr_u32x8* ptr) {
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
-#endif
-    return v;
-}
-
-__device__ __forceinline__ rs_sr_u32x8 rs_sr_ld_l2_u8(const rs_sr_u32x8* ptr) {
-    rs_sr_u32x8 v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    asm volatile(
-        "ld.global.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
-          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
-        : "l"(ptr));
-#else
-    const auto* p4 = reinterpret_cast<const uint4*>(ptr);
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
 #endif
     return v;
@@ -318,7 +315,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                a[u] = rs_sr_ld_l2_u8(f8 + idx);
+                a[u] = rs_sr_ld_cs_u8(f8 + idx);
                 b[u] = rs_sr_ld_cs_u8(s8 + idx);
             }
             #pragma unroll
@@ -334,7 +331,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
         }
         #pragma unroll 4
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
-            const rs_sr_u32x8 a = rs_sr_ld_l2_u8(f8 + idx);
+            const rs_sr_u32x8 a = rs_sr_ld_cs_u8(f8 + idx);
             const rs_sr_u32x8 b = rs_sr_ld_cs_u8(s8 + idx);
             const rs_sr_u32x8 r = rs_sr_bf16x16_reduce<kMul, kApplyPost>(b, a, extra_mul, post_scale);
             if constexpr (kIsFinal) {
@@ -352,7 +349,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                a[u] = rs_sr_ld_l2_u8(f8 + idx);
+                a[u] = rs_sr_ld_cs_u8(f8 + idx);
                 b[u] = rs_sr_ld_cs_i4(s4 + idx);
             }
             #pragma unroll
@@ -371,7 +368,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
             const float8 r = rs_f8_reduce<kMul, kApplyPost>(
                 rs_bf16x8_to_f8(rs_sr_ld_cs_i4(s4 + idx)),
-                rs_sr_u8_to_f8(rs_sr_ld_l2_u8(f8 + idx)),
+                rs_sr_u8_to_f8(rs_sr_ld_cs_u8(f8 + idx)),
                 extra_mul, post_scale);
             if constexpr (kIsFinal) {
                 rs_sr_st_cs_u8(d8 + idx, rs_sr_f8_to_u8(r));
@@ -388,7 +385,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                a[u] = rs_sr_ld_l2_u8(f8 + idx);
+                a[u] = rs_sr_ld_cs_u8(f8 + idx);
                 b[u] = rs_sr_ld_cs_u8(s8 + idx);
             }
             #pragma unroll
@@ -409,7 +406,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
             const float8 r = rs_f8_reduce<kMul, kApplyPost>(
                 rs_sr_u8_to_f8(rs_sr_ld_cs_u8(s8 + idx)),
-                rs_sr_u8_to_f8(rs_sr_ld_l2_u8(f8 + idx)),
+                rs_sr_u8_to_f8(rs_sr_ld_cs_u8(f8 + idx)),
                 extra_mul, post_scale);
             if constexpr (kIsFinal && kOutIsBF16) {
                 rs_st_cs_i4(d4 + idx, rs_f8_to_bf16x8(r));
@@ -440,7 +437,7 @@ __device__ __forceinline__ uint64_t rs_sr_wait_ge(
 
 }  // namespace pace_rs
 
-extern "C" __global__ void __launch_bounds__(pace_rs::kRsSimpleRingThreads, 1)
+extern "C" __global__ void __launch_bounds__(pace_rs::kRsSimpleRingTotalThreads, 1)
 pace_reduce_scatter_simple_ring(
     const float extra_mul,
     const float extra_post_mul,
@@ -459,8 +456,9 @@ pace_reduce_scatter_simple_ring(
     static_assert(kNumNodes == 1 && kNumLocalRanks >= 2 && kNumRanks == kNumLocalRanks,
                   "RS Simple-Ring requires single-node kNumLocalRanks >= 2");
     static_assert(kNvlRing >= 1, "RS Simple-Ring requires kNvlRing >= 1");
-    static_assert(kSimpleRingSliceKb == 64 || kSimpleRingSliceKb == 128 || kSimpleRingSliceKb == 256,
-                  "RS Simple-Ring slice size must be 64, 128, or 256 KiB");
+    static_assert(kSimpleRingSliceKb == 64 || kSimpleRingSliceKb == 128 ||
+                  kSimpleRingSliceKb == 256 || kSimpleRingSliceKb == 512,
+                  "RS Simple-Ring slice size must be 64, 128, 256, or 512 KiB");
     static_assert(kSimpleRingSlicesPerChunk == 1 || kSimpleRingSlicesPerChunk == 2 || kSimpleRingSlicesPerChunk == 4,
                   "RS Simple-Ring slices_per_chunk must be 1, 2, or 4");
 
@@ -481,9 +479,15 @@ pace_reduce_scatter_simple_ring(
     constexpr size_t kChunkUnits = kSliceUnits * static_cast<size_t>(kSimpleRingSlicesPerChunk);
     constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
     constexpr size_t kSmNvlBytes = kWgStride * static_cast<size_t>(kNvlRing) * kSlotBytes;
-    constexpr size_t kFifoTotalBytes = static_cast<size_t>(kRsSimpleRingSlots) * kSliceBytes;
-    static_assert(kSmNvlBytes >= kFifoTotalBytes, "Per-SM NVL buffer must hold 8 Simple-Ring FIFO slots");
+    constexpr int kSlots = (kSmNvlBytes >= 8ULL * kSliceBytes) ? 8 : 4;
+    constexpr size_t kFifoTotalBytes = static_cast<size_t>(kSlots) * kSliceBytes;
+    static_assert(kSmNvlBytes >= kFifoTotalBytes, "Per-SM NVL buffer must hold Simple-Ring FIFO slots");
     constexpr size_t kFifoBaseInSm = kSmNvlBytes - kFifoTotalBytes;
+    constexpr uint64_t kLayoutTag =
+        (static_cast<uint64_t>(kSliceBytes) << 4u) | static_cast<uint64_t>(kSlots);
+    constexpr int kWorkers = kRsSimpleRingWorkers;
+    constexpr int kTotalThreads = kRsSimpleRingTotalThreads;
+    constexpr bool kPostWarp = kRsSimpleRingPostWarp;
 
     const int sm_id = static_cast<int>(blockIdx.x);
     const int num_sms = static_cast<int>(gridDim.x);
@@ -509,10 +513,6 @@ pace_reduce_scatter_simple_ring(
                               ? ((local_rank == kNumLocalRanks - 1) ? 0 : (local_rank + 1))
                               : ((local_rank == 0) ? (kNumLocalRanks - 1) : (local_rank - 1));
 
-    const size_t sm_fifo_off = static_cast<size_t>(sm_id) * kSmNvlBytes + kFifoBaseInSm;
-    uint8_t* my_fifo = reinterpret_cast<uint8_t*>(gin_win_ptr) + sm_fifo_off;
-    uint8_t* next_fifo = rs_peer_data_ptr(next_rank, local_rank, gmem_barrier, gin_win_ptr, my_fifo);
-
     RsSimpleRingSig* my_sig =
         rs_simple_ring_sig_ptr<kSimpleRingBidir>(local_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id);
     RsSimpleRingSig* next_sig =
@@ -521,159 +521,350 @@ pace_reduce_scatter_simple_ring(
         rs_simple_ring_sig_ptr<kSimpleRingBidir>(prev_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id);
 
     const uint64_t init_step = ld_acquire_sys_global(&my_sig->local_step);
-    const uint64_t prev_stride = ld_acquire_sys_global(&my_sig->last_stride);
-
     uint64_t send_step = init_step;
     uint64_t recv_step = init_step;
-    uint64_t cached_head = init_step;
-    uint64_t cached_tail = 0ULL;
 
-    if (prev_stride != 0ULL && prev_stride != static_cast<uint64_t>(kSliceBytes) && init_step > 0ULL) {
-        if (tid == 0) {
-            cached_tail = rs_sr_wait_ge(
-                &my_sig->tail, init_step, rank, next_rank, cuda_device_id, "sr_stride", 0, round_n);
+    if constexpr (kPostWarp) {
+        if (tid < static_cast<size_t>(kWorkers)) {
+            const uint64_t prev_stride = ld_acquire_sys_global(&my_sig->last_stride);
+            uint64_t cached_head = init_step;
+            uint64_t cached_tail = 0ULL;
+
+            if (prev_stride != 0ULL && prev_stride != kLayoutTag && init_step > 0ULL) {
+                if (tid == 1ULL) {
+                    cached_tail = rs_sr_wait_ge(
+                        &my_sig->tail, init_step, rank, next_rank, cuda_device_id, "sr_stride", 0, round_n);
+                }
+            }
+
+            const size_t sm_fifo_off = static_cast<size_t>(sm_id) * kSmNvlBytes + kFifoBaseInSm;
+            uint8_t* my_fifo = reinterpret_cast<uint8_t*>(gin_win_ptr) + sm_fifo_off;
+            uint8_t* next_fifo = rs_peer_data_ptr(next_rank, local_rank, gmem_barrier, gin_win_ptr, my_fifo);
+
+            const auto* in_base = reinterpret_cast<const uint8_t*>(in_ptr);
+            auto* out_base = reinterpret_cast<uint8_t*>(out_ptr);
+            const size_t in_rank_stride = per_rank_elems * kInElemBytes;
+            const float inv_num_ranks = kNeedAvg ? (1.0f / static_cast<float>(kNumRanks)) : 1.0f;
+            const float post_scale = (kNeedAvg ? inv_num_ranks : 1.0f) * (kMul ? extra_post_mul : 1.0f);
+
+            for (size_t c_off = 0ULL; c_off < sm_units; c_off += kChunkUnits) {
+                const size_t cur_chunk_units =
+                    ((sm_units - c_off) < kChunkUnits) ? (sm_units - c_off) : kChunkUnits;
+
+                // Step j = 0: send in_buf[target_0] -> next_fifo
+                {
+                    const int target_0 = ccw
+                                             ? ((local_rank + 1) % kNumLocalRanks)
+                                             : ((local_rank + kNumLocalRanks - 1) % kNumLocalRanks);
+                    const uint8_t* src_rank = in_base + static_cast<size_t>(target_0) * in_rank_stride;
+                    for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                        const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                        if (s_rel >= cur_chunk_units) break;
+                        const size_t s_units =
+                            ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                        const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                        if (tid == 1ULL) {
+                            if (send_step >= static_cast<uint64_t>(kSlots) &&
+                                cached_tail + static_cast<uint64_t>(kSlots) <= send_step) {
+                                const uint64_t need_tail =
+                                    send_step + 1ULL - static_cast<uint64_t>(kSlots);
+                                cached_tail = rs_sr_wait_ge(
+                                    &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail0", 0, round_n);
+                            }
+                        }
+                        rs_sr_sub_barrier<kWorkers>();
+
+                        const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kSlots - 1));
+                        rs_sr_send_slice<kInIsBF16, kWireBF16, kMul, kWorkers, kRsSimpleRingUnroll>(
+                            src_rank + s_u_off * kInUnitBytes,
+                            next_fifo + wslot * kSliceBytes,
+                            s_units, extra_mul, tid);
+
+                        ++send_step;
+                        rs_sr_full_barrier<kTotalThreads>();
+                    }
+                }
+
+                // Steps j = 1 .. N - 2: recvReduceSend
+                for (int j = 1; j < kNumLocalRanks - 1; ++j) {
+                    const int target_j = ccw
+                                             ? ((local_rank + 1 + j) % kNumLocalRanks)
+                                             : ((local_rank + 2 * kNumLocalRanks - 1 - j) % kNumLocalRanks);
+                    const uint8_t* src_rank = in_base + static_cast<size_t>(target_j) * in_rank_stride;
+                    for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                        const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                        if (s_rel >= cur_chunk_units) break;
+                        const size_t s_units =
+                            ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                        const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                        if (tid == 0ULL) {
+                            const uint64_t need_head = recv_step + 1ULL;
+                            if (cached_head < need_head) {
+                                cached_head = rs_sr_wait_ge(
+                                    &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head", j, round_n);
+                            }
+                        } else if (tid == 1ULL) {
+                            if (send_step >= static_cast<uint64_t>(kSlots) &&
+                                cached_tail + static_cast<uint64_t>(kSlots) <= send_step) {
+                                const uint64_t need_tail =
+                                    send_step + 1ULL - static_cast<uint64_t>(kSlots);
+                                cached_tail = rs_sr_wait_ge(
+                                    &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail", j, round_n);
+                            }
+                        }
+                        rs_sr_sub_barrier<kWorkers>();
+
+                        const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kSlots - 1));
+                        const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kSlots - 1));
+                        rs_sr_reduce_slice<
+                            kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, false,
+                            kWorkers, kRsSimpleRingUnroll>(
+                            src_rank + s_u_off * kInUnitBytes,
+                            my_fifo + rslot * kSliceBytes,
+                            next_fifo + wslot * kSliceBytes,
+                            s_units, extra_mul, post_scale, tid);
+
+                        ++send_step;
+                        ++recv_step;
+                        rs_sr_full_barrier<kTotalThreads>();
+                    }
+                }
+
+                // Step j = N - 1: recvReduceCopy -> out_buf
+                {
+                    const uint8_t* src_rank = in_base + static_cast<size_t>(local_rank) * in_rank_stride;
+                    for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                        const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                        if (s_rel >= cur_chunk_units) break;
+                        const size_t s_units =
+                            ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                        const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                        if (tid == 0ULL) {
+                            const uint64_t need_head = recv_step + 1ULL;
+                            if (cached_head < need_head) {
+                                cached_head = rs_sr_wait_ge(
+                                    &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head_f",
+                                    kNumLocalRanks - 1, round_n);
+                            }
+                        }
+                        rs_sr_sub_barrier<kWorkers>();
+
+                        const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kSlots - 1));
+                        rs_sr_reduce_slice<
+                            kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, true,
+                            kWorkers, kRsSimpleRingUnroll>(
+                            src_rank + s_u_off * kInUnitBytes,
+                            my_fifo + rslot * kSliceBytes,
+                            out_base + s_u_off * kOutUnitBytes,
+                            s_units, extra_mul, post_scale, tid);
+
+                        ++recv_step;
+                        rs_sr_full_barrier<kTotalThreads>();
+                    }
+                }
+            }
+        } else {
+            for (size_t c_off = 0ULL; c_off < sm_units; c_off += kChunkUnits) {
+                const size_t cur_chunk_units =
+                    ((sm_units - c_off) < kChunkUnits) ? (sm_units - c_off) : kChunkUnits;
+
+                for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                    const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                    if (s_rel >= cur_chunk_units) break;
+                    ++send_step;
+                    rs_sr_full_barrier<kTotalThreads>();
+                    if (tid == static_cast<size_t>(kWorkers)) {
+                        rs_fence_release_sys();
+                        rs_st_relaxed_sys_global(&next_sig->head, send_step);
+                    }
+                }
+
+                for (int j = 1; j < kNumLocalRanks - 1; ++j) {
+                    for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                        const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                        if (s_rel >= cur_chunk_units) break;
+                        ++send_step;
+                        ++recv_step;
+                        rs_sr_full_barrier<kTotalThreads>();
+                        if (tid == static_cast<size_t>(kWorkers)) {
+                            rs_fence_release_sys();
+                            rs_st_relaxed_sys_global(&next_sig->head, send_step);
+                            rs_st_relaxed_sys_global(&prev_sig->tail, recv_step);
+                        }
+                    }
+                }
+
+                for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                    const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                    if (s_rel >= cur_chunk_units) break;
+                    ++recv_step;
+                    rs_sr_full_barrier<kTotalThreads>();
+                    if (tid == static_cast<size_t>(kWorkers)) {
+                        st_release_sys_global(&prev_sig->tail, recv_step);
+                    }
+                }
+            }
+        }
+        rs_sr_full_barrier<kTotalThreads>();
+    } else {
+        const size_t sm_fifo_off = static_cast<size_t>(sm_id) * kSmNvlBytes + kFifoBaseInSm;
+        uint8_t* my_fifo = reinterpret_cast<uint8_t*>(gin_win_ptr) + sm_fifo_off;
+        uint8_t* next_fifo = rs_peer_data_ptr(next_rank, local_rank, gmem_barrier, gin_win_ptr, my_fifo);
+
+        const uint64_t prev_stride = ld_acquire_sys_global(&my_sig->last_stride);
+        uint64_t cached_head = init_step;
+        uint64_t cached_tail = 0ULL;
+
+        if (prev_stride != 0ULL && prev_stride != kLayoutTag && init_step > 0ULL) {
+            if (tid == 0ULL) {
+                cached_tail = rs_sr_wait_ge(
+                    &my_sig->tail, init_step, rank, next_rank, cuda_device_id, "sr_stride", 0, round_n);
+            }
+        }
+
+        const auto* in_base = reinterpret_cast<const uint8_t*>(in_ptr);
+        auto* out_base = reinterpret_cast<uint8_t*>(out_ptr);
+        const size_t in_rank_stride = per_rank_elems * kInElemBytes;
+        const float inv_num_ranks = kNeedAvg ? (1.0f / static_cast<float>(kNumRanks)) : 1.0f;
+        const float post_scale = (kNeedAvg ? inv_num_ranks : 1.0f) * (kMul ? extra_post_mul : 1.0f);
+
+        for (size_t c_off = 0ULL; c_off < sm_units; c_off += kChunkUnits) {
+            const size_t cur_chunk_units =
+                ((sm_units - c_off) < kChunkUnits) ? (sm_units - c_off) : kChunkUnits;
+
+            // Step j = 0: send in_buf[target_0] -> next_fifo
+            {
+                const int target_0 = ccw
+                                         ? ((local_rank + 1) % kNumLocalRanks)
+                                         : ((local_rank + kNumLocalRanks - 1) % kNumLocalRanks);
+                const uint8_t* src_rank = in_base + static_cast<size_t>(target_0) * in_rank_stride;
+                for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                    const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                    if (s_rel >= cur_chunk_units) break;
+                    const size_t s_units =
+                        ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                    const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                    if (tid == 0ULL) {
+                        if (send_step >= static_cast<uint64_t>(kSlots) &&
+                            cached_tail + static_cast<uint64_t>(kSlots) <= send_step) {
+                            const uint64_t need_tail =
+                                send_step + 1ULL - static_cast<uint64_t>(kSlots);
+                            cached_tail = rs_sr_wait_ge(
+                                &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail0", 0, round_n);
+                        }
+                    }
+                    __syncthreads();
+
+                    const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kSlots - 1));
+                    rs_sr_send_slice<kInIsBF16, kWireBF16, kMul, kWorkers, kRsSimpleRingUnroll>(
+                        src_rank + s_u_off * kInUnitBytes,
+                        next_fifo + wslot * kSliceBytes,
+                        s_units, extra_mul, tid);
+
+                    __syncthreads();
+                    ++send_step;
+                    if (tid == 0ULL) {
+                        st_release_sys_global(&next_sig->head, send_step);
+                    }
+                }
+            }
+
+            // Steps j = 1 .. N - 2: recvReduceSend
+            for (int j = 1; j < kNumLocalRanks - 1; ++j) {
+                const int target_j = ccw
+                                         ? ((local_rank + 1 + j) % kNumLocalRanks)
+                                         : ((local_rank + 2 * kNumLocalRanks - 1 - j) % kNumLocalRanks);
+                const uint8_t* src_rank = in_base + static_cast<size_t>(target_j) * in_rank_stride;
+                for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                    const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                    if (s_rel >= cur_chunk_units) break;
+                    const size_t s_units =
+                        ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                    const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                    if (tid == 0ULL) {
+                        const uint64_t need_head = recv_step + 1ULL;
+                        if (cached_head < need_head) {
+                            cached_head = rs_sr_wait_ge(
+                                &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head", j, round_n);
+                        }
+                        if (send_step >= static_cast<uint64_t>(kSlots) &&
+                            cached_tail + static_cast<uint64_t>(kSlots) <= send_step) {
+                            const uint64_t need_tail =
+                                send_step + 1ULL - static_cast<uint64_t>(kSlots);
+                            cached_tail = rs_sr_wait_ge(
+                                &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail", j, round_n);
+                        }
+                    }
+                    __syncthreads();
+
+                    const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kSlots - 1));
+                    const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kSlots - 1));
+                    rs_sr_reduce_slice<
+                        kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, false,
+                        kWorkers, kRsSimpleRingUnroll>(
+                        src_rank + s_u_off * kInUnitBytes,
+                        my_fifo + rslot * kSliceBytes,
+                        next_fifo + wslot * kSliceBytes,
+                        s_units, extra_mul, post_scale, tid);
+
+                    __syncthreads();
+                    ++send_step;
+                    ++recv_step;
+                    if (tid == 0ULL) {
+                        rs_fence_release_sys();
+                        rs_st_relaxed_sys_global(&next_sig->head, send_step);
+                        rs_st_relaxed_sys_global(&prev_sig->tail, recv_step);
+                    }
+                }
+            }
+
+            // Step j = N - 1: recvReduceCopy -> out_buf
+            {
+                const uint8_t* src_rank = in_base + static_cast<size_t>(local_rank) * in_rank_stride;
+                for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
+                    const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
+                    if (s_rel >= cur_chunk_units) break;
+                    const size_t s_units =
+                        ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
+                    const size_t s_u_off = sm_u_start + c_off + s_rel;
+
+                    if (tid == 0ULL) {
+                        const uint64_t need_head = recv_step + 1ULL;
+                        if (cached_head < need_head) {
+                            cached_head = rs_sr_wait_ge(
+                                &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head_f",
+                                kNumLocalRanks - 1, round_n);
+                        }
+                    }
+                    __syncthreads();
+
+                    const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kSlots - 1));
+                    rs_sr_reduce_slice<
+                        kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, true,
+                        kWorkers, kRsSimpleRingUnroll>(
+                        src_rank + s_u_off * kInUnitBytes,
+                        my_fifo + rslot * kSliceBytes,
+                        out_base + s_u_off * kOutUnitBytes,
+                        s_units, extra_mul, post_scale, tid);
+
+                    __syncthreads();
+                    ++recv_step;
+                    if (tid == 0ULL) {
+                        st_release_sys_global(&prev_sig->tail, recv_step);
+                    }
+                }
+            }
         }
     }
 
-    const auto* in_base = reinterpret_cast<const uint8_t*>(in_ptr);
-    auto* out_base = reinterpret_cast<uint8_t*>(out_ptr);
-    const size_t in_rank_stride = per_rank_elems * kInElemBytes;
-    const float inv_num_ranks = kNeedAvg ? (1.0f / static_cast<float>(kNumRanks)) : 1.0f;
-    const float post_scale = (kNeedAvg ? inv_num_ranks : 1.0f) * (kMul ? extra_post_mul : 1.0f);
-
-    for (size_t c_off = 0ULL; c_off < sm_units; c_off += kChunkUnits) {
-        const size_t cur_chunk_units =
-            ((sm_units - c_off) < kChunkUnits) ? (sm_units - c_off) : kChunkUnits;
-
-        // Step j = 0: send in_buf[target_0] -> next_fifo
-        {
-            const int target_0 = ccw
-                                     ? ((local_rank + 1) % kNumLocalRanks)
-                                     : ((local_rank + kNumLocalRanks - 1) % kNumLocalRanks);
-            const uint8_t* src_rank = in_base + static_cast<size_t>(target_0) * in_rank_stride;
-            for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
-                const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
-                if (s_rel >= cur_chunk_units) break;
-                const size_t s_units =
-                    ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
-                const size_t s_u_off = sm_u_start + c_off + s_rel;
-
-                if (tid == 0) {
-                    if (send_step >= static_cast<uint64_t>(kRsSimpleRingSlots) &&
-                        cached_tail + static_cast<uint64_t>(kRsSimpleRingSlots) <= send_step) {
-                        const uint64_t need_tail =
-                            send_step + 1ULL - static_cast<uint64_t>(kRsSimpleRingSlots);
-                        cached_tail = rs_sr_wait_ge(
-                            &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail0", 0, round_n);
-                    }
-                }
-                __syncthreads();
-
-                const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kRsSimpleRingSlots - 1));
-                rs_sr_send_slice<kInIsBF16, kWireBF16, kMul, kRsSimpleRingThreads, kRsSimpleRingUnroll>(
-                    src_rank + s_u_off * kInUnitBytes,
-                    next_fifo + wslot * kSliceBytes,
-                    s_units, extra_mul, tid);
-
-                __syncthreads();
-                ++send_step;
-                if (tid == 0) {
-                    st_release_sys_global(&next_sig->head, send_step);
-                }
-            }
-        }
-
-        // Steps j = 1 .. N - 2: recvReduceSend
-        for (int j = 1; j < kNumLocalRanks - 1; ++j) {
-            const int target_j = ccw
-                                     ? ((local_rank + 1 + j) % kNumLocalRanks)
-                                     : ((local_rank + 2 * kNumLocalRanks - 1 - j) % kNumLocalRanks);
-            const uint8_t* src_rank = in_base + static_cast<size_t>(target_j) * in_rank_stride;
-            for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
-                const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
-                if (s_rel >= cur_chunk_units) break;
-                const size_t s_units =
-                    ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
-                const size_t s_u_off = sm_u_start + c_off + s_rel;
-
-                if (tid == 0) {
-                    const uint64_t need_head = recv_step + 1ULL;
-                    if (cached_head < need_head) {
-                        cached_head = rs_sr_wait_ge(
-                            &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head", j, round_n);
-                    }
-                    if (send_step >= static_cast<uint64_t>(kRsSimpleRingSlots) &&
-                        cached_tail + static_cast<uint64_t>(kRsSimpleRingSlots) <= send_step) {
-                        const uint64_t need_tail =
-                            send_step + 1ULL - static_cast<uint64_t>(kRsSimpleRingSlots);
-                        cached_tail = rs_sr_wait_ge(
-                            &my_sig->tail, need_tail, rank, next_rank, cuda_device_id, "sr_tail", j, round_n);
-                    }
-                }
-                __syncthreads();
-
-                const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kRsSimpleRingSlots - 1));
-                const size_t wslot = static_cast<size_t>(send_step & static_cast<uint64_t>(kRsSimpleRingSlots - 1));
-                rs_sr_reduce_slice<
-                    kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, false,
-                    kRsSimpleRingThreads, kRsSimpleRingUnroll>(
-                    src_rank + s_u_off * kInUnitBytes,
-                    my_fifo + rslot * kSliceBytes,
-                    next_fifo + wslot * kSliceBytes,
-                    s_units, extra_mul, post_scale, tid);
-
-                __syncthreads();
-                ++send_step;
-                ++recv_step;
-                if (tid == 0) {
-                    rs_fence_release_sys();
-                    rs_st_relaxed_sys_global(&next_sig->head, send_step);
-                    rs_st_relaxed_sys_global(&prev_sig->tail, recv_step);
-                }
-            }
-        }
-
-        // Step j = N - 1: recvReduceCopy -> out_buf
-        {
-            const uint8_t* src_rank = in_base + static_cast<size_t>(local_rank) * in_rank_stride;
-            for (int s = 0; s < kSimpleRingSlicesPerChunk; ++s) {
-                const size_t s_rel = static_cast<size_t>(s) * kSliceUnits;
-                if (s_rel >= cur_chunk_units) break;
-                const size_t s_units =
-                    ((cur_chunk_units - s_rel) < kSliceUnits) ? (cur_chunk_units - s_rel) : kSliceUnits;
-                const size_t s_u_off = sm_u_start + c_off + s_rel;
-
-                if (tid == 0) {
-                    const uint64_t need_head = recv_step + 1ULL;
-                    if (cached_head < need_head) {
-                        cached_head = rs_sr_wait_ge(
-                            &my_sig->head, need_head, rank, prev_rank, cuda_device_id, "sr_head_f",
-                            kNumLocalRanks - 1, round_n);
-                    }
-                }
-                __syncthreads();
-
-                const size_t rslot = static_cast<size_t>(recv_step & static_cast<uint64_t>(kRsSimpleRingSlots - 1));
-                rs_sr_reduce_slice<
-                    kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, true,
-                    kRsSimpleRingThreads, kRsSimpleRingUnroll>(
-                    src_rank + s_u_off * kInUnitBytes,
-                    my_fifo + rslot * kSliceBytes,
-                    out_base + s_u_off * kOutUnitBytes,
-                    s_units, extra_mul, post_scale, tid);
-
-                __syncthreads();
-                ++recv_step;
-                if (tid == 0) {
-                    st_release_sys_global(&prev_sig->tail, recv_step);
-                }
-            }
-        }
-    }
-
-    if (tid == 0) {
+    if (tid == 0ULL) {
         st_na_global(&my_sig->local_step, send_step);
-        st_na_global(&my_sig->last_stride, static_cast<uint64_t>(kSliceBytes));
+        st_na_global(&my_sig->last_stride, kLayoutTag);
     }
 #else
     (void)extra_mul;

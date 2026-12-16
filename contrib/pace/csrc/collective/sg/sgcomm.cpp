@@ -202,10 +202,11 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                             eff_unroll = rdma_large_u;
                         }
                     } else if (rdma_unsplit == 0) {
-                        // Non-power-of-two L2-resident Pure RDMA buffer: u=6 (96 KiB slot) * r=4 = 100.7 MiB (< 126 MiB GB300 L2).
-                        const int subslot_kb = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", 96);
+                        // Pure RDMA streaming buffer (evict_first=true -> zero GPU L2 pollution):
+                        // u=8 (128 KiB slot) * R=8 supports adaptive 64 KiB (<=32 MiB) & 128 KiB (>32 MiB) puts.
+                        const int subslot_kb = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", 128);
                         const int need_u = std::min<int>(
-                            16, std::max<int>(6, static_cast<int>(ceil_div(static_cast<size_t>(subslot_kb), static_cast<size_t>(16)))));
+                            16, std::max<int>(4, static_cast<int>(ceil_div(static_cast<size_t>(subslot_kb), static_cast<size_t>(16)))));
                         eff_unroll = need_u;
                     }
                 }
@@ -213,7 +214,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 if (rdma_ring_ov > 0) {
                     eff_rdma_ring = rdma_ring_ov;
                 } else if (tma_opt != 0 && rdma_unsplit == 0 && comm.topo.num_ranks <= 32 && eff_num_sms <= 32) {
-                    eff_rdma_ring = 4;
+                    eff_rdma_ring = 8;
                 }
             }
         }

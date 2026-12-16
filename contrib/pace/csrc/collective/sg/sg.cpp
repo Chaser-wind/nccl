@@ -2842,8 +2842,8 @@ void scattergather_kernel_func(
                     }
                     const size_t work_slot_bytes = std::max<size_t>(
                         plan.tile_bytes, std::min<size_t>(raw_work_slot_bytes, slot_bytes));
-                    // Pure RDMA adaptive sub-slot inside L2-resident u=6 (96 KiB) buffer:
-                    // 64 KiB for <= 32 MiB (2 rounds/peer -> low latency), 96 KiB for > 32 MiB (fewer puts).
+                    // Pure RDMA adaptive sub-slot inside u=8, R=8 streaming buffer:
+                    // 64 KiB for <= 32 MiB (2 rounds/peer -> low latency), 128 KiB for > 32 MiB (fewer puts).
                     int subslot_bytes_i = subslot_bytes;
                     if (!env.has_rdma_subslot_kb && num_nodes > 1 && num_local_ranks == 1 &&
                         rdma_peer_shard == 0 && rdma_unsplit == 0 && rdma_put_kb <= 0 &&
@@ -2860,7 +2860,8 @@ void scattergather_kernel_func(
                         const size_t per_sm_peer_bytes = std::min<size_t>(
                             work_slot_bytes, ceil_div(chunk_bytes_i, static_cast<size_t>(num_sms)));
                         if (num_local_ranks == 1) {
-                            l2_stage_keep = 1;
+                            // Pure RDMA staging is DMA-read/written by ConnectX-8 over PCIe; evict_first avoids L2 snoop/pollution.
+                            l2_stage_keep = 0;
                         } else {
                             const size_t active_ib_bytes =
                                 static_cast<size_t>(num_sms) * static_cast<size_t>(num_ranks) * per_sm_peer_bytes * 2;

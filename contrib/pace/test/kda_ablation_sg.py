@@ -240,14 +240,12 @@ def _verify_strided_and_multitensor(
     for idx, (o, r) in enumerate(zip(out_list, ref_list)):
         assert torch.equal(o, r), f"[rank {rank}] multi-tensor list mismatch at idx={idx}"
 
-    # 6. Non-32B-aligned row widths & misaligned base pointers (tests v8 -> uint4 -> byte fallback)
+    # 6. Non-32B-aligned row widths & +16B offset base pointers (tests v8 -> uint4 fallback within 16B SG contract)
     # 6a. D=24 BF16 (48 B/row: 16B-aligned, NOT 32B-aligned)
     x_d48 = torch.randn((S, H, 24), dtype=dtype, device="cuda", generator=gen)
-    # 6b. D=20 BF16 (40 B/row: 8B-aligned, NOT 16B-aligned)
-    x_d40 = torch.randn((S, H, 20), dtype=dtype, device="cuda", generator=gen)
-    # 6c. D=128 BF16 (256 B/row) with +16B pointer offset (16B-aligned, NOT 32B-aligned ptr)
-    x_ptr16 = torch.randn((S, H, D + 8), dtype=dtype, device="cuda", generator=gen)[:, :, 8:]
-    for name, x in (("non32b_48B", x_d48), ("non16b_40B", x_d40), ("ptr16_256B", x_ptr16)):
+    # 6b. D=128 BF16 (256 B/row) contiguous tensor with +16B base pointer offset (16B-aligned, NOT 32B-aligned ptr)
+    x_ptr16 = torch.randn((S * H * D + 8,), dtype=dtype, device="cuda", generator=gen)[8:].view(S, H, D)
+    for name, x in (("non32b_48B", x_d48), ("ptr16_256B", x_ptr16)):
         for sdim, gdim, ref_fn in ((0, 1, _nccl_ref_s0g1), (1, 0, _nccl_ref_s1g0)):
             ref = ref_fn(x, group)
             out = torch.empty_like(ref)

@@ -950,7 +950,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const bool sr_post_warp =
             (resolve_rs_int_env("PACE_RS_SIMPLE_RING_POST_WARP", /*default_val=*/1, /*max_val=*/1) != 0);
         const bool sr_no_exit_wait =
-            (resolve_rs_int_env("PACE_RS_SRING_NO_EXIT_WAIT", /*default_val=*/1, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_SRING_NO_EXIT_WAIT", /*default_val=*/(num_local_ranks < 8) ? 1 : 0, /*max_val=*/1) != 0);
         const int sr_launch_threads = sr_threads + (sr_post_warp ? 32 : 0);
 
         RsSringDirtyState sr_dirty{};
@@ -1476,7 +1476,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (resolve_rs_int_env("PACE_RS_RDMA_NO_EXIT_ACK", /*default_val=*/1, /*max_val=*/1) != 0);
         const bool rdma_ring_ginpw =
             is_pure_rdma && (!rdma_direct) &&
-            (resolve_rs_int_env("PACE_RS_RDMA_RING_GINPW", /*default_val=*/1, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_RDMA_RING_GINPW", /*default_val=*/0, /*max_val=*/1) != 0);
         if (nlr4_thread_ring || rdma_ring_thr) {
             tma_num_wg = 1;
             smem_bytes = 0;

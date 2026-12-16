@@ -1265,7 +1265,7 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
     if (ds_env == nullptr || ds_env[0] == '\0') {
         ds_env = std::getenv("PACE_AG_SIMPLE_RING_DEFER_SELF");
     }
-    cfg.defer_self = (!env_is_auto(ds_env) && env_is_false(ds_env)) ? 0 : 1;
+    cfg.defer_self = (!env_is_auto(ds_env) && env_is_true(ds_env)) ? 1 : 0;
 
     return cfg;
 }

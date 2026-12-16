@@ -58,17 +58,14 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                              || std::strcmp(mm_env, "false") == 0 || std::strcmp(mm_env, "FALSE") == 0
                              || std::strcmp(mm_env, "off") == 0 || std::strcmp(mm_env, "OFF") == 0));
     const char* nlr4_mm_env = std::getenv("PACE_AG_NLR4_MM_AUTO");
-    const bool nlr4_mm_off = (nlr4_mm_env != nullptr && (std::strcmp(nlr4_mm_env, "0") == 0
-                              || std::strcmp(nlr4_mm_env, "false") == 0 || std::strcmp(nlr4_mm_env, "FALSE") == 0
-                              || std::strcmp(nlr4_mm_env, "off") == 0 || std::strcmp(nlr4_mm_env, "OFF") == 0));
-    const bool nlr4_mm_on = !nlr4_mm_off;
-    if (mm_env_auto && nlr4_mm_on && num_sms > 0 && num_ranks == num_local_ranks
-        && num_ranks >= 4 && num_ranks < 8) {
-        setenv("PACE_AG_INTERNAL_MM_AUTO_ON", "1", 1);
-        comm.transport.multimem_env_name = "PACE_AG_INTERNAL_MM_AUTO_ON";
-    } else {
-        comm.transport.multimem_env_name = "PACE_AG_MULTIMEM";
-    }
+    const bool nlr4_mm_on = (nlr4_mm_env != nullptr && (std::strcmp(nlr4_mm_env, "1") == 0
+                             || std::strcmp(nlr4_mm_env, "true") == 0 || std::strcmp(nlr4_mm_env, "TRUE") == 0
+                             || std::strcmp(nlr4_mm_env, "on") == 0 || std::strcmp(nlr4_mm_env, "ON") == 0));
+    comm.transport.multimem_env_name = (mm_env_auto && nlr4_mm_on && num_sms > 0
+                                        && num_ranks == num_local_ranks
+                                        && num_ranks >= 4 && num_ranks < 8)
+        ? "PACE_AG_NLR4_MM_AUTO"
+        : "PACE_AG_MULTIMEM";
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which
@@ -87,7 +84,7 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
             const bool nlr4_nvls_active = (comm.topo.nvl_local_ranks >= 8)
                 || (!mm_env_off && (!mm_env_auto || nlr4_mm_on));
             int per_sm_mb = (num_nodes == 1)
-                ? (nlr4_nvls_active ? 8 : 0)
+                ? (nlr4_nvls_active ? 4 : 0)
                 : ((comm.topo.nvl_local_ranks >= 8) ? 4 : 0);
             if (mb_env != nullptr && mb_env[0] != '\0'
                 && std::strcmp(mb_env, "auto") != 0 && std::strcmp(mb_env, "AUTO") != 0) {

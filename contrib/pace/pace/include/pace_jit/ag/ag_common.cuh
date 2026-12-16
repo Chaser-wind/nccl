@@ -181,7 +181,8 @@ struct SmBufferLayout {
 
 // Signal buffer layout (total SIGNAL_BYTES = 4 MiB, zero-initialized at Connect):
 //   [0, ~128 KiB)       : p2p_ptrs[0..Nlr-1] + Ring NVL sigs / ThreadCopy Direct-Push sigs
-//   [1 MiB, 1.5 MiB)    : per-SM persistent uint64_t ring_gstart[sm_id]
+//   [1 MiB, 1.25 MiB)   : per-SM persistent uint64_t ring_gstart[sm_id]
+//   [1.25 MiB, 1.5 MiB) : Simple-Ring 512T/640T v8.u32 per-SM head/tail/step (128B/SM)
 //   [1.5 MiB, 1664 KiB) : Bidirectional Dual-Ring TMA per-SM sigs + gstart (64B/SM)
 //   [1664 KiB, 1792 KiB): Direct-Thread 512T Pipelined Dual-Ring per-SM sigs + gstart (128B/SM)
 //   [1792 KiB, 2 MiB)   : Direct-Thread 512T 1-Hop Direct-Push per-SM peer sigs + gstart
@@ -193,6 +194,8 @@ struct SmBufferLayout {
 //   [3.75 MiB, 4 MiB)   : 1-Hop L2-Hot Peer-Pull TMA per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
 constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
+constexpr size_t kAgSimpleRingSigOffset = 1280ull * 1024ull;
+constexpr size_t kAgSimpleRingSigPerSmBytes = 128ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgThrBidirSigOffset = 1664ull * 1024ull;
@@ -204,11 +207,12 @@ constexpr size_t kAgMmMinPollSigPerSmBytes = 128ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
-static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
+static_assert(kAgRingGstartOffset < kAgSimpleRingSigOffset
+              && kAgSimpleRingSigOffset < kAgDualRingSigOffset
               && kAgDualRingSigOffset < kAgThrBidirSigOffset
               && kAgThrBidirSigOffset < kAgThrDirectSigOffset
               && kAgThrDirectSigOffset < 2ull * 1024ull * 1024ull,
-              "Dual-Ring/ThrBidir/ThrDirect signal offsets must be strictly ordered in (1 MiB, 2 MiB)");
+              "Simple-Ring/Dual-Ring/ThrBidir/ThrDirect signal offsets must be strictly ordered in (1 MiB, 2 MiB)");
 static_assert(2ull * 1024ull * 1024ull < kAgMultimemNoBarSigOffset
               && kAgMultimemNoBarSigOffset < kAgMmMinPollSigOffset
               && kAgMmMinPollSigOffset < kAgDirectPeerSigOffset,
@@ -269,6 +273,13 @@ __device__ __forceinline__ uint64_t* ag_rdma_direct_gstart_ptr(void* signal_buff
     return reinterpret_cast<uint64_t*>(
                reinterpret_cast<uint8_t*>(signal_buffer) + kAgRdmaDirectGstartOffset)
         + static_cast<size_t>(sm_id);
+}
+
+__device__ __forceinline__ uint64_t* ag_simple_ring_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgSimpleRingSigOffset
+        + static_cast<size_t>(sm_id) * kAgSimpleRingSigPerSmBytes);
 }
 
 __device__ __forceinline__ uint64_t* ag_dual_ring_sig_block_local(

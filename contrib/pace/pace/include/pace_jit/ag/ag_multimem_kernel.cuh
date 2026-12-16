@@ -1768,7 +1768,11 @@ pace_ag_multimem_kernel(
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            if constexpr (!kAgMmMinPoll) {
+            if constexpr (kAgMmMinPoll) {
+                ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                    mm_cons_step, mm_base_slot + sm_slots, "mm_min_final_cons",
+                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+            } else {
                 // Wait for all local peers' Consumers to finish reading every trailing slot
                 // so a subsequent call (same or different backend) cannot overwrite nvl_recv early.
                 const uint64_t check_cnt = ag_min<uint64_t>(sm_slots, static_cast<uint64_t>(kMmRing));

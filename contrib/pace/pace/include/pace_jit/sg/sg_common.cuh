@@ -1321,4 +1321,16 @@ __device__ __forceinline__ bool sg_gin_rx_try_pop(
     return true;
 }
 
+template <int kNumNodes, bool kInterleavePeers>
+__device__ __forceinline__ int sg_xor_node_delta(int n, uint32_t sm_id) {
+    constexpr int kRem = (kNumNodes > 1) ? (kNumNodes - 1) : 1;
+    const int idx = (n + static_cast<int>(sm_id % static_cast<uint32_t>(kRem))) % kRem;
+    if constexpr (kInterleavePeers && kNumNodes >= 8 && ((kNumNodes & (kNumNodes - 1)) == 0)) {
+        constexpr int kHalf = kNumNodes >> 1;
+        return ((idx & 1) == 0) ? (kHalf + (idx >> 1)) : (1 + (idx >> 1));
+    } else {
+        return idx + 1;
+    }
+}
+
 }  // namespace pace_sg

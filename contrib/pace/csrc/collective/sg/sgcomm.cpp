@@ -30,6 +30,7 @@
 #include <vector>
 #include <string>
 #include <stdexcept>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include "collective/sg/tensor_layout.hpp"
@@ -50,6 +51,7 @@ namespace {
 struct SgCommSideState {
     int split_ctx = -1;
     SgNoExitAckState no_exit_ack{};
+    SgHostCache host_cache{};
 };
 
 std::mutex& sg_split_ctx_mutex() {
@@ -57,31 +59,40 @@ std::mutex& sg_split_ctx_mutex() {
     return mu;
 }
 
-std::unordered_map<const SGComm*, SgCommSideState>& sg_side_state_map() {
-    static std::unordered_map<const SGComm*, SgCommSideState> m;
+std::unordered_map<const SGComm*, std::unique_ptr<SgCommSideState>>& sg_side_state_map() {
+    static std::unordered_map<const SGComm*, std::unique_ptr<SgCommSideState>> m;
     return m;
 }
 
-void set_sg_comm_split_ctx(const SGComm* self, int val) {
+SgCommSideState* get_or_create_sg_side_state(const SGComm* self) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
-    sg_side_state_map()[self].split_ctx = val;
+    auto& ptr = sg_side_state_map()[self];
+    if (!ptr) {
+        ptr = std::make_unique<SgCommSideState>();
+    }
+    return ptr.get();
+}
+
+void set_sg_comm_split_ctx(const SGComm* self, int val) {
+    auto* st = get_or_create_sg_side_state(self);
+    st->split_ctx = val;
+    st->host_cache.env.reload();
 }
 
 int get_sg_comm_split_ctx(const SGComm* self) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
     auto it = sg_side_state_map().find(self);
-    return (it != sg_side_state_map().end()) ? it->second.split_ctx : -1;
+    return (it != sg_side_state_map().end() && it->second) ? it->second->split_ctx : -1;
 }
 
 SgNoExitAckState get_sg_comm_no_exit_ack_state(const SGComm* self) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
     auto it = sg_side_state_map().find(self);
-    return (it != sg_side_state_map().end()) ? it->second.no_exit_ack : SgNoExitAckState{};
+    return (it != sg_side_state_map().end() && it->second) ? it->second->no_exit_ack : SgNoExitAckState{};
 }
 
 void set_sg_comm_no_exit_ack_state(const SGComm* self, const SgNoExitAckState& st) {
-    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
-    sg_side_state_map()[self].no_exit_ack = st;
+    get_or_create_sg_side_state(self)->no_exit_ack = st;
 }
 
 void erase_sg_comm_split_ctx(const SGComm* self) {
@@ -295,6 +306,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             CUDACHECK(cudaStreamSynchronize(drain_stream));
             st.dirty = false;
             st.last_mode = SgKernelMode::kNone;
+            st.last_layout_tag = 0;
             set_sg_comm_no_exit_ack_state(this, st);
         }
         return std::make_tuple(std::vector<torch::Tensor>{}, std::optional<EventHandle>{std::nullopt});
@@ -423,7 +435,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         CUCHECK(cuStreamBatchMemOp(launch_stream, u64s, comm.launch.mparam, 0));
     }
     if (use_kernel) {
-        SgNoExitAckState ack_state = get_sg_comm_no_exit_ack_state(this);
+        auto* side = get_or_create_sg_side_state(this);
         scattergather_kernel_func(
             args_host, args_dev, num_tensors,
             comm.buffer.gin_win, comm.buffer.data_buffer, comm.buffer.signal_buffer, nullptr,
@@ -431,8 +443,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
             comm.transport.dev_comm, comm.launch.num_sms > 0 ? comm.launch.num_sms : 16, launch_stream,
             scatter_dim, comm.launch.kernel_backend, static_cast<uint64_t>(size2 * esize),
-            get_sg_comm_split_ctx(this), &ack_state);
-        set_sg_comm_no_exit_ack_state(this, ack_state);
+            side->split_ctx, &side->no_exit_ack, &side->host_cache);
     } else {
         void* peer_scratch = nullptr;
         if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {

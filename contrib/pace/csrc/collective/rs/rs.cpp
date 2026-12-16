@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -16,6 +18,297 @@
 namespace pace {
 
 namespace {
+
+struct RsSringDirtyState {
+    bool bidir = false;
+    int active_sms = 0;
+};
+
+enum class RsRdmaDirtyKind : int {
+    None = 0,
+    Ring = 1,
+    DirectPw = 2,
+    DirectPipe = 3,
+    DirectBase = 4,
+    DirectOoo = 5,
+    DirectThrMixed = 6,
+};
+
+struct RsRdmaDirtyState {
+    RsRdmaDirtyKind kind = RsRdmaDirtyKind::None;
+    int active_sms = 0;
+    bool gin_split_ctx = false;
+    int gin_opt = 2;
+};
+
+std::mutex g_rs_dirty_mu;
+std::unordered_map<void*, RsSringDirtyState> g_rs_sring_dirty;
+std::unordered_map<void*, RsRdmaDirtyState> g_rs_rdma_dirty;
+
+void clear_rs_dirty_all(void* gmem_barrier) {
+    if (gmem_barrier == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    g_rs_sring_dirty.erase(gmem_barrier);
+    g_rs_rdma_dirty.erase(gmem_barrier);
+}
+
+void set_rs_sring_dirty(void* gmem_barrier, bool bidir, int active_sms) {
+    if (gmem_barrier == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    g_rs_sring_dirty[gmem_barrier] = RsSringDirtyState{bidir, active_sms};
+}
+
+void clear_rs_sring_dirty(void* gmem_barrier) {
+    if (gmem_barrier == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    g_rs_sring_dirty.erase(gmem_barrier);
+}
+
+bool consume_rs_sring_dirty_if(void* gmem_barrier, bool any_mode, bool next_bidir, int next_sms,
+                               RsSringDirtyState& out) {
+    if (gmem_barrier == nullptr) return false;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    auto it = g_rs_sring_dirty.find(gmem_barrier);
+    if (it == g_rs_sring_dirty.end()) return false;
+    if (!any_mode && it->second.bidir == next_bidir && it->second.active_sms == next_sms) {
+        return false;
+    }
+    out = it->second;
+    g_rs_sring_dirty.erase(it);
+    return true;
+}
+
+void set_rs_rdma_dirty(void* gmem_barrier, RsRdmaDirtyState st) {
+    if (gmem_barrier == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    g_rs_rdma_dirty[gmem_barrier] = st;
+}
+
+void clear_rs_rdma_dirty(void* gmem_barrier) {
+    if (gmem_barrier == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    g_rs_rdma_dirty.erase(gmem_barrier);
+}
+
+bool consume_rs_rdma_dirty_if(void* gmem_barrier, RsRdmaDirtyKind next_kind, int next_sms,
+                              RsRdmaDirtyState& out) {
+    if (gmem_barrier == nullptr) return false;
+    std::lock_guard<std::mutex> lk(g_rs_dirty_mu);
+    auto it = g_rs_rdma_dirty.find(gmem_barrier);
+    if (it == g_rs_rdma_dirty.end()) return false;
+    if (next_kind != RsRdmaDirtyKind::None &&
+        it->second.kind == next_kind &&
+        it->second.active_sms == next_sms) {
+        return false;
+    }
+    out = it->second;
+    g_rs_rdma_dirty.erase(it);
+    return true;
+}
+
+void launch_rs_sring_drain_barrier(
+    deep_jit::Runtime<deep_jit::CUDA>& rt,
+    cudaStream_t stream,
+    int num_local_ranks,
+    const RsSringDirtyState& dirty,
+    int* gmem_barrier,
+    int round_n,
+    int rank,
+    int cuda_device_id) {
+    if (dirty.active_sms <= 0 || num_local_ranks < 2) return;
+    const std::string tag = std::format(
+        "pace_rs_sring_drain_v1_nl{}_bd{}",
+        num_local_ranks, dirty.bidir ? 1 : 0);
+    HOST_ASSERT(tag.size() < 140);
+    const std::string source = std::format(
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <pace_jit/rs/rs_common.cuh>\n"
+        "extern \"C\" __global__ void __launch_bounds__(32, 1)\n"
+        "pace_rs_sring_drain_barrier(int* gmem_barrier, int round_n, int rank, int cuda_device_id) {{\n"
+        "    if (threadIdx.x != 0) return;\n"
+        "    constexpr int kNumLocalRanks = {};\n"
+        "    constexpr bool kBidir = {};\n"
+        "    constexpr size_t kOff = kBidir ? pace_rs::kRsSimpleRingBidirSigOffset\n"
+        "                                   : pace_rs::kRsSimpleRingUnidirSigOffset;\n"
+        "    const int sm_id = static_cast<int>(blockIdx.x);\n"
+        "    const bool ccw = kBidir && ((sm_id & 1) != 0);\n"
+        "    const int next_rank = ccw\n"
+        "        ? ((rank == 0) ? (kNumLocalRanks - 1) : (rank - 1))\n"
+        "        : ((rank == kNumLocalRanks - 1) ? 0 : (rank + 1));\n"
+        "    auto* sig = reinterpret_cast<uint64_t*>(\n"
+        "        reinterpret_cast<uint8_t*>(gmem_barrier) + kOff) + static_cast<size_t>(sm_id) * 16ULL;\n"
+        "    const uint64_t step = __ldg(sig + 8);\n"
+        "    if (step == 0ULL) return;\n"
+        "    const uint64_t start_t = clock64();\n"
+        "    uint64_t val;\n"
+        "    while ((val = ld_acquire_sys_global(sig + 4)) < step) {{\n"
+        "        if (clock64() - start_t > NUM_TIMEOUT_CYCLES) {{\n"
+        "            printf(\"[rank %d dev %d sm %d round %d sr_drain]: timeout peer %d, %llu !>= %llu\\n\",\n"
+        "                   rank, cuda_device_id, sm_id, round_n, next_rank,\n"
+        "                   static_cast<unsigned long long>(val), static_cast<unsigned long long>(step));\n"
+        "            __trap();\n"
+        "        }}\n"
+        "    }}\n"
+        "}}\n",
+        num_local_ranks,
+        dirty.bidir ? "true" : "false");
+    const auto kernel = rt.compile(tag, source);
+    rt.launch(
+        kernel,
+        deep_jit::cuda::LaunchOptions{
+            .stream = static_cast<CUstream>(stream),
+            .num_smem_bytes = 0,
+            .grid_dim = dim3(static_cast<unsigned int>(dirty.active_sms), 1, 1),
+            .block_dim = dim3(32, 1, 1),
+        },
+        gmem_barrier,
+        round_n,
+        rank,
+        cuda_device_id);
+}
+
+void launch_rs_rdma_drain_barrier(
+    deep_jit::Runtime<deep_jit::CUDA>& rt,
+    cudaStream_t stream,
+    int num_nodes,
+    int alloc_sms,
+    const RsRdmaDirtyState& dirty,
+    void* gin_win_ptr,
+    int* gmem_barrier,
+    int round_n,
+    int rank,
+    ncclDevComm devComm,
+    int arrival_sig_base,
+    int cuda_device_id) {
+    if (dirty.active_sms <= 0 || num_nodes < 2 || dirty.kind == RsRdmaDirtyKind::None) return;
+    const int kind_i = static_cast<int>(dirty.kind);
+    const std::string tag = std::format(
+        "pace_rs_rdma_drain_v1_nn{}_wg{}_nsm{}_k{}_gs{}_go{}",
+        num_nodes, kRSRingWarpGroups, alloc_sms, kind_i,
+        dirty.gin_split_ctx ? 1 : 0, dirty.gin_opt);
+    HOST_ASSERT(tag.size() < 140);
+    const std::string source = std::format(
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <pace_jit/rs/rs_common.cuh>\n"
+        "extern \"C\" __global__ void __launch_bounds__(32, 1)\n"
+        "pace_rs_rdma_drain_barrier(void* gin_win_ptr, int* gmem_barrier, int round_n, int rank,\n"
+        "                           ncclDevComm devComm, int arrival_sig_base, int cuda_device_id) {{\n"
+        "    if (threadIdx.x != 0) return;\n"
+        "    using namespace pace_rs;\n"
+        "    constexpr int kNumNodes = {};\n"
+        "    constexpr int kWG = {};\n"
+        "    constexpr int kAllocSms = {};\n"
+        "    constexpr int kKind = {};\n"
+        "    constexpr bool kGinSplitCtx = {};\n"
+        "    constexpr int kGinOpt = {};\n"
+        "    constexpr int kDirPeers = (kNumNodes > 1) ? (kNumNodes - 1) : 1;\n"
+        "    constexpr size_t kDirSigOff = 2ULL * 1024ULL * 1024ULL;\n"
+        "    const int sm_id = static_cast<int>(blockIdx.x);\n"
+        "    ncclGin gin_rx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true);\n"
+        "    auto* dir_step_base = reinterpret_cast<uint64_t*>(\n"
+        "        reinterpret_cast<uint8_t*>(gmem_barrier) + kDirSigOff);\n"
+        "    if constexpr (kKind == 1) {{\n"
+        "        const uint64_t gstart = __ldg(rs_gstart_ptr<kWG>(0, gmem_barrier, gin_win_ptr, kAllocSms, sm_id, 0));\n"
+        "        if (gstart > 0ULL) {{\n"
+        "            const uint32_t ack_sig = rs_inter_ack_sig_idx<kWG>(sm_id, 0);\n"
+        "            rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                gin_rx, ack_sig, gstart * static_cast<uint64_t>(kDirPeers),\n"
+        "                rank, rank, cuda_device_id, \"rdma_dr_ring\", 0,\n"
+        "                devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "        }}\n"
+        "    }} else if constexpr (kKind == 2) {{\n"
+        "        const uint64_t step = __ldg(dir_step_base + kAllocSms + sm_id);\n"
+        "        if (step > 0ULL) {{\n"
+        "            const uint32_t slot_ack_base =\n"
+        "                static_cast<uint32_t>(kAllocSms * ((kWG + 1) * 2 + kNumNodes) + sm_id * 4);\n"
+        "            const uint64_t drain_n = (step < 4ULL) ? step : 4ULL;\n"
+        "            for (uint64_t k = 0; k < drain_n; ++k) {{\n"
+        "                const uint64_t last_g = step - 1ULL - k;\n"
+        "                const uint32_t sig = slot_ack_base + static_cast<uint32_t>(last_g & 3ULL);\n"
+        "                const uint64_t need = ((last_g >> 2) + 1ULL) * static_cast<uint64_t>(kDirPeers);\n"
+        "                rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                    gin_rx, sig, need, rank, rank, cuda_device_id, \"rdma_dr_pw\", 0,\n"
+        "                    devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "            }}\n"
+        "        }}\n"
+        "    }} else if constexpr (kKind == 3 || kKind == 6) {{\n"
+        "        const uint64_t pstep = __ldg(dir_step_base + 2 * kAllocSms + sm_id);\n"
+        "        if (pstep > 0ULL) {{\n"
+        "            const uint32_t pipe_base =\n"
+        "                static_cast<uint32_t>((kWG + 1) * 2 * kAllocSms + kNumNodes * kAllocSms + sm_id * 4);\n"
+        "            const uint64_t cnt0 = (pstep + 1ULL) >> 1;\n"
+        "            const uint64_t cnt1 = pstep >> 1;\n"
+        "            if (cnt0 > 0ULL) {{\n"
+        "                rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                    gin_rx, pipe_base + 2u, cnt0 * static_cast<uint64_t>(kDirPeers),\n"
+        "                    rank, rank, cuda_device_id, \"rdma_dr_p0\", 0,\n"
+        "                    devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "            }}\n"
+        "            if (cnt1 > 0ULL) {{\n"
+        "                rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                    gin_rx, pipe_base + 3u, cnt1 * static_cast<uint64_t>(kDirPeers),\n"
+        "                    rank, rank, cuda_device_id, \"rdma_dr_p1\", 0,\n"
+        "                    devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "            }}\n"
+        "        }}\n"
+        "        if constexpr (kKind == 6) {{\n"
+        "            const uint64_t bstep = __ldg(dir_step_base + sm_id);\n"
+        "            if (bstep > 0ULL) {{\n"
+        "                const uint32_t ack_sig = static_cast<uint32_t>((kAllocSms * kWG + sm_id) * 2 + 1);\n"
+        "                rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                    gin_rx, ack_sig, bstep * static_cast<uint64_t>(kDirPeers),\n"
+        "                    rank, rank, cuda_device_id, \"rdma_dr_b\", 0,\n"
+        "                    devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "            }}\n"
+        "        }}\n"
+        "    }} else if constexpr (kKind == 4) {{\n"
+        "        const uint64_t bstep = __ldg(dir_step_base + sm_id);\n"
+        "        if (bstep > 0ULL) {{\n"
+        "            const uint32_t ack_sig = static_cast<uint32_t>((kAllocSms * kWG + sm_id) * 2 + 1);\n"
+        "            rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                gin_rx, ack_sig, bstep * static_cast<uint64_t>(kDirPeers),\n"
+        "                rank, rank, cuda_device_id, \"rdma_dr_base\", 0,\n"
+        "                devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "        }}\n"
+        "    }} else if constexpr (kKind == 5) {{\n"
+        "        const uint64_t ostep = __ldg(dir_step_base + kAllocSms + sm_id);\n"
+        "        if (ostep > 0ULL) {{\n"
+        "            const uint32_t ack_sig =\n"
+        "                static_cast<uint32_t>(kAllocSms * (kWG + 1) * 2 + sm_id * kNumNodes + kDirPeers);\n"
+        "            rs_wait_gin_signal_ge<1, kNumNodes>(\n"
+        "                gin_rx, ack_sig, ostep * static_cast<uint64_t>(kDirPeers),\n"
+        "                rank, rank, cuda_device_id, \"rdma_dr_ooo\", 0,\n"
+        "                devComm, 0, rank, arrival_sig_base, round_n);\n"
+        "        }}\n"
+        "    }}\n"
+        "}}\n",
+        num_nodes,
+        kRSRingWarpGroups,
+        alloc_sms,
+        kind_i,
+        dirty.gin_split_ctx ? "true" : "false",
+        dirty.gin_opt);
+    const auto kernel = rt.compile(tag, source);
+    rt.launch(
+        kernel,
+        deep_jit::cuda::LaunchOptions{
+            .stream = static_cast<CUstream>(stream),
+            .num_smem_bytes = 0,
+            .grid_dim = dim3(static_cast<unsigned int>(dirty.active_sms), 1, 1),
+            .block_dim = dim3(32, 1, 1),
+        },
+        gin_win_ptr,
+        gmem_barrier,
+        round_n,
+        rank,
+        devComm,
+        arrival_sig_base,
+        cuda_device_id);
+}
 
 int resolve_rs_int_env(const char* name, int default_val, int max_val) {
     const char* env = std::getenv(name);
@@ -119,9 +412,7 @@ bool resolve_rs_simple_ring(int num_local_ranks, int num_nodes, size_t total_in_
             return false;
         }
         if (num_local_ranks >= 8) {
-            if (!wire_bf16) {
-                return false;
-            }
+            (void)wire_bf16;
             const int min_mb =
                 resolve_rs_int_env("PACE_RS_SIMPLE_RING_MIN_MB", /*default_val=*/128, /*max_val=*/4096);
             return total_in_bytes > (static_cast<size_t>(min_mb) * 1024ULL * 1024ULL);
@@ -156,7 +447,8 @@ std::string build_rs_simple_ring_preamble(
     int slices_per_chunk,
     bool bidir,
     int threads,
-    bool post_warp) {
+    bool post_warp,
+    bool no_exit_wait) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
@@ -166,6 +458,7 @@ std::string build_rs_simple_ring_preamble(
         "#define PACE_RS_HAS_SIMPLE_RING_BIDIR 1\n"
         "#define PACE_RS_HAS_SIMPLE_RING_THREADS 1\n"
         "#define PACE_RS_HAS_SIMPLE_RING_POST_WARP 1\n"
+        "#define PACE_RS_HAS_SIMPLE_RING_NO_EXIT_WAIT 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -184,6 +477,7 @@ std::string build_rs_simple_ring_preamble(
         "constexpr bool kSimpleRingBidir = {};\n"
         "constexpr int kSimpleRingThreads = {};\n"
         "constexpr bool kSimpleRingPostWarp = {};\n"
+        "constexpr bool kSimpleRingNoExitWait = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -200,7 +494,8 @@ std::string build_rs_simple_ring_preamble(
         slices_per_chunk,
         bidir ? "true" : "false",
         threads,
-        post_warp ? "true" : "false");
+        post_warp ? "true" : "false",
+        no_exit_wait ? "true" : "false");
 }
 
 bool resolve_rs_hypernode_direct(int num_local_ranks, int num_nodes, int nvl_ring, bool in_is_bf16, bool out_is_bf16, bool tma_eligible) {
@@ -294,7 +589,9 @@ std::string build_rs_cfg_preamble(
     int rdma_lead_kb = 0,
     bool rdma_agg = false,
     bool rdma_direct_pw = false,
-    bool rdma_ring_pw = false) {
+    bool rdma_ring_pw = false,
+    bool rdma_no_exit_ack = false,
+    bool rdma_ring_ginpw = false) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
@@ -339,6 +636,8 @@ std::string build_rs_cfg_preamble(
         "#define PACE_RS_HAS_RDMA_AGG 1\n"
         "#define PACE_RS_HAS_RDMA_DIRECT_PW 1\n"
         "#define PACE_RS_HAS_RDMA_RING_PW 1\n"
+        "#define PACE_RS_HAS_RDMA_NO_EXIT_ACK 1\n"
+        "#define PACE_RS_HAS_RDMA_RING_GINPW 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -400,6 +699,8 @@ std::string build_rs_cfg_preamble(
         "constexpr bool kRdmaAgg = {};\n"
         "constexpr bool kRdmaDirectPw = {};\n"
         "constexpr bool kRdmaRingPw = {};\n"
+        "constexpr bool kRdmaNoExitAck = {};\n"
+        "constexpr bool kRdmaRingGinPw = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -460,7 +761,9 @@ std::string build_rs_cfg_preamble(
         rdma_lead_kb,
         rdma_agg ? "true" : "false",
         rdma_direct_pw ? "true" : "false",
-        rdma_ring_pw ? "true" : "false");
+        rdma_ring_pw ? "true" : "false",
+        rdma_no_exit_ack ? "true" : "false",
+        rdma_ring_ginpw ? "true" : "false");
 }
 
 }  // namespace
@@ -479,6 +782,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
 {
     if (nargs == 0) {
         return;
+    }
+    if (round_n == 0) {
+        clear_rs_dirty_all(gmem_barrier);
     }
 
     HOST_ASSERT(type == RS_TYPE_FLOAT32 || type == RS_TYPE_BFLOAT16);
@@ -581,6 +887,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
         <= (4ULL * 1024ULL * 1024ULL);
 
     const size_t total_in_bytes = total_tma_per_rank_elems * static_cast<size_t>(num_ranks) * in_elem_bytes;
+    const size_t total_wire_bytes =
+        total_tma_per_rank_elems * static_cast<size_t>(num_ranks) * (wire_bf16 ? 2ULL : 4ULL);
 
     // Dedicated Sliced 512T/640T Blackwell v8.u32 P2P Simple-Ring (single-node NVLink)
     const size_t sr_in_align = (in_is_bf16 && !wire_bf16) ? 16ULL : 32ULL;
@@ -590,7 +898,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
     const int sr_slice_req = resolve_rs_int_env("PACE_RS_SIMPLE_RING_SLICE_KB", /*default_val=*/0, /*max_val=*/512);
     const int sr_default_slice_kb =
         (num_local_ranks >= 8)
-            ? ((total_in_bytes > 128ULL * 1024ULL * 1024ULL) ? 256 : 128)
+            ? ((total_wire_bytes > 256ULL * 1024ULL * 1024ULL)
+                   ? 512
+                   : ((total_wire_bytes > 128ULL * 1024ULL * 1024ULL) ? 256 : 128))
             : ((total_in_bytes <= 32ULL * 1024ULL * 1024ULL)
                    ? 128
                    : ((total_in_bytes <= 96ULL * 1024ULL * 1024ULL) ? 256 : 512));
@@ -639,20 +949,29 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const int sr_threads = (sr_threads_req >= 640) ? 640 : 512;
         const bool sr_post_warp =
             (resolve_rs_int_env("PACE_RS_SIMPLE_RING_POST_WARP", /*default_val=*/1, /*max_val=*/1) != 0);
+        const bool sr_no_exit_wait =
+            (resolve_rs_int_env("PACE_RS_SRING_NO_EXIT_WAIT", /*default_val=*/1, /*max_val=*/1) != 0);
         const int sr_launch_threads = sr_threads + (sr_post_warp ? 32 : 0);
 
+        RsSringDirtyState sr_dirty{};
+        if (consume_rs_sring_dirty_if(gmem_barrier, /*any_mode=*/false, sr_bidir, active_sms, sr_dirty)) {
+            launch_rs_sring_drain_barrier(
+                rt, stream, num_local_ranks, sr_dirty, gmem_barrier, round_n, rank, cuda_device_id);
+        }
+
         const std::string tag = std::format(
-            "pace_rs_sring_v2_in{}_w{}_m{}_o{}_nl{}_wg{}_nvr{}_sb{}_nsm{}_sl{}_spc{}_bd{}_th{}_pw{}",
+            "pace_rs_sring_v3_in{}_w{}_m{}_o{}_nl{}_wg{}_nvr{}_sb{}_nsm{}_sl{}_spc{}_bd{}_th{}_pw{}_exw{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             num_local_ranks, use_wg ? 1 : 0, nvl_ring, slot_bytes, num_sms,
-            sr_slice_kb, sr_spc, sr_bidir ? 1 : 0, sr_threads, sr_post_warp ? 1 : 0);
+            sr_slice_kb, sr_spc, sr_bidir ? 1 : 0, sr_threads, sr_post_warp ? 1 : 0,
+            sr_no_exit_wait ? 1 : 0);
         HOST_ASSERT(tag.size() < 140);
 
         std::string source = build_rs_simple_ring_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
             num_local_ranks, num_ranks,
             use_wg, kRSRingWarpGroups, nvl_ring, slot_bytes, num_sms,
-            sr_slice_kb, sr_spc, sr_bidir, sr_threads, sr_post_warp);
+            sr_slice_kb, sr_spc, sr_bidir, sr_threads, sr_post_warp, sr_no_exit_wait);
         source += "#include <pace_jit/rs/rs_simple_ring_kernel.cuh>\n";
 
         const auto kernel = rt.compile(tag, source);
@@ -675,7 +994,20 @@ void reduce_scatter_func(const int& type, const int& red_op,
             round_n,
             rank,
             cuda_device_id);
+        if (sr_no_exit_wait) {
+            set_rs_sring_dirty(gmem_barrier, sr_bidir, active_sms);
+        } else {
+            clear_rs_sring_dirty(gmem_barrier);
+        }
         return;
+    }
+
+    {
+        RsSringDirtyState sr_dirty{};
+        if (consume_rs_sring_dirty_if(gmem_barrier, /*any_mode=*/true, false, 0, sr_dirty)) {
+            launch_rs_sring_drain_barrier(
+                rt, stream, num_local_ranks, sr_dirty, gmem_barrier, round_n, rank, cuda_device_id);
+        }
     }
 
     const bool use_multimem =
@@ -688,7 +1020,13 @@ void reduce_scatter_func(const int& type, const int& red_op,
         (buffer_bytes > 0);
 
     if (use_multimem) {
-        const int default_mm_opt = (num_nodes == 1) ? 4 : 1;
+        const int default_mm_opt =
+            (num_nodes == 1)
+                ? ((num_local_ranks >= 8 && in_is_bf16 && !wire_bf16 &&
+                    total_in_bytes <= 32ULL * 1024ULL * 1024ULL)
+                       ? 1
+                       : 4)
+                : 1;
         int mm_opt = resolve_rs_int_env("PACE_RS_MM_OPT", /*default_val=*/default_mm_opt, /*max_val=*/7);
         const int gin_opt = (num_nodes > 1)
                                 ? resolve_rs_int_env("PACE_RS_GIN_OPT", /*default_val=*/2, /*max_val=*/2)
@@ -845,7 +1183,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (resolve_rs_int_env("PACE_RS_GIN_SPLIT_CTX", /*default_val=*/0, /*max_val=*/1) != 0);
 
         const std::string tag = std::format(
-            "pace_rs_mm_v9_in{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nvr{}_rr{}_sb{}_nsm{}_mo{}_go{}_msub{}_cb{}_st{}_ps{}_sg{}_gs{}_mr{}_l2h{}_tp{}_ct{}_mp{}",
+            "pace_rs_mm_v10_i{}_w{}_m{}_o{}_s{}_nl{}_nr{}_wg{}_nv{}_rr{}_sb{}_sm{}_mo{}_go{}_ms{}_cb{}_st{}_ps{}_sg{}_gs{}_mr{}_l{}_tp{}_ct{}_mp{}",
             in_is_bf16 ? 1 : 0, wire_bf16 ? 1 : 0, use_mul ? 1 : 0, out_mode,
             single_tensor ? 1 : 0, num_local_ranks, num_ranks, use_wg ? 1 : 0,
             nvl_ring, rdma_ring, slot_bytes, num_sms, mm_opt, gin_opt,
@@ -1133,6 +1471,12 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const bool rdma_agg =
             rdma_direct_thr &&
             (resolve_rs_int_env("PACE_RS_RDMA_AGG", /*default_val=*/0, /*max_val=*/1) != 0);
+        const bool rdma_no_exit_ack =
+            is_pure_rdma &&
+            (resolve_rs_int_env("PACE_RS_RDMA_NO_EXIT_ACK", /*default_val=*/1, /*max_val=*/1) != 0);
+        const bool rdma_ring_ginpw =
+            is_pure_rdma && (!rdma_direct) &&
+            (resolve_rs_int_env("PACE_RS_RDMA_RING_GINPW", /*default_val=*/1, /*max_val=*/1) != 0);
         if (nlr4_thread_ring || rdma_ring_thr) {
             tma_num_wg = 1;
             smem_bytes = 0;
@@ -1140,6 +1484,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
             tma_num_wg = 1;
             smem_bytes = rdma_direct_smem_bytes;
         }
+        const bool rdma_tma_ring_ginpw_active =
+            is_pure_rdma && (!rdma_direct) && (!rdma_ring_thr) && rdma_ring_ginpw && (tma_num_wg == 1);
         const int rdma_comp_req =
             is_pure_rdma
                 ? resolve_rs_int_env("PACE_RS_RDMA_COMP_WARPS", /*default_val=*/0, /*max_val=*/8)
@@ -1166,6 +1512,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             rdma_direct_thr ? rdma_direct_threads :
             rdma_ring_thr ? (rdma_ring_pw ? 288 : 256) :
             peer_pull ? 352 :
+            rdma_tma_ring_ginpw_active ? (tma_wg_threads + 32) :
             (tma_num_wg * tma_wg_threads);
         const int tma_active_sms = (is_pure_rdma && (!rdma_direct) && (rdma_opt == 4))
                                        ? std::min<int>(active_sms, 8)
@@ -1191,7 +1538,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
             ((rdma_direct_pipe ? 1u : 0u) << 16u) |
             ((rdma_agg ? 1u : 0u) << 17u) |
             ((rdma_direct_pw ? 1u : 0u) << 18u) |
-            ((rdma_ring_pw ? 1u : 0u) << 19u);
+            ((rdma_ring_pw ? 1u : 0u) << 19u) |
+            ((rdma_no_exit_ack ? 1u : 0u) << 20u) |
+            ((rdma_ring_ginpw ? 1u : 0u) << 21u);
         const uint32_t tma_cfg_mask =
             (static_cast<uint32_t>(out_mode & 3) << 0u) |
             (static_cast<uint32_t>(tma_num_wg & 3) << 2u) |
@@ -1206,7 +1555,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (static_cast<uint32_t>((peer_pull ? (pp_prod_chunk_bytes >> 13) : 0) & 3) << 28u) |
             (static_cast<uint32_t>((rdma_direct_smem_bytes >> 16) & 3) << 30u);
         const std::string tag = std::format(
-            "pace_rs_tma_v10_nl{}_nr{}_nvr{}_rr{}_sb{}_nsm{}_f{:x}_r{:x}_kb{}_{}_{}_{}_{}_{}",
+            "pace_rs_tma_v11_nl{}_nr{}_nvr{}_rr{}_sb{}_nsm{}_f{:x}_r{:x}_kb{}_{}_{}_{}_{}_{}",
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes, num_sms,
             tma_flag_mask, tma_cfg_mask,
             ring_sub_kb, is_pure_rdma ? rdma_sub_kb : 0, peer_pull_sub_kb,
@@ -1230,8 +1579,30 @@ void reduce_scatter_func(const int& type, const int& red_op,
             rdma_direct_thr, rdma_direct_threads, rdma_ring_thr, rdma_ring_lead64,
             /*mm_tma_prods=*/1, /*mm_cons_threads=*/0, /*mm_min_poll=*/false,
             rdma_direct_sub_kb, rdma_direct_pipe, rdma_direct_smem_bytes, rdma_lead_kb, rdma_agg,
-            rdma_direct_pw, rdma_ring_pw);
+            rdma_direct_pw, rdma_ring_pw, rdma_no_exit_ack, rdma_ring_ginpw);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
+
+        if (is_pure_rdma) {
+            const RsRdmaDirtyKind cur_kind =
+                !rdma_direct ? RsRdmaDirtyKind::Ring :
+                rdma_direct_pw ? RsRdmaDirtyKind::DirectPw :
+                rdma_direct_thr ? (rdma_direct_pipe ? RsRdmaDirtyKind::DirectThrMixed
+                                                    : RsRdmaDirtyKind::DirectBase) :
+                rdma_ooo ? RsRdmaDirtyKind::DirectOoo :
+                RsRdmaDirtyKind::DirectBase;
+            RsRdmaDirtyState rdma_dirty{};
+            if (consume_rs_rdma_dirty_if(gmem_barrier, cur_kind, tma_active_sms, rdma_dirty)) {
+                launch_rs_rdma_drain_barrier(
+                    rt, stream, num_nodes, num_sms, rdma_dirty,
+                    gin_win_ptr, gmem_barrier, round_n, rank, devComm, arrival_sig_base, cuda_device_id);
+            }
+            if (rdma_no_exit_ack) {
+                set_rs_rdma_dirty(
+                    gmem_barrier, RsRdmaDirtyState{cur_kind, tma_active_sms, gin_split_ctx, gin_opt});
+            } else {
+                clear_rs_rdma_dirty(gmem_barrier);
+            }
+        }
 
         const auto kernel = rt.compile(tag, source);
         const void* in_ptr_arg = reinterpret_cast<const void*>(single_in_addr);
@@ -1259,6 +1630,15 @@ void reduce_scatter_func(const int& type, const int& red_op,
             arrival_sig_base,
             cuda_device_id);
         return;
+    }
+
+    if (num_nodes > 1) {
+        RsRdmaDirtyState rdma_dirty{};
+        if (consume_rs_rdma_dirty_if(gmem_barrier, RsRdmaDirtyKind::None, 0, rdma_dirty)) {
+            launch_rs_rdma_drain_barrier(
+                rt, stream, num_nodes, num_sms, rdma_dirty,
+                gin_win_ptr, gmem_barrier, round_n, rank, devComm, arrival_sig_base, cuda_device_id);
+        }
     }
 
     // ThreadCopy JIT kernel (sm_120 / RTX 5090 / RTX PRO 6000, < sm_90, or unaligned/tail-padded fallback)

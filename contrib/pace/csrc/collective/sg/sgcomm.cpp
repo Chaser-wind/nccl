@@ -47,30 +47,46 @@ namespace pace {
 
 namespace {
 
+struct SgCommSideState {
+    int split_ctx = -1;
+    SgNoExitAckState no_exit_ack{};
+};
+
 std::mutex& sg_split_ctx_mutex() {
     static std::mutex mu;
     return mu;
 }
 
-std::unordered_map<const SGComm*, int>& sg_split_ctx_map() {
-    static std::unordered_map<const SGComm*, int> m;
+std::unordered_map<const SGComm*, SgCommSideState>& sg_side_state_map() {
+    static std::unordered_map<const SGComm*, SgCommSideState> m;
     return m;
 }
 
 void set_sg_comm_split_ctx(const SGComm* self, int val) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
-    sg_split_ctx_map()[self] = val;
+    sg_side_state_map()[self].split_ctx = val;
 }
 
 int get_sg_comm_split_ctx(const SGComm* self) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
-    auto it = sg_split_ctx_map().find(self);
-    return (it != sg_split_ctx_map().end()) ? it->second : -1;
+    auto it = sg_side_state_map().find(self);
+    return (it != sg_side_state_map().end()) ? it->second.split_ctx : -1;
+}
+
+SgNoExitAckState get_sg_comm_no_exit_ack_state(const SGComm* self) {
+    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
+    auto it = sg_side_state_map().find(self);
+    return (it != sg_side_state_map().end()) ? it->second.no_exit_ack : SgNoExitAckState{};
+}
+
+void set_sg_comm_no_exit_ack_state(const SGComm* self, const SgNoExitAckState& st) {
+    std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
+    sg_side_state_map()[self].no_exit_ack = st;
 }
 
 void erase_sg_comm_split_ctx(const SGComm* self) {
     std::lock_guard<std::mutex> g(sg_split_ctx_mutex());
-    sg_split_ctx_map().erase(self);
+    sg_side_state_map().erase(self);
 }
 
 }  // namespace
@@ -243,6 +259,18 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
 }
 
 SGComm::~SGComm() {
+    const SgNoExitAckState st = get_sg_comm_no_exit_ack_state(this);
+    if (st.dirty && comm.transport.active && comm.launch.num_sms > 0 &&
+        comm.buffer.data_buffer != nullptr && comm.buffer.signal_buffer != nullptr) {
+        auto drain_stream = comm.launch.kstream;
+        comm.SerializeCrossStream(drain_stream);
+        scattergather_drain_ack_func(
+            comm.buffer.data_buffer, comm.buffer.signal_buffer,
+            comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
+            comm.transport.dev_comm, comm.launch.num_sms, drain_stream,
+            get_sg_comm_split_ctx(this));
+        cudaStreamSynchronize(drain_stream);
+    }
     erase_sg_comm_split_ctx(this);
     clear_sg_zero_sm_graph_cache();
 }
@@ -253,6 +281,24 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
     // this lock two Python threads sharing one SGComm would race on
     // args_host_buffer and mparam.
     std::lock_guard<std::mutex> guard(lock);
+    if (src.empty() && scatter_dim == -1 && gather_dim == -1) {
+        SgNoExitAckState st = get_sg_comm_no_exit_ack_state(this);
+        if (st.dirty && comm.transport.active && comm.launch.num_sms > 0 &&
+            comm.buffer.data_buffer != nullptr && comm.buffer.signal_buffer != nullptr) {
+            auto drain_stream = comm.launch.kstream;
+            comm.SerializeCrossStream(drain_stream);
+            scattergather_drain_ack_func(
+                comm.buffer.data_buffer, comm.buffer.signal_buffer,
+                comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
+                comm.transport.dev_comm, comm.launch.num_sms, drain_stream,
+                get_sg_comm_split_ctx(this));
+            CUDACHECK(cudaStreamSynchronize(drain_stream));
+            st.dirty = false;
+            st.last_mode = SgKernelMode::kNone;
+            set_sg_comm_no_exit_ack_state(this, st);
+        }
+        return {{}, std::nullopt};
+    }
     const int num_tensors = src.size();
     std::optional<EventHandle> event;
     std::vector<TensorLayout> layouts(num_tensors), rlayouts(num_tensors);
@@ -377,6 +423,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         CUCHECK(cuStreamBatchMemOp(launch_stream, u64s, comm.launch.mparam, 0));
     }
     if (use_kernel) {
+        SgNoExitAckState ack_state = get_sg_comm_no_exit_ack_state(this);
         scattergather_kernel_func(
             args_host, args_dev, num_tensors,
             comm.buffer.gin_win, comm.buffer.data_buffer, comm.buffer.signal_buffer, nullptr,
@@ -384,7 +431,8 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             comm.topo.rank, comm.topo.nvl_local_ranks, comm.topo.num_ranks,
             comm.transport.dev_comm, comm.launch.num_sms > 0 ? comm.launch.num_sms : 16, launch_stream,
             scatter_dim, comm.launch.kernel_backend, static_cast<uint64_t>(size2 * esize),
-            get_sg_comm_split_ctx(this));
+            get_sg_comm_split_ctx(this), &ack_state);
+        set_sg_comm_no_exit_ack_state(this, ack_state);
     } else {
         void* peer_scratch = nullptr;
         if (comm.buffer.scratch_bytes != 0 && comm.topo.nvl_local_ranks > 1) {

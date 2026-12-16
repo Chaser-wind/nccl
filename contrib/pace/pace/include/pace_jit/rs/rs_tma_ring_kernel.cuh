@@ -96,6 +96,12 @@ constexpr bool kRdmaDirectPw = false;
 #ifndef PACE_RS_HAS_RDMA_RING_PW
 constexpr bool kRdmaRingPw = false;
 #endif
+#ifndef PACE_RS_HAS_RDMA_NO_EXIT_ACK
+constexpr bool kRdmaNoExitAck = false;
+#endif
+#ifndef PACE_RS_HAS_RDMA_RING_GINPW
+constexpr bool kRdmaRingGinPw = false;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -260,6 +266,11 @@ constexpr bool kRdmaRingThrActive =
     (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
 constexpr bool kRdmaRingPwActive =
     kRdmaRingThrActive && pace_rs_cfg::kRdmaRingPw;
+constexpr bool kRdmaTmaRingGinPwActive =
+    (!pace_rs_cfg::kRdmaDirect) && (!pace_rs_cfg::kRdmaRingThr) &&
+    pace_rs_cfg::kRdmaRingGinPw && (pace_rs_cfg::kTmaWG == 1) &&
+    (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
+constexpr int kTmaGinPostWarp = kTmaWgWarps;
 constexpr int kRdmaDirThrEff = (pace_rs_cfg::kRdmaDirectThreads >= 512) ? 512 : 256;
 constexpr int kTmaLaunchThreads =
     pace_rs_cfg::kNlr4ThreadRing ? 512 :
@@ -267,6 +278,7 @@ constexpr int kTmaLaunchThreads =
     kRdmaDirectThrActive ? kRdmaDirThrEff :
     kRdmaRingThrActive ? (kRdmaRingPwActive ? 288 : 256) :
     pace_rs_cfg::kPeerPull ? kPeerPullLaunchThreads :
+    kRdmaTmaRingGinPwActive ? (kTmaWgThreads + 32) :
     (pace_rs_cfg::kTmaWG * kTmaWgThreads);
 
 __device__ __forceinline__ void rs_tma_comp_sync(int comp_bar_id) {
@@ -1334,6 +1346,7 @@ pace_reduce_scatter_tma_ring(
 
     __shared__ int s_gin_lock;
     __shared__ int s_ooo_arrived_p;
+    __shared__ RsGinRingQueue s_ring_gin_q;
     __shared__ int s_hd_arrived_order[kSingleNodeDirect ? kNumLocalRanks : 1];
     __shared__ uint64_t s_in_ptrs[kSingleTensor ? 1 : kMaxTensors];
     __shared__ size_t s_prefix_units[kSingleTensor ? 1 : kMaxTensors];
@@ -1342,6 +1355,8 @@ pace_reduce_scatter_tma_ring(
 
     if (threadIdx.x == 0) {
         s_gin_lock = 0;
+        s_ring_gin_q.head = 0u;
+        s_ring_gin_q.tail = 0u;
     }
     if constexpr (!kSingleTensor) {
         for (int i = static_cast<int>(threadIdx.x); i < static_cast<int>(nargs); i += static_cast<int>(blockDim.x)) {
@@ -1771,7 +1786,24 @@ pace_reduce_scatter_tma_ring(
             const uint32_t dir_slot_ack_base =
                 static_cast<uint32_t>(alloc_sms * ((kWG + 1) * 2 + kNumNodes) + sm_id * 4);
             uint64_t* ooo_step_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms);
+            uint64_t* ooo_layout_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 4ULL;
             const uint64_t init_dir_step = __ldg(ooo_step_ptr);
+            const uint64_t cur_layout =
+                (static_cast<uint64_t>(peer_stride_bytes) << 4u) | static_cast<uint64_t>(dir_ring);
+            const uint64_t prev_layout = __ldg(ooo_layout_ptr);
+            if (prev_layout != 0ULL && prev_layout != cur_layout && init_dir_step > 0ULL && tid == 0ULL) {
+                const uint64_t drain_n = (init_dir_step < 4ULL) ? init_dir_step : 4ULL;
+                for (uint64_t k = 0; k < drain_n; ++k) {
+                    const uint64_t last_g = init_dir_step - 1ULL - k;
+                    const uint32_t last_ack_sig =
+                        dir_slot_ack_base + static_cast<uint32_t>(last_g & 3ULL);
+                    const uint64_t final_ack =
+                        ((last_g >> 2) + 1ULL) * static_cast<uint64_t>(kDirPeers);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, last_ack_sig, final_ack, rank, rank, cuda_device_id, "rdir_ws_lchg", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+            }
 
             asm volatile("bar.sync 0, %0;" :: "n"(kDirWsTotalThreads) : "memory");
 
@@ -1812,7 +1844,7 @@ pace_reduce_scatter_tma_ring(
                     const size_t seg_units =
                         (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
 
-                    if (seg >= dir_ring) {
+                    if (gstep >= static_cast<uint64_t>(dir_ring)) {
                         if (tid == 0ULL) {
                             const uint64_t prev_gstep = gstep - static_cast<uint64_t>(dir_ring);
                             const uint32_t prev_ack_sig =
@@ -2041,7 +2073,8 @@ pace_reduce_scatter_tma_ring(
                         }
 
                         asm volatile("bar.sync 3, %0;" :: "n"(kDirRecvThreads) : "memory");
-                        if (rtid == 0ULL) {
+                        const bool is_ack_thread = can_split ? (rtid == 32ULL) : (rtid == 0ULL);
+                        if (is_ack_thread) {
                             const bool defer_acc_ack = (!use_smem_acc) && kFp32ToBf16 && (p == fp32_bf16_acc_peer) && (!is_last);
                             if (!defer_acc_ack) {
                                 const uint32_t cur_ack_sig =
@@ -2074,18 +2107,21 @@ pace_reduce_scatter_tma_ring(
 
             asm volatile("bar.sync 0, %0;" :: "n"(kDirWsTotalThreads) : "memory");
             if (tid == 0ULL && ws_num_segs > 0ULL) {
-                const size_t drain_n = (ws_num_segs < 4ULL) ? ws_num_segs : 4ULL;
-                for (size_t k = 0; k < drain_n; ++k) {
-                    const uint64_t last_g = init_dir_step + static_cast<uint64_t>(ws_num_segs - 1ULL - k);
-                    const uint32_t last_ack_sig =
-                        dir_slot_ack_base + static_cast<uint32_t>(last_g & 3ULL);
-                    const uint64_t final_ack =
-                        ((last_g >> 2) + 1ULL) * static_cast<uint64_t>(kDirPeers);
-                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_rx, last_ack_sig, final_ack, rank, rank, cuda_device_id, "rdir_ws_fin", 0,
-                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                if constexpr (!kRdmaNoExitAck) {
+                    const size_t drain_n = (ws_num_segs < 4ULL) ? ws_num_segs : 4ULL;
+                    for (size_t k = 0; k < drain_n; ++k) {
+                        const uint64_t last_g = init_dir_step + static_cast<uint64_t>(ws_num_segs - 1ULL - k);
+                        const uint32_t last_ack_sig =
+                            dir_slot_ack_base + static_cast<uint32_t>(last_g & 3ULL);
+                        const uint64_t final_ack =
+                            ((last_g >> 2) + 1ULL) * static_cast<uint64_t>(kDirPeers);
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, last_ack_sig, final_ack, rank, rank, cuda_device_id, "rdir_ws_fin", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
                 }
                 st_na_global(ooo_step_ptr, init_dir_step + static_cast<uint64_t>(ws_num_segs));
+                st_na_global(ooo_layout_ptr, cur_layout);
             }
             return;
         }
@@ -2266,7 +2302,30 @@ pace_reduce_scatter_tma_ring(
             const uint32_t pipe_data_sig[2] = {pipe_sig_base + 0u, pipe_sig_base + 1u};
             const uint32_t pipe_ack_sig[2] = {pipe_sig_base + 2u, pipe_sig_base + 3u};
             uint64_t* pipe_step_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 2ULL;
+            uint64_t* pipe_layout_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 5ULL;
             const uint64_t init_pipe_step = __ldg(pipe_step_ptr);
+            const uint64_t cur_layout =
+                (static_cast<uint64_t>(peer_stride_bytes) << 4u) | static_cast<uint64_t>(dir_ring);
+            const uint64_t prev_layout = __ldg(pipe_layout_ptr);
+            if (prev_layout != 0ULL && prev_layout != cur_layout && init_pipe_step > 0ULL) {
+                if (threadIdx.x == 0) {
+                    const uint64_t cnt0 = (init_pipe_step + 1ULL) >> 1;
+                    const uint64_t cnt1 = init_pipe_step >> 1;
+                    if (cnt0 > 0ULL) {
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, pipe_ack_sig[0], cnt0 * static_cast<uint64_t>(kDirPeers),
+                            rank, rank, cuda_device_id, "rdir_plchg0", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                    if (cnt1 > 0ULL) {
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, pipe_ack_sig[1], cnt1 * static_cast<uint64_t>(kDirPeers),
+                            rank, rank, cuda_device_id, "rdir_plchg1", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                }
+                __syncthreads();
+            }
 
             auto fire_seg = [&](size_t seg) {
                 const uint64_t gstep = init_pipe_step + static_cast<uint64_t>(seg);
@@ -2321,26 +2380,42 @@ pace_reduce_scatter_tma_ring(
 
             if (threadIdx.x == 0 && num_segs > 0) {
                 const uint64_t end_step = init_pipe_step + static_cast<uint64_t>(num_segs);
-                const uint64_t cnt0 = (end_step + 1ULL) >> 1;
-                const uint64_t cnt1 = end_step >> 1;
-                if (cnt0 > 0ULL) {
-                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_rx, pipe_ack_sig[0], cnt0 * static_cast<uint64_t>(kDirPeers),
-                        rank, rank, cuda_device_id, "rdir_pfin0", 0,
-                        devComm, local_rank, node_id, arrival_sig_base, round_n);
-                }
-                if (cnt1 > 0ULL) {
-                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_rx, pipe_ack_sig[1], cnt1 * static_cast<uint64_t>(kDirPeers),
-                        rank, rank, cuda_device_id, "rdir_pfin1", 0,
-                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                if constexpr (!kRdmaNoExitAck) {
+                    const uint64_t cnt0 = (end_step + 1ULL) >> 1;
+                    const uint64_t cnt1 = end_step >> 1;
+                    if (cnt0 > 0ULL) {
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, pipe_ack_sig[0], cnt0 * static_cast<uint64_t>(kDirPeers),
+                            rank, rank, cuda_device_id, "rdir_pfin0", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                    if (cnt1 > 0ULL) {
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, pipe_ack_sig[1], cnt1 * static_cast<uint64_t>(kDirPeers),
+                            rank, rank, cuda_device_id, "rdir_pfin1", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
                 }
                 st_na_global(pipe_step_ptr, end_step);
+                st_na_global(pipe_layout_ptr, cur_layout);
             }
             return;
         }
 
+        uint64_t* dir_layout_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 3ULL;
         const uint64_t init_dir_step = __ldg(dir_step_ptr);
+        const uint64_t cur_layout =
+            (static_cast<uint64_t>(peer_stride_bytes) << 4u) | static_cast<uint64_t>(dir_ring);
+        const uint64_t prev_layout = __ldg(dir_layout_ptr);
+        if (prev_layout != 0ULL && prev_layout != cur_layout && init_dir_step > 0ULL) {
+            if (threadIdx.x == 0) {
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin_rx, dir_ack_sig_idx, init_dir_step * static_cast<uint64_t>(kDirPeers),
+                    rank, rank, cuda_device_id, "rdir_lchg", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
+            __syncthreads();
+        }
         for (size_t seg = 0; seg < num_segs; ++seg) {
             const uint64_t gstep = init_dir_step + static_cast<uint64_t>(seg);
             const size_t rslot = static_cast<size_t>(gstep % dir_ring);
@@ -2379,12 +2454,15 @@ pace_reduce_scatter_tma_ring(
         }
 
         if (threadIdx.x == 0 && num_segs > 0) {
-            const uint64_t final_ack =
-                (init_dir_step + static_cast<uint64_t>(num_segs)) * static_cast<uint64_t>(kDirPeers);
-            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                gin_rx, dir_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
-                devComm, local_rank, node_id, arrival_sig_base, round_n);
+            if constexpr (!kRdmaNoExitAck) {
+                const uint64_t final_ack =
+                    (init_dir_step + static_cast<uint64_t>(num_segs)) * static_cast<uint64_t>(kDirPeers);
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin_rx, dir_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
             st_na_global(dir_step_ptr, init_dir_step + static_cast<uint64_t>(num_segs));
+            st_na_global(dir_layout_ptr, cur_layout);
         }
         return;
     }
@@ -2464,11 +2542,32 @@ pace_reduce_scatter_tma_ring(
         auto* gin_win_u8 = reinterpret_cast<uint8_t*>(gin_win_ptr);
         const size_t tid = static_cast<size_t>(threadIdx.x);
 
+        uint64_t* layout_ptr = rs_ring_layout_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0);
+        const uint64_t cur_layout = (static_cast<uint64_t>(eff_rdma_slot_bytes) << 2u) | 1ULL;
+        const uint64_t prev_layout = __ldg(layout_ptr);
+        if (prev_layout != 0ULL && prev_layout != cur_layout && gstart > 0ULL) {
+            if (tid == 0ULL) {
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin_rx, ack_sig_idx, gstart * static_cast<uint64_t>(kNumNodes - 1),
+                    rank, rdma_next, cuda_device_id, "_w_lchg", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
+            __syncthreads();
+        }
+
         if constexpr (kRdmaRingPwActive) {
             constexpr int kRtTotalThreads = kRtThreads + 32;
+            if constexpr (kRdmaRingGinPw) {
+                if (tid == 0ULL) {
+                    s_ring_gin_q.head = 0u;
+                    s_ring_gin_q.tail = 0u;
+                }
+                asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+            }
             if (tid < static_cast<size_t>(kRtThreads)) {
                 uint64_t cached_data_sig = 0ULL;
                 uint64_t cached_ack_sig = 0ULL;
+                uint32_t q_head = 0u;
                 rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
                     gstart, my_segs,
                     [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
@@ -2478,6 +2577,7 @@ pace_reduce_scatter_tma_ring(
                                 : (sm_u_start + s_idx * eff_slot_units);
                         const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
                         const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                        const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
 
                         const bool has_peer_in = (_w != 0);
                         const bool is_final_out = (_w == kNumRanks - 1);
@@ -2567,56 +2667,104 @@ pace_reduce_scatter_tma_ring(
                             }
                         }
 
-                        asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                        if constexpr (kRdmaRingGinPw) {
+                            asm volatile("bar.sync 1, %0;" :: "n"(kRtThreads) : "memory");
+                            if (tid == 0ULL && (!is_final_out || has_peer_in)) {
+                                const uint32_t flags =
+                                    ((!is_final_out) ? kRsGinFlagPut : 0u) |
+                                    (has_peer_in ? kRsGinFlagAck : 0u);
+                                const uint64_t dst_off = (!is_final_out) ? static_cast<uint64_t>(mode3_recv_off(write_slot)) : 0ULL;
+                                const uint64_t src_off = (!is_final_out) ? static_cast<uint64_t>(mode3_send_off(write_slot)) : 0ULL;
+                                rs_gin_ring_push(&s_ring_gin_q, q_head, dst_off, src_off,
+                                                 static_cast<uint32_t>(seg_wire_bytes), flags);
+                            }
+                        } else {
+                            asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                        }
                     });
+                if constexpr (kRdmaRingGinPw) {
+                    if (tid == 0ULL) {
+                        rs_gin_ring_push(&s_ring_gin_q, q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
+                    }
+                }
             } else {
-                rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
-                    gstart, my_segs,
-                    [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
-                        (void)rdma_recv_seq;
-                        const size_t seg_u_off =
-                            (lead_units > 0)
-                                ? ((s_idx == 0) ? sm_u_start : (sm_u_start + lead_units + (s_idx - 1ULL) * eff_slot_units))
-                                : (sm_u_start + s_idx * eff_slot_units);
-                        const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
-                        const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
-                        const bool has_peer_in = (_w != 0);
-                        const bool is_final_out = (_w == kNumRanks - 1);
-                        const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
-                        const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
-
-                        asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
-                        if (tid == static_cast<size_t>(kRtThreads) && (!is_final_out || has_peer_in)) {
-                            if (!is_final_out) {
+                if constexpr (kRdmaRingGinPw) {
+                    if (tid == static_cast<size_t>(kRtThreads)) {
+                        uint32_t q_tail = 0u;
+                        for (;;) {
+                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q, q_tail);
+                            if (t.flags & kRsGinFlagQuit) {
+                                break;
+                            }
+                            if (t.flags & kRsGinFlagPut) {
                                 rs_fence_release_sys();
-                                const size_t dst_off = mode3_recv_off(write_slot);
-                                const size_t src_off = mode3_send_off(write_slot);
-                                gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
-                                           seg_wire_bytes, ncclGin_SignalInc{data_sig_idx},
+                                gin_tx.put(world, rdma_next, gin_win, static_cast<size_t>(t.dst_off),
+                                           gin_win, static_cast<size_t>(t.src_off),
+                                           static_cast<size_t>(t.nbytes), ncclGin_SignalInc{data_sig_idx},
                                            ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
                                            cuda::thread_scope_system, cuda::thread_scope_device,
                                            ncclGinOptFlagsDefault);
                             }
-                            if (has_peer_in) {
+                            if (t.flags & kRsGinFlagAck) {
                                 gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
                                               ncclCoopThread{}, ncclGin_None{},
                                               cuda::thread_scope_system, cuda::thread_scope_device,
                                               ncclGinOptFlagsDefault);
                             }
                         }
-                    });
+                    }
+                } else {
+                    rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
+                        gstart, my_segs,
+                        [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
+                            (void)rdma_recv_seq;
+                            const size_t seg_u_off =
+                                (lead_units > 0)
+                                    ? ((s_idx == 0) ? sm_u_start : (sm_u_start + lead_units + (s_idx - 1ULL) * eff_slot_units))
+                                    : (sm_u_start + s_idx * eff_slot_units);
+                            const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
+                            const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                            const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+                            const bool has_peer_in = (_w != 0);
+                            const bool is_final_out = (_w == kNumRanks - 1);
+                            const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
+                            const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
+
+                            asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
+                            if (tid == static_cast<size_t>(kRtThreads) && (!is_final_out || has_peer_in)) {
+                                if (!is_final_out) {
+                                    rs_fence_release_sys();
+                                    const size_t dst_off = mode3_recv_off(write_slot);
+                                    const size_t src_off = mode3_send_off(write_slot);
+                                    gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
+                                               seg_wire_bytes, ncclGin_SignalInc{data_sig_idx},
+                                               ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                               cuda::thread_scope_system, cuda::thread_scope_device,
+                                               ncclGinOptFlagsDefault);
+                                }
+                                if (has_peer_in) {
+                                    gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
+                                                  ncclCoopThread{}, ncclGin_None{},
+                                                  cuda::thread_scope_system, cuda::thread_scope_device,
+                                                  ncclGinOptFlagsDefault);
+                                }
+                            }
+                        });
+                }
             }
 
             asm volatile("bar.sync 0, %0;" :: "n"(kRtTotalThreads) : "memory");
             if (tid == 0ULL && my_segs > 0) {
-                const uint64_t final_rdma_ack =
-                    (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
-                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
-                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                if constexpr (!kRdmaNoExitAck) {
+                    const uint64_t final_rdma_ack =
+                        (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
                 st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0),
                              gstart + static_cast<uint64_t>(my_segs));
+                st_na_global(layout_ptr, cur_layout);
             }
             return;
         }
@@ -2725,13 +2873,16 @@ pace_reduce_scatter_tma_ring(
             });
 
         if (threadIdx.x == 0 && my_segs > 0) {
-            const uint64_t final_rdma_ack =
-                (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
-            rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
-                devComm, local_rank, node_id, arrival_sig_base, round_n);
+            if constexpr (!kRdmaNoExitAck) {
+                const uint64_t final_rdma_ack =
+                    (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
             st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, 0),
                          gstart + static_cast<uint64_t>(my_segs));
+            st_na_global(layout_ptr, cur_layout);
         }
         return;
     }
@@ -4769,6 +4920,9 @@ pace_reduce_scatter_tma_ring(
             uint64_t* dir_step_ptr = reinterpret_cast<uint64_t*>(
                 reinterpret_cast<uint8_t*>(gmem_barrier) + kRsRdmaDirectSigOffset) +
                 (kRdmaOoo ? (alloc_sms + sm_id) : sm_id);
+            uint64_t* dir_layout_ptr = reinterpret_cast<uint64_t*>(
+                reinterpret_cast<uint8_t*>(gmem_barrier) + kRsRdmaDirectSigOffset) +
+                (kRdmaOoo ? (4 * alloc_sms + sm_id) : (3 * alloc_sms + sm_id));
             const uint64_t init_dir_step = __ldg(dir_step_ptr);
 
             const size_t sm_send_base_off = static_cast<size_t>(sm_id) * kSmHalfBytes;
@@ -4794,6 +4948,18 @@ pace_reduce_scatter_tma_ring(
             const size_t num_segs = (sm_units > 0 && dir_seg_units > 0)
                                         ? ceil_div<size_t>(sm_units, dir_seg_units)
                                         : 0ULL;
+            const uint64_t cur_layout =
+                (static_cast<uint64_t>(peer_stride_bytes) << 4u) | static_cast<uint64_t>(dir_ring);
+            const uint64_t prev_layout = __ldg(dir_layout_ptr);
+            if (prev_layout != 0ULL && prev_layout != cur_layout && init_dir_step > 0ULL) {
+                if (threadIdx.x == 0) {
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, eff_ack_sig_idx, init_dir_step * static_cast<uint64_t>(kDirPeers),
+                        rank, rank, cuda_device_id, "rdir_lchg", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                __syncthreads();
+            }
 
             // Overlapped TMA staging helper for Phase 1: overlaps peer p+1 chunk 0 TMA store
             // with wait_group<1> drain + gin_tx.put of peer p (eliminates inter-peer drain bubble).
@@ -5084,12 +5250,15 @@ pace_reduce_scatter_tma_ring(
 
             __syncthreads();
             if (threadIdx.x == 0 && num_segs > 0) {
-                const uint64_t final_ack =
-                    (init_dir_step + static_cast<uint64_t>(num_segs)) * static_cast<uint64_t>(kDirPeers);
-                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_rx, eff_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
-                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                if constexpr (!kRdmaNoExitAck) {
+                    const uint64_t final_ack =
+                        (init_dir_step + static_cast<uint64_t>(num_segs)) * static_cast<uint64_t>(kDirPeers);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, eff_ack_sig_idx, final_ack, rank, rank, cuda_device_id, "rdir_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
                 st_na_global(dir_step_ptr, init_dir_step + static_cast<uint64_t>(num_segs));
+                st_na_global(dir_layout_ptr, cur_layout);
             }
             __syncthreads();
         } else {
@@ -5166,88 +5335,206 @@ pace_reduce_scatter_tma_ring(
                     alloc_sms, sm_id, wg, slot);
             };
 
-            rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
-                gstart, my_segs,
-                [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
-                    const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
-                    const size_t seg_u_off =
-                        (lead_units > 0ULL)
-                            ? ((s == 0ULL) ? sm_u_start : (sm_u_start + lead_units + (s - 1ULL) * eff_slot_units))
-                            : (sm_u_start + s * eff_slot_units);
-                    const size_t seg_cap = (lead_units > 0ULL && s == 0ULL) ? lead_units : eff_slot_units;
-                    const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
-                    const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
-                    uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
+            uint64_t* layout_ptr =
+                rs_ring_layout_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg);
+            const uint64_t cur_layout =
+                (static_cast<uint64_t>(eff_rdma_slot_bytes) << 2u) | static_cast<uint64_t>(kTmaWG);
+            const uint64_t prev_layout = __ldg(layout_ptr);
+            if (prev_layout != 0ULL && prev_layout != cur_layout) {
+                if (wg_tid == 0 && gstart > 0ULL) {
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, ack_sig_idx, gstart * static_cast<uint64_t>(kNumNodes - 1),
+                        rank, rdma_next, cuda_device_id, "_w_lchg", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                __syncthreads();
+            }
 
-                    const bool has_peer_in = (_w != 0);
-                    const bool is_final_out = (_w == kNumRanks - 1);
-                    const bool is_pure_copy = (!has_peer_in) && kPureCopyStep0;
-
-                    const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
-                    const int read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
-
-                    const uint64_t ack_before = rdma_push_seq;
-                    const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
-                    const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
-
-                    const int wrank = ccw
-                                          ? ((rank + 1 + _w) % kNumRanks)
-                                          : ((rank - 1 - _w + 2 * kNumRanks) % kNumRanks);
-
-                    auto* gin_win_u8 = reinterpret_cast<uint8_t*>(gin_win_ptr);
-                    if (wg_warp == kTmaLoadWarp) {
-                        const uint8_t* src_peer = nullptr;
-                        if (has_peer_in) {
-                            if (lane_id == 0) {
-                                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_tx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
-                                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            if constexpr (kRdmaTmaRingGinPwActive) {
+                if (wg_warp == kTmaGinPostWarp) {
+                    if (lane_id == 0) {
+                        uint32_t q_tail = 0u;
+                        for (;;) {
+                            const RsGinRingTask t = rs_gin_ring_pop(&s_ring_gin_q, q_tail);
+                            if (t.flags & kRsGinFlagQuit) {
+                                break;
                             }
-                            src_peer = gin_win_u8 + mode3_recv_off(read_slot);
+                            if (t.flags & kRsGinFlagPut) {
+                                gin_tx.put(world, rdma_next, gin_win, static_cast<size_t>(t.dst_off),
+                                           gin_win, static_cast<size_t>(t.src_off),
+                                           static_cast<size_t>(t.nbytes), ncclGin_SignalInc{data_sig_idx},
+                                           ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                           cuda::thread_scope_system, cuda::thread_scope_device,
+                                           ncclGinOptFlagsDefault);
+                            }
+                            if (t.flags & kRsGinFlagAck) {
+                                gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx},
+                                              ncclCoopThread{}, ncclGin_None{},
+                                              cuda::thread_scope_system, cuda::thread_scope_device,
+                                              ncclGinOptFlagsDefault);
+                            }
                         }
-                        tma_load_step(seg_u_off, wrank, src_peer, seg_units, has_peer_in, is_pure_copy);
-                    } else if (wg_warp == kTmaStoreWarp) {
-                        uint8_t* dst_seg = dst_out_seg;
-                        if (!is_final_out) {
-                            if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
-                                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                                    gin_rx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
-                                    rank, rdma_next, cuda_device_id, "_w_ack", _w,
-                                    devComm, local_rank, node_id, arrival_sig_base, round_n);
-                            }
-                            dst_seg = gin_win_u8 + mode3_send_off(write_slot);
-                        }
-                        tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
-                        if (lane_id == 0 && (!is_final_out || has_peer_in)) {
-                            rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
-                            if (!is_final_out) {
-                                const size_t dst_off = mode3_recv_off(write_slot);
-                                const size_t src_off = mode3_send_off(write_slot);
-                                gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
-                                           seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
-                            }
-                            if (has_peer_in) {
-                                gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
-                            }
-                            rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
-                        }
-                    } else {
-                        tma_compute_step(seg_units, has_peer_in, is_final_out, is_pure_copy);
                     }
-                });
+                } else {
+                    uint32_t q_head = 0u;
+                    rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
+                        gstart, my_segs,
+                        [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
+                            const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
+                            const size_t seg_u_off =
+                                (lead_units > 0ULL)
+                                    ? ((s == 0ULL) ? sm_u_start : (sm_u_start + lead_units + (s - 1ULL) * eff_slot_units))
+                                    : (sm_u_start + s * eff_slot_units);
+                            const size_t seg_cap = (lead_units > 0ULL && s == 0ULL) ? lead_units : eff_slot_units;
+                            const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                            const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+                            uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 
-            if (wg_warp == kTmaStoreWarp && lane_id == 0 && my_segs > 0) {
-                const uint64_t final_rdma_ack =
-                    (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
-                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
-                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+                            const bool has_peer_in = (_w != 0);
+                            const bool is_final_out = (_w == kNumRanks - 1);
+                            const bool is_pure_copy = (!has_peer_in) && kPureCopyStep0;
+
+                            const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
+                            const int read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
+
+                            const uint64_t ack_before = rdma_push_seq;
+                            const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
+                            const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
+
+                            const int wrank = ccw
+                                                  ? ((rank + 1 + _w) % kNumRanks)
+                                                  : ((rank - 1 - _w + 2 * kNumRanks) % kNumRanks);
+
+                            auto* gin_win_u8 = reinterpret_cast<uint8_t*>(gin_win_ptr);
+                            if (wg_warp == kTmaLoadWarp) {
+                                const uint8_t* src_peer = nullptr;
+                                if (has_peer_in) {
+                                    if (lane_id == 0) {
+                                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                            gin_tx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
+                                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                    }
+                                    src_peer = gin_win_u8 + mode3_recv_off(read_slot);
+                                }
+                                tma_load_step(seg_u_off, wrank, src_peer, seg_units, has_peer_in, is_pure_copy);
+                            } else if (wg_warp == kTmaStoreWarp) {
+                                uint8_t* dst_seg = dst_out_seg;
+                                if (!is_final_out) {
+                                    if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
+                                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                            gin_rx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                            rank, rdma_next, cuda_device_id, "_w_ack", _w,
+                                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                    }
+                                    dst_seg = gin_win_u8 + mode3_send_off(write_slot);
+                                }
+                                tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
+                                if (lane_id == 0 && (!is_final_out || has_peer_in)) {
+                                    const uint32_t flags =
+                                        ((!is_final_out) ? kRsGinFlagPut : 0u) |
+                                        (has_peer_in ? kRsGinFlagAck : 0u);
+                                    const uint64_t dst_off =
+                                        (!is_final_out) ? static_cast<uint64_t>(mode3_recv_off(write_slot)) : 0ULL;
+                                    const uint64_t src_off =
+                                        (!is_final_out) ? static_cast<uint64_t>(mode3_send_off(write_slot)) : 0ULL;
+                                    rs_gin_ring_push(&s_ring_gin_q, q_head, dst_off, src_off,
+                                                     static_cast<uint32_t>(seg_wire_bytes), flags);
+                                }
+                            } else {
+                                tma_compute_step(seg_units, has_peer_in, is_final_out, is_pure_copy);
+                            }
+                        });
+                    if (wg_warp == kTmaStoreWarp && lane_id == 0) {
+                        rs_gin_ring_push(&s_ring_gin_q, q_head, 0ULL, 0ULL, 0u, kRsGinFlagQuit);
+                    }
+                }
+            } else {
+                rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
+                    gstart, my_segs,
+                    [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
+                        const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
+                        const size_t seg_u_off =
+                            (lead_units > 0ULL)
+                                ? ((s == 0ULL) ? sm_u_start : (sm_u_start + lead_units + (s - 1ULL) * eff_slot_units))
+                                : (sm_u_start + s * eff_slot_units);
+                        const size_t seg_cap = (lead_units > 0ULL && s == 0ULL) ? lead_units : eff_slot_units;
+                        const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                        const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+                        uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
+
+                        const bool has_peer_in = (_w != 0);
+                        const bool is_final_out = (_w == kNumRanks - 1);
+                        const bool is_pure_copy = (!has_peer_in) && kPureCopyStep0;
+
+                        const uint64_t rdma_recv_sig = rdma_recv_seq + 1ULL;
+                        const int read_slot = static_cast<int>(rdma_recv_sig % kSafeRdmaRing);
+
+                        const uint64_t ack_before = rdma_push_seq;
+                        const uint64_t rdma_put_sig = rdma_push_seq + 1ULL;
+                        const int write_slot = static_cast<int>(rdma_put_sig % kSafeRdmaRing);
+
+                        const int wrank = ccw
+                                              ? ((rank + 1 + _w) % kNumRanks)
+                                              : ((rank - 1 - _w + 2 * kNumRanks) % kNumRanks);
+
+                        auto* gin_win_u8 = reinterpret_cast<uint8_t*>(gin_win_ptr);
+                        if (wg_warp == kTmaLoadWarp) {
+                            const uint8_t* src_peer = nullptr;
+                            if (has_peer_in) {
+                                if (lane_id == 0) {
+                                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                        gin_tx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                }
+                                src_peer = gin_win_u8 + mode3_recv_off(read_slot);
+                            }
+                            tma_load_step(seg_u_off, wrank, src_peer, seg_units, has_peer_in, is_pure_copy);
+                        } else if (wg_warp == kTmaStoreWarp) {
+                            uint8_t* dst_seg = dst_out_seg;
+                            if (!is_final_out) {
+                                if (lane_id == 0 && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
+                                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                                        gin_rx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                                        rank, rdma_next, cuda_device_id, "_w_ack", _w,
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                                }
+                                dst_seg = gin_win_u8 + mode3_send_off(write_slot);
+                            }
+                            tma_store_step(dst_seg, seg_units, is_final_out, !is_final_out);
+                            if (lane_id == 0 && (!is_final_out || has_peer_in)) {
+                                rs_gin_lock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
+                                if (!is_final_out) {
+                                    const size_t dst_off = mode3_recv_off(write_slot);
+                                    const size_t src_off = mode3_send_off(write_slot);
+                                    gin_tx.put(world, rdma_next, gin_win, dst_off, gin_win, src_off,
+                                               seg_wire_bytes, ncclGin_SignalInc{data_sig_idx});
+                                }
+                                if (has_peer_in) {
+                                    gin_rx.signal(world, rdma_prev, ncclGin_SignalInc{ack_sig_idx});
+                                }
+                                rs_gin_unlock_opt<kGinOpt, (kTmaWG > 1)>(&s_gin_lock);
+                            }
+                        } else {
+                            tma_compute_step(seg_units, has_peer_in, is_final_out, is_pure_copy);
+                        }
+                    });
+            }
+
+            if constexpr (!kRdmaNoExitAck) {
+                if (wg_warp == kTmaStoreWarp && lane_id == 0 && my_segs > 0) {
+                    const uint64_t final_rdma_ack =
+                        (gstart + static_cast<uint64_t>(my_segs)) * static_cast<uint64_t>(kNumNodes - 1);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, ack_sig_idx, final_rdma_ack, rank, rdma_next, cuda_device_id, "_w_fin", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
             }
 
             __syncthreads();
             if (wg_tid == 0 && my_segs > 0) {
                 st_na_global(rs_gstart_ptr<kWG>(local_rank, gmem_barrier, gin_win_ptr, alloc_sms, sm_id, wg),
                              gstart + static_cast<uint64_t>(my_segs));
+                st_na_global(layout_ptr, cur_layout);
             }
         }
     }

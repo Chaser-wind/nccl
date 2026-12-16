@@ -25,6 +25,9 @@ constexpr int kSimpleRingThreads = 512;
 #ifndef PACE_RS_HAS_SIMPLE_RING_POST_WARP
 constexpr bool kSimpleRingPostWarp = true;
 #endif
+#ifndef PACE_RS_HAS_SIMPLE_RING_NO_EXIT_WAIT
+constexpr bool kSimpleRingNoExitWait = true;
+#endif
 }  // namespace pace_rs_cfg
 
 namespace pace_rs {
@@ -97,17 +100,35 @@ __device__ __forceinline__ rs_sr_u32x8 rs_sr_ld_cs_u8(const rs_sr_u32x8* ptr) {
     return v;
 }
 
+__device__ __forceinline__ rs_sr_u32x8 rs_sr_ld_in_u8(const rs_sr_u32x8* ptr) {
+    rs_sr_u32x8 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+#else
+    const auto* p4 = reinterpret_cast<const uint4*>(ptr);
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
+#endif
+    return v;
+}
+
 __device__ __forceinline__ void rs_sr_st_l2_u8(rs_sr_u32x8* ptr, const rs_sr_u32x8& v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
-        "st.global.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        "st.global.L1::no_allocate.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
         :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
            "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
 #else
     auto* p4 = reinterpret_cast<uint4*>(ptr);
-    asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+    asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(p4), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d));
-    asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+    asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(p4 + 1), "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
 #endif
 }
@@ -129,9 +150,15 @@ __device__ __forceinline__ void rs_sr_st_cs_u8(rs_sr_u32x8* ptr, const rs_sr_u32
 
 __device__ __forceinline__ int4 rs_sr_ld_cs_i4(const int4* ptr) {
     int4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.s32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#else
     asm volatile("ld.global.cs.v4.s32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
+#endif
     return v;
 }
 
@@ -219,7 +246,7 @@ __device__ __forceinline__ void rs_sr_send_slice(
             rs_sr_u32x8 v[kU];
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
-                v[u] = rs_sr_ld_cs_u8(s8 + base + static_cast<size_t>(u) * kWarp);
+                v[u] = rs_sr_ld_in_u8(s8 + base + static_cast<size_t>(u) * kWarp);
             }
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
@@ -231,7 +258,7 @@ __device__ __forceinline__ void rs_sr_send_slice(
         }
         #pragma unroll 4
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
-            rs_sr_u32x8 v = rs_sr_ld_cs_u8(s8 + idx);
+            rs_sr_u32x8 v = rs_sr_ld_in_u8(s8 + idx);
             if constexpr (kMul) {
                 v = rs_sr_bf16x16_scale(v, extra_mul);
             }
@@ -268,7 +295,7 @@ __device__ __forceinline__ void rs_sr_send_slice(
             rs_sr_u32x8 v[kU];
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
-                v[u] = rs_sr_ld_cs_u8(s8 + base + static_cast<size_t>(u) * kWarp);
+                v[u] = rs_sr_ld_in_u8(s8 + base + static_cast<size_t>(u) * kWarp);
             }
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
@@ -280,7 +307,7 @@ __device__ __forceinline__ void rs_sr_send_slice(
         }
         #pragma unroll 4
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
-            rs_sr_u32x8 v = rs_sr_ld_cs_u8(s8 + idx);
+            rs_sr_u32x8 v = rs_sr_ld_in_u8(s8 + idx);
             if constexpr (kMul) {
                 v = rs_sr_f8_to_u8(rs_f8_scale(rs_sr_u8_to_f8(v), extra_mul));
             }
@@ -316,7 +343,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 a[u] = rs_sr_ld_cs_u8(f8 + idx);
-                b[u] = rs_sr_ld_cs_u8(s8 + idx);
+                b[u] = rs_sr_ld_in_u8(s8 + idx);
             }
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
@@ -332,7 +359,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
         #pragma unroll 4
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
             const rs_sr_u32x8 a = rs_sr_ld_cs_u8(f8 + idx);
-            const rs_sr_u32x8 b = rs_sr_ld_cs_u8(s8 + idx);
+            const rs_sr_u32x8 b = rs_sr_ld_in_u8(s8 + idx);
             const rs_sr_u32x8 r = rs_sr_bf16x16_reduce<kMul, kApplyPost>(b, a, extra_mul, post_scale);
             if constexpr (kIsFinal) {
                 rs_sr_st_cs_u8(d8 + idx, r);
@@ -386,7 +413,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
                 a[u] = rs_sr_ld_cs_u8(f8 + idx);
-                b[u] = rs_sr_ld_cs_u8(s8 + idx);
+                b[u] = rs_sr_ld_in_u8(s8 + idx);
             }
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
@@ -405,7 +432,7 @@ __device__ __forceinline__ void rs_sr_reduce_slice(
         #pragma unroll 4
         for (size_t idx = main_n + tid; idx < n_units; idx += static_cast<size_t>(kThreads)) {
             const float8 r = rs_f8_reduce<kMul, kApplyPost>(
-                rs_sr_u8_to_f8(rs_sr_ld_cs_u8(s8 + idx)),
+                rs_sr_u8_to_f8(rs_sr_ld_in_u8(s8 + idx)),
                 rs_sr_u8_to_f8(rs_sr_ld_cs_u8(f8 + idx)),
                 extra_mul, post_scale);
             if constexpr (kIsFinal && kOutIsBF16) {
@@ -520,7 +547,7 @@ pace_reduce_scatter_simple_ring(
     RsSimpleRingSig* prev_sig =
         rs_simple_ring_sig_ptr<kSimpleRingBidir>(prev_rank, local_rank, gmem_barrier, gin_win_ptr, sm_id);
 
-    const uint64_t init_step = ld_acquire_sys_global(&my_sig->local_step);
+    const uint64_t init_step = __ldg(&my_sig->local_step);
     uint64_t send_step = init_step;
     uint64_t recv_step = init_step;
 
@@ -863,6 +890,12 @@ pace_reduce_scatter_simple_ring(
     }
 
     if (tid == 0ULL) {
+        if constexpr (!kSimpleRingNoExitWait) {
+            if (send_step > init_step) {
+                rs_sr_wait_ge(
+                    &my_sig->tail, send_step, rank, next_rank, cuda_device_id, "sr_fin", 0, round_n);
+            }
+        }
         st_na_global(&my_sig->local_step, send_step);
         st_na_global(&my_sig->last_stride, kLayoutTag);
     }

@@ -87,6 +87,9 @@ constexpr int kRdmaDirectSmemBytes = 0;
 #ifndef PACE_RS_HAS_RDMA_LEAD_KB
 constexpr int kRdmaLeadKb = 0;
 #endif
+#ifndef PACE_RS_HAS_RDMA_AGG
+constexpr bool kRdmaAgg = false;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -1647,23 +1650,22 @@ pace_reduce_scatter_tma_ring(
                     sm_recv_base_off + rslot * ring_stride_bytes +
                     static_cast<size_t>(sender_slot_at_dst) * peer_stride_bytes;
                 stage_peer_seg(dst_peer, seg_u_off, seg_units, gin_win_u8 + my_send_off);
-                if constexpr (kRdmaDirectPipe) {
-                    __threadfence_system();
-                    __syncthreads();
-                    if (threadIdx.x == 0) {
-                        const bool ring_now = (p == 0) || (p + 1 == kDirPeers);
+                __threadfence_system();
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    if constexpr (kRdmaAgg) {
+                        const bool ring_now = (p + 1 == kDirPeers);
                         gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
                                    seg_wire_bytes, ncclGin_SignalInc{data_sig},
                                    ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
                                    cuda::thread_scope_system, cuda::thread_scope_device,
                                    ring_now ? ncclGinOptFlagsDefault : ncclGinOptFlagsAggregateRequests);
-                    }
-                } else {
-                    __threadfence_system();
-                    __syncthreads();
-                    if (threadIdx.x == 0) {
+                    } else {
                         gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
-                                   seg_wire_bytes, ncclGin_SignalInc{data_sig});
+                                   seg_wire_bytes, ncclGin_SignalInc{data_sig},
+                                   ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                   cuda::thread_scope_system, cuda::thread_scope_device,
+                                   ncclGinOptFlagsDefault);
                     }
                 }
             }
@@ -1673,14 +1675,17 @@ pace_reduce_scatter_tma_ring(
             if (threadIdx.x == 0) {
                 for (int p = 0; p < kDirPeers; ++p) {
                     const int peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
-                    if constexpr (kRdmaDirectPipe) {
+                    if constexpr (kRdmaAgg) {
                         gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig},
                                       ncclCoopThread{}, ncclGin_None{},
                                       cuda::thread_scope_system, cuda::thread_scope_device,
                                       (p + 1 == kDirPeers) ? ncclGinOptFlagsDefault
                                                            : ncclGinOptFlagsAggregateRequests);
                     } else {
-                        gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig});
+                        gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig},
+                                      ncclCoopThread{}, ncclGin_None{},
+                                      cuda::thread_scope_system, cuda::thread_scope_device,
+                                      ncclGinOptFlagsDefault);
                     }
                 }
             }

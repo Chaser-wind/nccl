@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 6 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 7 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -67,6 +67,13 @@ MANAGED_ENV_VARS = (
     "PACE_RS_RING_SUB_KB",
     "PACE_RS_RING_WIN",
     "PACE_RS_RING_BIDIR",
+    "PACE_RS_SIMPLE_RING",
+    "PACE_RS_SIMPLE_RING_MIN_MB",
+    "PACE_RS_SIMPLE_RING_SLICE_KB",
+    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK",
+    "PACE_RS_SIMPLE_RING_BIDIR",
+    "PACE_RS_SIMPLE_RING_THREADS",
+    "PACE_RS_RDMA_AGG",
 )
 
 
@@ -102,178 +109,166 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "W3_ring_ref",
-                {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_MM_AUTO": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "0",
-                    "PACE_RS_RING_THREAD": "0",
-                    "PACE_RS_PEER_PULL": "0",
-                    "PACE_RS_TMA_OPT": "1",
-                    "PACE_RS_RING_WIN": "0",
-                },
-            ),
-            (
-                "W6_auto",
+                "W7_auto",
                 {},
             ),
             (
-                "W6_nvls_256m_r8_2p_448c_minpoll",
+                "W7_sring_64k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "8",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "448",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_nvls_256m_r8_4p_512c_minpoll",
+                "W7_sring_128k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "8",
-                    "PACE_RS_MM_TMA_PRODS": "4",
-                    "PACE_RS_MM_CONS_THREADS": "512",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_nvls_256m_r4_2p_448c_minpoll",
+                "W7_sring_256k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "448",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_nvls_128m_r4_2p_448c_minpoll",
+                "W7_sring_64k_bidir",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "4",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "448",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_nvls_256m_r8_1p_480c_minpoll",
+                "W7_sring_128k_bidir",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "8",
-                    "PACE_RS_MM_TMA_PRODS": "1",
-                    "PACE_RS_MM_CONS_THREADS": "480",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                },
+            ),
+            (
+                "W7_sring_256k_bidir",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                },
+            ),
+            (
+                "W7_sring_128k_spc2_uni",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
         ]
     if topo == "nvl16":
         return 32, [
             (
-                "W3-2D_ref_128m",
-                {
-                    "PACE_RS_MM_PER_SM_MB": "4",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_TMA_PRODS": "1",
-                    "PACE_RS_MM_CONS_THREADS": "480",
-                    "PACE_RS_MM_MIN_POLL": "0",
-                    "PACE_RS_MM_PER_SHARD": "0",
-                    "PACE_RS_MM_RING": "2",
-                    "PACE_RS_MM_SUB_KB": "112",
-                },
-            ),
-            (
-                "W6_auto",
+                "W7_auto",
                 {},
             ),
             (
-                "W6_256m_r4_128k_2p_448c_minpoll",
+                "W7_nvls_128m_2p_minpoll",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_SIMPLE_RING": "0",
+                    "PACE_RS_MM_PER_SM_MB": "4",
                     "PACE_RS_MULTIMEM": "1",
                     "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_SUB_KB": "128",
                     "PACE_RS_MM_TMA_PRODS": "2",
                     "PACE_RS_MM_CONS_THREADS": "448",
                     "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W6_256m_r4_128k_4p_512c_minpoll",
+                "W7_sring_64k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_SUB_KB": "128",
-                    "PACE_RS_MM_TMA_PRODS": "4",
-                    "PACE_RS_MM_CONS_THREADS": "512",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_256m_r8_64k_2p_448c_minpoll",
+                "W7_sring_128k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "8",
-                    "PACE_RS_MM_SUB_KB": "64",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "448",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_256m_r4_112k_2p_512c_minpoll",
+                "W7_sring_256k_uni",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_SUB_KB": "112",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "512",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_256m_r4_128k_2p_448c_redadd",
+                "W7_sring_64k_bidir",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_SUB_KB": "128",
-                    "PACE_RS_MM_TMA_PRODS": "2",
-                    "PACE_RS_MM_CONS_THREADS": "448",
-                    "PACE_RS_MM_MIN_POLL": "0",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
                 },
             ),
             (
-                "W6_256m_r4_128k_1p_480c_minpoll",
+                "W7_sring_128k_bidir",
                 {
-                    "PACE_RS_MM_PER_SM_MB": "8",
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_RING": "4",
-                    "PACE_RS_MM_SUB_KB": "128",
-                    "PACE_RS_MM_TMA_PRODS": "1",
-                    "PACE_RS_MM_CONS_THREADS": "480",
-                    "PACE_RS_MM_MIN_POLL": "1",
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                },
+            ),
+            (
+                "W7_sring_128k_spc2_uni",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                },
+            ),
+            (
+                "W7_sring_64k_640t",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "640",
                 },
             ),
         ]
@@ -578,10 +573,13 @@ def main() -> None:
 
         with pace_env(env_cfg):
             check_all = (
-                ("W6_auto" in label)
-                or ("4p_512c" in label)
-                or ("1p_480c" in label)
-                or ("redadd" in label)
+                ("W7_auto" in label)
+                or ("W6_auto" in label)
+                or ("W7_nvls_128m_2p_minpoll" in label)
+                or ("W7_sring_64k_uni" in label)
+                or ("W7_sring_128k_bidir" in label)
+                or ("W7_sring_128k_spc2_uni" in label)
+                or ("W7_sring_64k_640t" in label)
                 or ("W6_dir_sub64" in label)
                 or ("W6_ring_lead64" in label)
             )
@@ -602,7 +600,7 @@ def main() -> None:
             dist.barrier()
 
     if rank == 0:
-        print(f"\n=== Track B Wave 6 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 7 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(

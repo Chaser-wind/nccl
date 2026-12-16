@@ -231,7 +231,9 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
     const size_t steady_units_raw = eff_slot_bytes / in_D_bytes;
     const size_t steady_units = (steady_units_raw > 0) ? steady_units_raw : 1;
     const size_t lead_units_raw =
-        (lead_slot_bytes > 0 && lead_slot_bytes < eff_slot_bytes) ? (lead_slot_bytes / in_D_bytes) : 0;
+        (!kMultiNodeHier && lead_slot_bytes > 0 && lead_slot_bytes < eff_slot_bytes)
+            ? (lead_slot_bytes / in_D_bytes)
+            : 0;
     const bool has_lead = (lead_units_raw > 0 && lead_units_raw < steady_units && sm_units > lead_units_raw);
     const int seg_batch = (sm_units == 0)
         ? 0
@@ -699,16 +701,10 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                 gin_lock_opt(&s_gin_lock);
                                 if (cnt == 1) {
                                     gin_rx.signal(world, src_node,
-                                                  ncclGin_SignalInc{rdma_picked_sig_w_index()},
-                                                  ncclCoopThread{}, ncclGin_None{},
-                                                  cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                 } else {
                                     gin_rx.signal(world, src_node,
-                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)},
-                                                  ncclCoopThread{}, ncclGin_None{},
-                                                  cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                 }
                                 gin_unlock_opt(&s_gin_lock);
                             }
@@ -774,16 +770,10 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                     gin_lock_opt(&s_gin_lock);
                                     if (cnt == 1) {
                                         gin_rx.signal(world, cmd,
-                                                      ncclGin_SignalInc{rdma_picked_sig_w_index()},
-                                                      ncclCoopThread{}, ncclGin_None{},
-                                                      cuda::thread_scope_system, cuda::thread_scope_device,
-                                                      ncclGinOptFlagsDefault);
+                                                      ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                     } else {
                                         gin_rx.signal(world, cmd,
-                                                      ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)},
-                                                      ncclCoopThread{}, ncclGin_None{},
-                                                      cuda::thread_scope_system, cuda::thread_scope_device,
-                                                      ncclGinOptFlagsDefault);
+                                                      ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                     }
                                     gin_unlock_opt(&s_gin_lock);
                                 }
@@ -994,16 +984,10 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                 const int remote_peer = src_node * kNlr + local_rank;
                                 if (cnt == 1) {
                                     gin_rx.signal(world, remote_peer,
-                                                  ncclGin_SignalInc{rdma_picked_sig_w_index()},
-                                                  ncclCoopThread{}, ncclGin_None{},
-                                                  cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                 } else {
                                     gin_rx.signal(world, remote_peer,
-                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)},
-                                                  ncclCoopThread{}, ncclGin_None{},
-                                                  cuda::thread_scope_system, cuda::thread_scope_device,
-                                                  ncclGinOptFlagsDefault);
+                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                 }
                                 gin_unlock_opt(&s_gin_lock);
                             }
@@ -1096,10 +1080,8 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                     uint64_t sig_val = 0;
                     if (lane_id == 0) {
                         sig_val = gin_rx.readSignal(rdma_picked_sig_r_index(dst_node));
-                        s_ack_sig = sig_val;
                     }
-                    __syncwarp();
-                    sig_val = s_ack_sig;
+                    sig_val = __shfl_sync(0xffffffffu, sig_val, 0);
                     if (sig_val > last_ack[dst_node]) {
                         const uint64_t clamped = (sig_val < target_end) ? sig_val : target_end;
                         const uint64_t delta = clamped - last_ack[dst_node];

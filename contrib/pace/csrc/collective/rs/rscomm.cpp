@@ -32,22 +32,73 @@
 
 namespace pace {
 
+static int resolve_rscomm_int_env(const char* name, int default_val, int min_val, int max_val) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return default_val;
+    }
+    char* endp = nullptr;
+    const long v = std::strtol(env, &endp, 10);
+    if (endp == env || *endp != '\0') {
+        return default_val;
+    }
+    if (v < min_val) return min_val;
+    if (v > max_val) return max_val;
+    return static_cast<int>(v);
+}
+
 RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_ring, int rdma_ring, int num_sms, bool use_wg, std::vector<int> topo_key, int kernel_backend, int p2p_domain_size): comm(rank, num_ranks, num_local_ranks, unroll, nvl_ring, rdma_ring, num_sms, std::move(topo_key), true, kernel_backend, p2p_domain_size), use_wg(use_wg) {
     // Defer buffer/gin_sigs sizing to post_connect_fn (see AGComm rationale).
     comm.transport.gin_qps = num_sms;
     comm.transport.request_multimem = (num_sms > 0);
-    comm.transport.multimem_env_name = "PACE_RS_MULTIMEM";
+    const char* mm_env = std::getenv("PACE_RS_MULTIMEM");
+    const bool mm_env_auto = (mm_env == nullptr || mm_env[0] == '\0' ||
+                              std::strcmp(mm_env, "auto") == 0 || std::strcmp(mm_env, "AUTO") == 0);
+    const bool nlr4_mm_auto =
+        (resolve_rscomm_int_env("PACE_RS_NLR4_MM_AUTO", /*default_val=*/1, /*min_val=*/0, /*max_val=*/1) != 0);
+    const bool single_node_nlr4 =
+        (num_sms > 0) && (num_ranks == num_local_ranks) && (num_ranks >= 4) && (num_ranks < 8) &&
+        (p2p_domain_size == 0 || p2p_domain_size == num_ranks);
+    if (mm_env_auto && nlr4_mm_auto && single_node_nlr4) {
+        ::setenv("PACE_RS_INTERNAL_MM_ENABLE", "1", 1);
+        comm.transport.multimem_env_name = "PACE_RS_INTERNAL_MM_ENABLE";
+    } else {
+        comm.transport.multimem_env_name = "PACE_RS_MULTIMEM";
+    }
     comm.post_connect_fn = [this, unroll, nvl_ring, rdma_ring, num_sms, use_wg]() {
         const int num_ultra_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         if (comm.topo.nvl_local_ranks == 1) {
             comm.launch.nvl_ring = 0;
         }
         if (num_ultra_nodes > 1 && comm.launch.rdma_ring <= 0) {
-            comm.launch.rdma_ring = std::max(nvl_ring, 4);
+            comm.launch.rdma_ring = std::max<int>(nvl_ring, 4);
         }
         const int eff_nvl_ring = comm.launch.nvl_ring;
         const int eff_rdma_ring = comm.launch.rdma_ring;
-        const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * unroll * std::max(num_sms, 1);
+        int eff_unroll = unroll;
+        if (num_sms > 0 && num_ultra_nodes == 1 && comm.topo.nvl_local_ranks >= 4 && eff_nvl_ring > 0) {
+            const char* per_sm_env = std::getenv("PACE_RS_MM_PER_SM_MB");
+            const bool per_sm_explicit =
+                (per_sm_env != nullptr && per_sm_env[0] != '\0' &&
+                 std::strcmp(per_sm_env, "auto") != 0 && std::strcmp(per_sm_env, "AUTO") != 0);
+            const int target_per_sm_mb =
+                resolve_rscomm_int_env("PACE_RS_MM_PER_SM_MB", /*default_val=*/8, /*min_val=*/0, /*max_val=*/32);
+            if (target_per_sm_mb > 0) {
+                const size_t wg_stride = use_wg ? static_cast<size_t>(kRSRingWarpGroups) : 1ULL;
+                const size_t unit_slot_bytes = sizeof(float4) * GIN_CTA_THREADS;
+                const size_t target_per_sm_bytes = static_cast<size_t>(target_per_sm_mb) * 1024ULL * 1024ULL;
+                const size_t denom = wg_stride * static_cast<size_t>(eff_nvl_ring) * unit_slot_bytes;
+                const int target_unroll = std::max<int>(
+                    1, static_cast<int>(ceil_div<size_t>(target_per_sm_bytes, denom)));
+                if (per_sm_explicit) {
+                    eff_unroll = target_unroll;
+                } else if (eff_unroll < target_unroll) {
+                    eff_unroll = target_unroll;
+                }
+            }
+        }
+        comm.launch.unroll = eff_unroll;
+        const size_t slot_bytes = sizeof(float4) * GIN_CTA_THREADS * static_cast<size_t>(eff_unroll) * static_cast<size_t>(std::max<int>(num_sms, 1));
         comm.buffer.buffer_bytes = (use_wg ? kRSRingWarpGroups : 1) * slot_bytes * ((comm.topo.nvl_local_ranks == 1 ? 0 : 1) * eff_nvl_ring + (num_ultra_nodes == 1 ? 0 : 2) * eff_rdma_ring);
 
         // All-ring path indexes inter GIN signals as (blockIdx.x * WG + wg) * 2,
@@ -56,13 +107,17 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         // SM after the WG range for the NVLS Multimem multi-node kernel, plus
         // num_ultra_nodes extra GIN sigs per SM for Pure RDMA Streaming OOO
         // 1-Hop Direct-Push (N-1 per-peer data sigs + 1 dedicated ACK sig).
-        const uint32_t eff_sms_u32 = static_cast<uint32_t>(std::max(1, num_sms));
+        const uint32_t eff_sms_u32 = static_cast<uint32_t>(std::max<int>(1, num_sms));
         const uint32_t base_gin_sigs = (static_cast<uint32_t>(kRSRingWarpGroups) + 1u) * 2u * eff_sms_u32;
         const uint32_t rdma_ooo_sigs =
             (comm.topo.nvl_local_ranks == 1 && num_ultra_nodes > 1 && num_ultra_nodes <= 16)
                 ? (static_cast<uint32_t>(num_ultra_nodes) * eff_sms_u32)
                 : 0u;
-        comm.transport.gin_sigs = base_gin_sigs + rdma_ooo_sigs;
+        const uint32_t rdma_dir_pipe_sigs =
+            (comm.topo.nvl_local_ranks == 1 && num_ultra_nodes > 1 && num_ultra_nodes <= 16)
+                ? (4u * eff_sms_u32)
+                : 0u;
+        comm.transport.gin_sigs = base_gin_sigs + rdma_ooo_sigs + rdma_dir_pipe_sigs;
 #ifdef PACE_ARRIVAL_DEBUG
         // Kernel-entry arrival debug reserves num_ranks extra GIN sig slots so each
         // peer can increment our local arrival counter once per kernel call.

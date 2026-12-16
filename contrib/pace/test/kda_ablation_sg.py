@@ -28,6 +28,8 @@ from pace.sg import SGComm
 
 ALL_PACE_SG_ENV_KEYS = (
     "PACE_SG_TMA_OPT",
+    "PACE_SG_TMA_2W",
+    "PACE_SG_TMA_STAGES",
     "PACE_SG_TMA_CHUNK_KB",
     "PACE_SG_TMA_PIPE_SIG",
     "PACE_SG_GIN_OPT",
@@ -36,6 +38,7 @@ ALL_PACE_SG_ENV_KEYS = (
     "PACE_SG_OOO_RECV",
     "PACE_SG_SELF_WARP",
     "PACE_SG_THREAD_RECV",
+    "PACE_SG_HYBRID_NVL",
     "PACE_SG_DIRECT_THREAD",
     "PACE_SG_RDMA_THR_STAGE",
     "PACE_SG_RDMA_LEAD_KB",
@@ -240,18 +243,19 @@ def _verify_strided_and_multitensor(
 
 
 def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List[dict]:
-    """Return list of Wave 5 candidate specs: {name, num_sms, p2p, env, auto_default?}."""
+    """Return list of Wave 6 Pure-TMA candidate specs: {name, num_sms, p2p, env, auto_default?}."""
     if topo == "nvl16":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
             {
-                "name": "w4_ooo_ref",
+                "name": "w4_tma1w_ref",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
                     "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_THREAD_RECV": "0",
+                    "PACE_SG_HYBRID_NVL": "0",
+                    "PACE_SG_TMA_2W": "0",
                     "PACE_SG_TMA_CHUNK_KB": "16",
                     "PACE_SG_SIGNAL_BATCH": "4",
                     "PACE_SG_MNNVL_ADAPTIVE_UNROLL": "1",
@@ -260,84 +264,87 @@ def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List
                     "PACE_SG_L2_HOT": "auto",
                 },
             },
-            {"name": "w5_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w6_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w5_thr_recv_u32",
+                "name": "w6_tma2w_s2",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_THREAD_RECV": "1",
-                    "PACE_SG_MNNVL_WORK_UNROLL": "32",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_TMA_STAGES": "2",
+                    "PACE_SG_SELF_WARP": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
-                },
-            },
-            {
-                "name": "w5_thr_recv_adapt",
-                "num_sms": 32,
-                "p2p": 0,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "0",
-                    "PACE_SG_THREAD_RECV": "1",
                     "PACE_SG_MNNVL_ADAPTIVE_UNROLL": "1",
-                    "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
             {
-                "name": "w5_direct_thr_512",
+                "name": "w6_tma2w_s3",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_TMA_STAGES": "3",
+                    "PACE_SG_SELF_WARP": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
+                    "PACE_SG_MNNVL_ADAPTIVE_UNROLL": "1",
                 },
             },
             {
-                "name": "w5_direct_thr_512_sb2",
+                "name": "w6_tma2w_u32_all",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_MNNVL_WORK_UNROLL": "32",
+                    "PACE_SG_SELF_WARP": "1",
+                    "PACE_SG_OOO_RECV": "1",
+                },
+            },
+            {
+                "name": "w6_tma2w_sb2",
+                "num_sms": 32,
+                "p2p": 0,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_TMA_2W": "1",
                     "PACE_SG_SIGNAL_BATCH": "2",
+                    "PACE_SG_SELF_WARP": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
+                    "PACE_SG_MNNVL_ADAPTIVE_UNROLL": "1",
                 },
             },
             {
-                "name": "w5_direct_thr_512_sb4",
+                "name": "w6_tma2w_sb4",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_TMA_2W": "1",
                     "PACE_SG_SIGNAL_BATCH": "4",
+                    "PACE_SG_SELF_WARP": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
+                    "PACE_SG_MNNVL_ADAPTIVE_UNROLL": "1",
                 },
             },
         ]
     if topo == "nvl4":
         return [
             {"name": "baseline_32sm", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "0"}},
+            {"name": "w6_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w5_direct_thr_512",
+                "name": "w6_tma2w",
                 "num_sms": 32,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_SELF_WARP": "1",
                     "PACE_SG_OOO_RECV": "1",
-                    "PACE_SG_L2_HOT": "auto",
                 },
             },
-            {"name": "w5_auto", "num_sms": 32, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
         ]
     if topo == "ib2x4":
         return [
@@ -348,56 +355,61 @@ def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "0",
                     "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
                     "PACE_SG_TMA_CHUNK_KB": "16",
                     "PACE_SG_OOO_RECV": "0",
                     "PACE_SG_RDMA_PIPE_STAGE": "0",
                     "PACE_SG_SELF_WARP": "0",
                 },
             },
-            {"name": "w5_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w6_auto", "num_sms": 16, "p2p": 0, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w5_thr_stage_64k",
+                "name": "w6_tma2w_split_transport",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "64",
-                    "PACE_SG_RDMA_LEAD_KB": "0",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_SELF_WARP": "1",
+                    "PACE_SG_OOO_RECV": "1",
+                    "PACE_SG_TMA_PIPE_SIG": "1",
                 },
             },
             {
-                "name": "w5_thr_stage_lead32",
+                "name": "w6_tma2w_u8_r8",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "64",
-                    "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_IB_UNROLL": "8",
+                    "PACE_SG_IB_RING": "8",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
             {
-                "name": "w5_thr_stage_128k",
+                "name": "w6_tma2w_u12_r8",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "128",
-                    "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_IB_UNROLL": "12",
+                    "PACE_SG_IB_RING": "8",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
             {
-                "name": "w5_direct_thr_512",
+                "name": "w6_tma2w_u16_r8",
                 "num_sms": 16,
                 "p2p": 0,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_DIRECT_THREAD": "1",
-                    "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_IB_UNROLL": "16",
+                    "PACE_SG_IB_RING": "8",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
         ]
@@ -410,71 +422,78 @@ def _build_candidates(topo: str, local_world_size: int, world_size: int) -> List
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "0",
                     "PACE_SG_DIRECT_THREAD": "0",
+                    "PACE_SG_TMA_2W": "0",
                     "PACE_SG_TMA_CHUNK_KB": "16",
                     "PACE_SG_OOO_RECV": "0",
                     "PACE_SG_RDMA_PIPE_STAGE": "0",
                     "PACE_SG_RDMA_UNSPLIT": "0",
                     "PACE_SG_RDMA_UNROLL": "16",
                     "PACE_SG_RDMA_SUBSLOT_KB": "64",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
                     "PACE_SG_SELF_WARP": "0",
                 },
             },
-            {"name": "w5_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
+            {"name": "w6_auto", "num_sms": 16, "p2p": 1, "env": {"PACE_SG_TMA_OPT": "1"}, "auto_default": True},
             {
-                "name": "w5_thr_stage_64k",
+                "name": "w6_tma2w_sub64",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "64",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "64",
                     "PACE_SG_RDMA_LEAD_KB": "0",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
             {
-                "name": "w5_thr_stage_lead32",
+                "name": "w6_tma2w_sub32",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "64",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "32",
+                    "PACE_SG_RDMA_LEAD_KB": "0",
+                    "PACE_SG_SELF_WARP": "1",
+                },
+            },
+            {
+                "name": "w6_tma2w_lead32_sub64",
+                "num_sms": 16,
+                "p2p": 1,
+                "env": {
+                    "PACE_SG_TMA_OPT": "1",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "64",
                     "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
             {
-                "name": "w5_thr_stage_lead32_128k",
+                "name": "w6_tma2w_sub128",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "128",
+                    "PACE_SG_TMA_2W": "1",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "128",
                     "PACE_SG_RDMA_LEAD_KB": "32",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
             {
-                "name": "w5_thr_stage_lead32_256k",
+                "name": "w6_tma2w_put256",
                 "num_sms": 16,
                 "p2p": 1,
                 "env": {
                     "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
+                    "PACE_SG_TMA_2W": "1",
                     "PACE_SG_RDMA_PUT_KB": "256",
+                    "PACE_SG_RDMA_SUBSLOT_KB": "0",
                     "PACE_SG_RDMA_LEAD_KB": "32",
-                },
-            },
-            {
-                "name": "w5_thr_stage_32k",
-                "num_sms": 16,
-                "p2p": 1,
-                "env": {
-                    "PACE_SG_TMA_OPT": "1",
-                    "PACE_SG_RDMA_THR_STAGE": "1",
-                    "PACE_SG_RDMA_PUT_KB": "32",
-                    "PACE_SG_RDMA_LEAD_KB": "0",
+                    "PACE_SG_SELF_WARP": "1",
                 },
             },
         ]
@@ -668,12 +687,12 @@ def main() -> None:
         print("\n" + "=" * 96)
         print(f"SUMMARY ({args.topo}) — algbw GB/s (% of Pure NCCL wire)")
         print("=" * 96)
-        hdr = f"{'Candidate':<22}"
+        hdr = f"{'Candidate':<26}"
         for mb in args.sizes:
             hdr += f" | {mb:3d}M s0g1          | {mb:3d}M strH s1g0    "
         print(hdr)
         print("-" * len(hdr))
-        row_nccl = f"{'Pure NCCL (wire)':<22}"
+        row_nccl = f"{'Pure NCCL (wire)':<26}"
         for mb in args.sizes:
             row_nccl += (
                 f" | {bench_data[mb]['nccl_s0g1_gbps']:6.1f} (100.0%)   "
@@ -682,7 +701,7 @@ def main() -> None:
         print(row_nccl)
         for spec in candidates:
             name = spec["name"]
-            line = f"{name:<22}"
+            line = f"{name:<26}"
             for mb in args.sizes:
                 r = results["candidates"][name][f"{mb}MiB"]
                 line += (

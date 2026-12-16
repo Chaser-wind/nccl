@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 4 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 5 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -29,6 +29,8 @@ MANAGED_ENV_VARS = (
     "PACE_RS_TMA_OPT",
     "PACE_RS_MM_OPT",
     "PACE_RS_MM_SUB_KB",
+    "PACE_RS_MM_RING",
+    "PACE_RS_MM_L2_HOT",
     "PACE_RS_MM_SMS",
     "PACE_RS_MM_PER_SHARD",
     "PACE_RS_MM_SHARD_GROUP",
@@ -38,10 +40,18 @@ MANAGED_ENV_VARS = (
     "PACE_RS_NVL4_MM_THRESH_MB",
     "PACE_RS_PEER_PULL",
     "PACE_RS_PEER_PULL_SUB_KB",
+    "PACE_RS_NLR4_THREAD_RING",
+    "PACE_RS_NLR4_BIDIR",
+    "PACE_RS_NLR4_SUB_KB",
     "PACE_RS_RDMA_OPT",
     "PACE_RS_RDMA_DIRECT_MAX_MB",
     "PACE_RS_RDMA_SUB_KB",
     "PACE_RS_RDMA_OOO",
+    "PACE_RS_RDMA_DIRECT_OOO",
+    "PACE_RS_RDMA_DIRECT_THR",
+    "PACE_RS_RDMA_DIRECT_THREADS",
+    "PACE_RS_RDMA_RING_THR",
+    "PACE_RS_RDMA_RING_LEAD64",
     "PACE_RS_RDMA_COMP_WARPS",
     "PACE_RS_GIN_OPT",
     "PACE_RS_GIN_SPLIT_CTX",
@@ -80,79 +90,69 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "Baseline (Ring-TMA W1 512K evict_first, PP=0, RW=0)",
+                "W4_ring_tma_ref",
                 {
                     "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_DIRECT_NLR4": "0",
-                    "PACE_RS_PEER_PULL": "0",
-                    "PACE_RS_TMA_OPT": "0",
-                    "PACE_RS_RING_WIN": "0",
-                },
-            ),
-            (
-                "W3-1F Ref (Ring-TMA L2-hot 4W RW=0 PP=0)",
-                {
-                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "0",
                     "PACE_RS_PEER_PULL": "0",
                     "PACE_RS_TMA_OPT": "1",
                     "PACE_RS_RING_WIN": "0",
                 },
             ),
             (
-                "W4-2A Default (Hybrid NVLS<=16M + 1-Hop Peer-Pull>16M auto)",
+                "W5_auto",
                 {},
             ),
             (
-                "W4-2B 1-Hop Peer-Pull pure auto (MM=0)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_PEER_PULL": "1"},
-            ),
-            (
-                "W4-2C 1-Hop Peer-Pull sub=64K (MM=0)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_PEER_PULL": "1", "PACE_RS_PEER_PULL_SUB_KB": "64"},
-            ),
-            (
-                "W4-2D 1-Hop Peer-Pull sub=128K (MM=0)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_PEER_PULL": "1", "PACE_RS_PEER_PULL_SUB_KB": "128"},
-            ),
-            (
-                "W4-2E 1-Hop Peer-Pull sub=256K (MM=0)",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_PEER_PULL": "1", "PACE_RS_PEER_PULL_SUB_KB": "256"},
-            ),
-            (
-                "W4-2F Hybrid NVLS<=16M + Peer-Pull sub=128K",
+                "W5_thr_ring_unidir_64k",
                 {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_NVL4_MM_THRESH_MB": "16",
-                    "PACE_RS_PEER_PULL": "1",
-                    "PACE_RS_PEER_PULL_SUB_KB": "128",
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "1",
+                    "PACE_RS_NLR4_BIDIR": "0",
+                    "PACE_RS_NLR4_SUB_KB": "64",
                 },
             ),
             (
-                "W4-2G Hybrid NVLS<=16M + Peer-Pull sub=256K",
+                "W5_thr_ring_unidir_128k",
                 {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_NVL4_MM_THRESH_MB": "16",
-                    "PACE_RS_PEER_PULL": "1",
-                    "PACE_RS_PEER_PULL_SUB_KB": "256",
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "1",
+                    "PACE_RS_NLR4_BIDIR": "0",
+                    "PACE_RS_NLR4_SUB_KB": "128",
                 },
             ),
             (
-                "W4-2H NVLS Opt4 Per-Shard G=1 (MM=1)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "4", "PACE_RS_MM_PER_SHARD": "1"},
+                "W5_thr_ring_bidir_64k",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "1",
+                    "PACE_RS_NLR4_BIDIR": "1",
+                    "PACE_RS_NLR4_SUB_KB": "64",
+                },
             ),
             (
-                "W4-2I ThreadCopy Ring 256K 4WG",
-                {"PACE_RS_MULTIMEM": "0", "PACE_KERNEL_BACKEND": "thread", "PACE_RS_TMA_OPT": "1"},
+                "W5_thr_ring_bidir_128k",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "1",
+                    "PACE_RS_NLR4_BIDIR": "1",
+                    "PACE_RS_NLR4_SUB_KB": "128",
+                },
+            ),
+            (
+                "W5_thr_ring_bidir_256k",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_THREAD_RING": "1",
+                    "PACE_RS_NLR4_BIDIR": "1",
+                    "PACE_RS_NLR4_SUB_KB": "256",
+                },
             ),
         ]
     if topo == "nvl16":
         return 32, [
             (
-                "Baseline (NVLS 256P+256C u8 64K)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "0"},
-            ),
-            (
-                "W3-2D Ref (NVLS Opt4 Bulk per_shard=0 sub=112K)",
+                "W3-2D_32p_tma_ref",
                 {
                     "PACE_RS_MULTIMEM": "1",
                     "PACE_RS_MM_OPT": "4",
@@ -161,78 +161,66 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 },
             ),
             (
-                "W4-1A Default (NVLS Opt4 Per-Shard G=1 auto 64K<=96M / 112K>96M)",
+                "W5_auto",
                 {},
             ),
             (
-                "W4-1B NVLS Opt4 Per-Shard G=1 sub=64K",
+                "W5_mm5_256p384c_112k",
                 {
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
-                    "PACE_RS_MM_SUB_KB": "64",
-                },
-            ),
-            (
-                "W4-1C NVLS Opt4 Per-Shard G=1 sub=96K",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
-                    "PACE_RS_MM_SUB_KB": "96",
-                },
-            ),
-            (
-                "W4-1D NVLS Opt4 Per-Shard G=1 sub=112K",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
+                    "PACE_RS_MM_OPT": "5",
                     "PACE_RS_MM_SUB_KB": "112",
                 },
             ),
             (
-                "W4-1E NVLS Opt4 Per-Shard G=1 sub=128K",
+                "W5_mm5_256p384c_128k",
                 {
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
+                    "PACE_RS_MM_OPT": "5",
                     "PACE_RS_MM_SUB_KB": "128",
                 },
             ),
             (
-                "W4-1F NVLS Opt4 Per-Shard G=2 sub=112K",
+                "W5_mm5_256p384c_96k",
                 {
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
-                    "PACE_RS_MM_SHARD_GROUP": "2",
-                    "PACE_RS_MM_SUB_KB": "112",
-                },
-            ),
-            (
-                "W4-1G NVLS Opt4 Per-Shard G=2 sub=96K",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
-                    "PACE_RS_MM_SHARD_GROUP": "2",
+                    "PACE_RS_MM_OPT": "5",
                     "PACE_RS_MM_SUB_KB": "96",
                 },
             ),
             (
-                "W4-1H NVLS Opt4 Per-Shard G=1 24SM sub=128K",
+                "W5_mm5_256p384c_r3_80k",
                 {
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "4",
-                    "PACE_RS_MM_PER_SHARD": "1",
-                    "PACE_RS_MM_SMS": "24",
-                    "PACE_RS_MM_SUB_KB": "128",
+                    "PACE_RS_MM_OPT": "5",
+                    "PACE_RS_MM_RING": "3",
+                    "PACE_RS_MM_SUB_KB": "80",
                 },
             ),
             (
-                "W4-1I NVLS Opt4 Bulk per_shard=0 auto (64K<=96M / 112K>96M)",
-                {"PACE_RS_MULTIMEM": "1", "PACE_RS_MM_OPT": "4", "PACE_RS_MM_PER_SHARD": "0"},
+                "W5_mm5_256p384c_cs",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "5",
+                    "PACE_RS_MM_SUB_KB": "128",
+                    "PACE_RS_MM_L2_HOT": "0",
+                },
+            ),
+            (
+                "W5_mm6_256p512c_112k",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "6",
+                    "PACE_RS_MM_SUB_KB": "112",
+                },
+            ),
+            (
+                "W5_mm7_384p384c_112k",
+                {
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "7",
+                    "PACE_RS_MM_SUB_KB": "112",
+                },
             ),
         ]
     if topo == "ib2x4":
@@ -242,114 +230,92 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "0", "PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "W4-3A Default (W3-3E Locked: 128P+256C 64K<=32M / 128K 32..128M + Ring>128M)",
+                "W5_auto (W3-3E Locked + split_ctx=1 mm_rdma_fin fixed)",
                 {},
             ),
             (
-                "W4-3B Hybrid 128P+256C sub=64K + Ring + THREAD GIN",
-                {"PACE_RS_MM_OPT": "1", "PACE_RS_MM_SUB_KB": "64", "PACE_RS_GIN_OPT": "2"},
+                "W5_ib_mm1_split1",
+                {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
             ),
             (
-                "W4-3C Hybrid 128P+256C sub=128K + Ring + THREAD GIN",
-                {"PACE_RS_MM_OPT": "1", "PACE_RS_MM_SUB_KB": "128", "PACE_RS_GIN_OPT": "2"},
-            ),
-            (
-                "W4-3D Hybrid NVLS Opt4 (32P-TMA+384C) adaptive + Ring + THREAD GIN",
-                {"PACE_RS_MM_OPT": "4", "PACE_RS_GIN_OPT": "2"},
-            ),
-            (
-                "W4-3E Hybrid 128P+256C adaptive + Ring + split_ctx=0",
+                "W5_ib_mm1_split0",
                 {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "0"},
             ),
             (
-                "W4-3F Ring-TMA-only Opt1 + THREAD GIN",
+                "W5_ib_mm5_split1",
+                {"PACE_RS_MM_OPT": "5", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
+            ),
+            (
+                "W5_ib_ring_only",
                 {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1", "PACE_RS_GIN_OPT": "2"},
             ),
         ]
     if topo == "rdma2x4":
         return 16, [
             (
-                "Baseline (16SM x 2WG 2W GPU GIN Ring-TMA)",
-                {
-                    "PACE_RS_RDMA_OPT": "0",
-                    "PACE_RS_TMA_OPT": "0",
-                    "PACE_RS_GIN_OPT": "0",
-                    "PACE_RS_GIN_SPLIT_CTX": "0",
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                },
-            ),
-            (
-                "W3-4B Ref (Legacy Direct-Push 8W ooo=0 split=0 + Ring 512K)",
+                "W3-4B_ref",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_DIRECT_THR": "0",
                     "PACE_RS_RDMA_OPT": "2",
-                    "PACE_RS_RDMA_OOO": "0",
+                    "PACE_RS_RDMA_DIRECT_OOO": "0",
                     "PACE_RS_GIN_OPT": "2",
                     "PACE_RS_GIN_SPLIT_CTX": "0",
                     "PACE_RS_RDMA_SUB_KB": "512",
                 },
             ),
             (
-                "W4-4A Default (OOO Direct-Push<=32M 8W + Split-Ctx Ring 128K<=96M / 512K>96M)",
+                "W5_auto",
                 {},
             ),
             (
-                "W4-4B OOO Direct-Push<=32M 8W + Split-Ctx Ring 8W comp (adaptive)",
+                "W5_dir_thr_256",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_OOO": "1",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "8",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_THREADS": "256",
+                    "PACE_RS_RDMA_DIRECT_OOO": "0",
                 },
             ),
             (
-                "W4-4C OOO Direct-Push<=32M 4W + Split-Ctx Ring 4W comp (adaptive)",
+                "W5_dir_thr_512",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_OOO": "1",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "4",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_THREADS": "512",
+                    "PACE_RS_RDMA_DIRECT_OOO": "0",
                 },
             ),
             (
-                "W4-4D OOO Direct-Push<=32M 8W split_ctx=0 + Ring adaptive",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_OOO": "1",
-                    "PACE_RS_GIN_SPLIT_CTX": "0",
-                },
-            ),
-            (
-                "W4-4E Ring-TMA-only Split-Ctx 4W adaptive (128K<=96M / 512K>96M)",
+                "W5_ring_thr_128k",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "4",
-                },
-            ),
-            (
-                "W4-4F Ring-TMA-only Split-Ctx 8W adaptive (128K<=96M / 512K>96M)",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "8",
-                },
-            ),
-            (
-                "W4-4G Ring-TMA-only Split-Ctx 8W sub=128K",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "8",
+                    "PACE_RS_RDMA_RING_THR": "1",
                     "PACE_RS_RDMA_SUB_KB": "128",
                 },
             ),
             (
-                "W4-4H Ring-TMA-only Split-Ctx 8W sub=512K",
+                "W5_ring_thr_256k",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_GIN_SPLIT_CTX": "1",
-                    "PACE_RS_RDMA_COMP_WARPS": "8",
+                    "PACE_RS_RDMA_RING_THR": "1",
+                    "PACE_RS_RDMA_SUB_KB": "256",
+                },
+            ),
+            (
+                "W5_ring_thr_512k",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
+                    "PACE_RS_RDMA_RING_THR": "1",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                },
+            ),
+            (
+                "W5_ring_thr_lead64",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
+                    "PACE_RS_RDMA_RING_THR": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
                     "PACE_RS_RDMA_SUB_KB": "512",
                 },
             ),
@@ -551,22 +517,27 @@ def main() -> None:
             del comm
             torch.cuda.synchronize()
             dist.barrier()
-            with pace_env({"PACE_RS_MULTIMEM": "1"} if want_mm_comm else {}):
+            comm_env: Dict[str, str] = {}
+            if want_mm_comm:
+                comm_env["PACE_RS_MULTIMEM"] = "1"
+            if want_split_key != "auto":
+                comm_env["PACE_RS_GIN_SPLIT_CTX"] = want_split_key
+            with pace_env(comm_env):
                 comm = build_comm(topo, group, local_world_size, world_size, num_sms)
             comm_is_mm = want_mm_comm
             comm_split_key = want_split_key
 
         with pace_env(env_cfg):
             check_all = (
-                ("Default" in label)
-                or ("W4-1D" in label)
-                or ("W4-1F" in label)
-                or ("W4-2B" in label)
-                or ("W4-2D" in label)
-                or ("W4-2H" in label)
-                or ("W4-3D" in label)
-                or ("W4-4B" in label)
-                or ("W4-4F" in label)
+                ("W5_auto" in label)
+                or ("W5_mm5_256p384c_r3_80k" in label)
+                or ("W5_mm6_" in label)
+                or ("W5_mm7_" in label)
+                or ("W5_thr_ring_unidir_64k" in label)
+                or ("W5_thr_ring_bidir_128k" in label)
+                or ("W5_dir_thr_256" in label)
+                or ("W5_ring_thr_256k" in label)
+                or ("W5_ring_thr_lead64" in label)
             )
             verify_fsdp2_and_bf16(
                 comm, group, rank, world_size, label, check_all_dtypes=check_all
@@ -585,7 +556,7 @@ def main() -> None:
             dist.barrier()
 
     if rank == 0:
-        print(f"\n=== Track B Wave 4 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 5 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(

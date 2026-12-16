@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 8 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 9 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -58,8 +58,11 @@ MANAGED_ENV_VARS = (
     "PACE_RS_RDMA_DIRECT_THR",
     "PACE_RS_RDMA_DIRECT_THREADS",
     "PACE_RS_RDMA_DIRECT_PIPE",
+    "PACE_RS_RDMA_DIRECT_PW",
     "PACE_RS_RDMA_DIRECT_SUB_KB",
     "PACE_RS_RDMA_RING_THR",
+    "PACE_RS_RDMA_RING_DIRECT_THR",
+    "PACE_RS_RDMA_RING_PW",
     "PACE_RS_RDMA_RING_LEAD64",
     "PACE_RS_RDMA_COMP_WARPS",
     "PACE_RS_GIN_OPT",
@@ -85,7 +88,7 @@ def pace_env(overrides: Dict[str, str]):
         for k in MANAGED_ENV_VARS:
             os.environ.pop(k, None)
         for k, v in overrides.items():
-            if v is not None:
+            if v is not None and not k.startswith("_"):
                 os.environ[k] = str(v)
         yield
     finally:
@@ -96,25 +99,26 @@ def pace_env(overrides: Dict[str, str]):
                 os.environ[k] = v
 
 
-def get_comm_key(topo: str, env_cfg: Dict[str, str]) -> Tuple[str, str, str, str]:
+def get_comm_key(topo: str, env_cfg: Dict[str, str], default_sms: int) -> Tuple[str, str, str, str, int]:
     mm_env = str(env_cfg.get("PACE_RS_MULTIMEM", "auto")).lower()
     nlr4_auto = str(env_cfg.get("PACE_RS_NLR4_MM_AUTO", "auto")).lower()
     mm_per_sm_mb = str(env_cfg.get("PACE_RS_MM_PER_SM_MB", "auto")).lower()
     split_ctx = str(env_cfg.get("PACE_RS_GIN_SPLIT_CTX", "auto")).lower()
+    eff_sms = int(env_cfg.get("_NUM_SMS", default_sms))
     if topo != "nvl4":
         nlr4_auto = "auto"
-    return (mm_env, nlr4_auto, mm_per_sm_mb, split_ctx)
+    return (mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, eff_sms)
 
 
 def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "W8_auto",
+                "W9_auto",
                 {},
             ),
             (
-                "W8_sring_256k_spc2_pw1",
+                "W9_sring_256k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
@@ -125,7 +129,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 },
             ),
             (
-                "W8_sring_512k_spc1_pw1",
+                "W9_sring_512k_spc1_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
@@ -133,61 +137,29 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
                     "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_512k_spc2_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_256k_bidir_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_128k_spc2_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_256k_pw0",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "0",
                 },
             ),
         ]
     if topo == "nvl16":
         return 32, [
             (
-                "W8_auto",
+                "W9_auto",
                 {},
             ),
             (
-                "W8_nvls_128m_minpoll",
+                "W9_nvls_minpoll0",
+                {
+                    "PACE_RS_SIMPLE_RING": "0",
+                    "PACE_RS_MM_PER_SM_MB": "4",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "0",
+                },
+            ),
+            (
+                "W9_nvls_minpoll1",
                 {
                     "PACE_RS_SIMPLE_RING": "0",
                     "PACE_RS_MM_PER_SM_MB": "4",
@@ -199,57 +171,35 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 },
             ),
             (
-                "W8_sring_128k_spc2_pw1",
+                "W9_sring_256k_spc2_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W9_sring_128k_spc4_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "4",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W9_sring_128k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_256k_spc2_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_512k_spc1_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_256k_bidir_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
-                },
-            ),
-            (
-                "W8_sring_256k_640t_pw1",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "640",
                     "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
@@ -261,19 +211,15 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "0", "PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "W6_auto (split0 locked)",
+                "W9_auto (split0 locked)",
                 {},
             ),
             (
-                "W6_ib_mm1_split0",
+                "W9_ib_mm1_split0",
                 {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "0"},
             ),
             (
-                "W6_ib_mm1_split1",
-                {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
-            ),
-            (
-                "W6_ib_ring_only",
+                "W9_ib_ring_only",
                 {
                     "PACE_RS_MULTIMEM": "0",
                     "PACE_RS_TMA_OPT": "1",
@@ -291,8 +237,12 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_DIRECT_THR": "1",
                     "PACE_RS_RDMA_DIRECT_THREADS": "512",
                     "PACE_RS_RDMA_DIRECT_PIPE": "0",
+                    "PACE_RS_RDMA_DIRECT_PW": "0",
                     "PACE_RS_RDMA_DIRECT_SUB_KB": "0",
                     "PACE_RS_RDMA_DIRECT_OOO": "0",
+                    "PACE_RS_RDMA_RING_THR": "0",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "0",
+                    "PACE_RS_RDMA_RING_PW": "0",
                     "PACE_RS_RDMA_LEAD_KB": "0",
                     "PACE_RS_RDMA_OPT": "1",
                     "PACE_RS_GIN_OPT": "2",
@@ -300,46 +250,79 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 },
             ),
             (
-                "W6_auto",
+                "W9_auto",
                 {},
             ),
             (
-                "W6_dir_pipe_local_overlap",
+                "W9_dir_pw_sub64",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_DIRECT_THREADS": "512",
-                    "PACE_RS_RDMA_DIRECT_PIPE": "1",
-                    "PACE_RS_RDMA_DIRECT_SUB_KB": "0",
-                    "PACE_RS_RDMA_DIRECT_OOO": "0",
-                    "PACE_RS_RDMA_LEAD_KB": "0",
-                },
-            ),
-            (
-                "W6_dir_sub64",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_DIRECT_THREADS": "512",
-                    "PACE_RS_RDMA_DIRECT_PIPE": "1",
+                    "PACE_RS_RDMA_DIRECT_PW": "1",
                     "PACE_RS_RDMA_DIRECT_SUB_KB": "64",
-                    "PACE_RS_RDMA_DIRECT_OOO": "0",
-                    "PACE_RS_RDMA_LEAD_KB": "0",
                 },
             ),
             (
-                "W6_ring_lead64",
+                "W9_dir_pw_sub32",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_PW": "1",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "32",
+                },
+            ),
+            (
+                "W9_dir_pw_sub48",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_PW": "1",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "48",
+                },
+            ),
+            (
+                "W9_dir_max64m",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "64",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_PW": "1",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "128",
+                },
+            ),
+            (
+                "W9_ring_dt_128k",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_LEAD_KB": "64",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_SUB_KB": "128",
+                },
+            ),
+            (
+                "W9_ring_dt_256k",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_SUB_KB": "256",
+                },
+            ),
+            (
+                "W9_ring_dt_512k",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_SUB_KB": "512",
                 },
             ),
             (
-                "W6_ring_sub256",
+                "W9_ring_dt_8sm_256k",
                 {
+                    "_NUM_SMS": "8",
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_LEAD_KB": "64",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_SUB_KB": "256",
                 },
             ),
@@ -512,7 +495,7 @@ def main() -> None:
     num_sms, candidates = get_topo_config(topo)
     with pace_env({}):
         comm = build_comm(topo, group, local_world_size, world_size, num_sms)
-    comm_key = get_comm_key(topo, {})
+    comm_key = get_comm_key(topo, {}, num_sms)
     align = comm.out_numel_alignment()
 
     # Pre-allocate benchmark buffers per size (BF16)
@@ -533,14 +516,15 @@ def main() -> None:
 
     # 2. Correctness + Benchmark all PACE A/B candidates
     results: List[Tuple[str, Dict[int, float]]] = []
+    fsdp2_nvl16_bench: Dict[str, Dict[int, float]] = {}
     for label, env_cfg in candidates:
-        want_comm_key = get_comm_key(topo, env_cfg)
+        want_comm_key = get_comm_key(topo, env_cfg, num_sms)
         if want_comm_key != comm_key:
             del comm
             torch.cuda.synchronize()
             dist.barrier()
             comm_env: Dict[str, str] = {}
-            mm_env, nlr4_auto, mm_per_sm_mb, split_ctx = want_comm_key
+            mm_env, nlr4_auto, mm_per_sm_mb, split_ctx, eff_sms = want_comm_key
             if mm_env != "auto":
                 comm_env["PACE_RS_MULTIMEM"] = mm_env
             if nlr4_auto != "auto":
@@ -550,22 +534,19 @@ def main() -> None:
             if split_ctx != "auto":
                 comm_env["PACE_RS_GIN_SPLIT_CTX"] = split_ctx
             with pace_env(comm_env):
-                comm = build_comm(topo, group, local_world_size, world_size, num_sms)
+                comm = build_comm(topo, group, local_world_size, world_size, eff_sms)
             comm_key = want_comm_key
 
         with pace_env(env_cfg):
             check_all = (
-                ("W8_auto" in label)
-                or ("W6_auto" in label)
-                or ("W8_nvls_128m_minpoll" in label)
-                or ("W8_sring_256k_spc2_pw1" in label)
-                or ("W8_sring_512k_spc2_pw1" in label)
-                or ("W8_sring_512k_spc1_pw1" in label)
-                or ("W8_sring_256k_bidir_pw1" in label)
-                or ("W8_sring_256k_640t_pw1" in label)
-                or ("W8_sring_256k_pw0" in label)
-                or ("W6_dir_sub64" in label)
-                or ("W6_ring_lead64" in label)
+                ("W9_auto" in label)
+                or ("W9_nvls_minpoll0" in label)
+                or ("W9_sring_128k_spc4_pw1" in label)
+                or ("W9_dir_pw_sub64" in label)
+                or ("W9_dir_pw_sub32" in label)
+                or ("W9_dir_max64m" in label)
+                or ("W9_ring_dt_128k" in label)
+                or ("W9_ring_dt_256k" in label)
             )
             verify_fsdp2_and_bf16(
                 comm, group, rank, world_size, label, check_all_dtypes=check_all
@@ -580,11 +561,45 @@ def main() -> None:
                 )
                 algbw_map[mib] = actual_bytes / (ms * 1e6)
             results.append((label, algbw_map))
+
+            if topo == "nvl16" and label in ("W9_auto", "W9_nvls_minpoll0"):
+                fsdp_map: Dict[int, float] = {}
+                for mib in SIZES_MIB:
+                    x, _, actual_bytes = bench_bufs[mib]
+                    y_f32 = torch.empty(x.size(1), dtype=torch.float32, device="cuda")
+                    ms = bench_fn(
+                        lambda: comm.reduce_scatter(
+                            x,
+                            red_op=dist.ReduceOp.AVG,
+                            extra_mul=1.0,
+                            extra_post_mul=1.0,
+                            out_dtype=torch.float32,
+                            out=y_f32,
+                        )
+                    )
+                    fsdp_map[mib] = actual_bytes / (ms * 1e6)
+                fsdp2_nvl16_bench[label] = fsdp_map
+
             torch.cuda.synchronize()
             dist.barrier()
 
+    fsdp2_nccl_algbw: Dict[int, float] = {}
+    if topo == "nvl16":
+        for mib in SIZES_MIB:
+            x, _, actual_bytes = bench_bufs[mib]
+            y_f32 = torch.empty(x.size(1), dtype=torch.float32, device="cuda")
+            inv_w = 1.0 / float(world_size)
+
+            def _pytorch_fsdp2():
+                xf = x.float().view(-1)
+                dist.reduce_scatter_tensor(y_f32, xf, op=dist.ReduceOp.SUM, group=group)
+                y_f32.mul_(inv_w)
+
+            ms = bench_fn(_pytorch_fsdp2)
+            fsdp2_nccl_algbw[mib] = actual_bytes / (ms * 1e6)
+
     if rank == 0:
-        print(f"\n=== Track B Wave 8 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 9 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(
@@ -599,6 +614,22 @@ def main() -> None:
                 f"| {label} | {m[16]:.1f} | {p16:.1f}% | "
                 f"{m[64]:.1f} | {p64:.1f}% | {m[256]:.1f} | {p256:.1f}% |"
             )
+        if topo == "nvl16" and fsdp2_nvl16_bench:
+            print("\n=== nvl16 FSDP2 RS (bf16->fp32 AVG) ===")
+            print("| Candidate | 16 MiB (GB/s) | vs FSDP2 | 64 MiB (GB/s) | vs FSDP2 | 256 MiB (GB/s) | vs FSDP2 |")
+            print("|---|---:|---:|---:|---:|---:|---:|")
+            print(
+                f"| PyTorch FSDP2 | {fsdp2_nccl_algbw[16]:.1f} | 1.00x | "
+                f"{fsdp2_nccl_algbw[64]:.1f} | 1.00x | {fsdp2_nccl_algbw[256]:.1f} | 1.00x |"
+            )
+            for label, fm in fsdp2_nvl16_bench.items():
+                r16 = fm[16] / fsdp2_nccl_algbw[16]
+                r64 = fm[64] / fsdp2_nccl_algbw[64]
+                r256 = fm[256] / fsdp2_nccl_algbw[256]
+                print(
+                    f"| {label} | {fm[16]:.1f} | {r16:.2f}x | "
+                    f"{fm[64]:.1f} | {r64:.2f}x | {fm[256]:.1f} | {r256:.2f}x |"
+                )
         print("All BF16 SUM + FSDP2 bf16->fp32 AVG/post_scale + 4-dtype checks PASSED.\n")
 
     del comm

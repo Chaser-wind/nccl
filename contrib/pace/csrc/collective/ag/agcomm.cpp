@@ -189,6 +189,24 @@ AGComm::~AGComm() {
     // across this clear. Clears the whole global cache (other comms re-capture
     // on next use) — dtors are rare, so the over-eviction is acceptable.
     clear_ag_zero_sm_graph_cache();
+    if (comm.transport.active
+        && comm.topo.num_ranks == comm.topo.nvl_local_ranks
+        && comm.topo.nvl_local_ranks >= 2
+        && comm.launch.num_sms > 0
+        && comm.buffer.data_buffer != nullptr
+        && comm.buffer.signal_buffer != nullptr) {
+        comm.SerializeCrossStream(comm.launch.kstream);
+        if (drain_ag_sring_if_dirty(
+                comm.buffer.data_buffer,
+                comm.buffer.signal_buffer,
+                comm.topo.rank,
+                comm.topo.nvl_local_ranks,
+                comm.launch.num_sms,
+                comm.topo.cuda_device_id,
+                comm.launch.kstream)) {
+            (void)cudaStreamSynchronize(comm.launch.kstream);
+        }
+    }
     clear_ag_sring_dirty(comm.buffer.signal_buffer);
 }
 

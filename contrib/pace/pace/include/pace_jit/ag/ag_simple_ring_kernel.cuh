@@ -27,7 +27,13 @@
 #define PACE_AG_SRING_UNROLL 4
 #endif
 #ifndef PACE_AG_SRING_NO_EXIT_WAIT
-#define PACE_AG_SRING_NO_EXIT_WAIT 1
+#define PACE_AG_SRING_NO_EXIT_WAIT 0
+#endif
+#ifndef PACE_AG_SRING_DEFER_SELF
+#define PACE_AG_SRING_DEFER_SELF 1
+#endif
+#ifndef PACE_AG_SRING_SLOTS
+#define PACE_AG_SRING_SLOTS 0
 #endif
 
 namespace pace_jit::ag {
@@ -41,8 +47,20 @@ constexpr int kAgSimpleRingTotalThreads =
     kAgSimpleRingWorkers + (kAgSimpleRingPostWarp ? 32 : 0);
 constexpr int kAgSimpleRingImap = PACE_AG_SRING_IMAP;
 constexpr int kAgSimpleRingOutStore = PACE_AG_SRING_OUT_STORE;
-constexpr int kAgSimpleRingUnroll = (PACE_AG_SRING_UNROLL == 2) ? 2 : 4;
+constexpr int kAgSimpleRingUnroll =
+    (PACE_AG_SRING_UNROLL == 8) ? 8 : ((PACE_AG_SRING_UNROLL == 2) ? 2 : 4);
 constexpr bool kAgSimpleRingNoExitWait = (PACE_AG_SRING_NO_EXIT_WAIT != 0);
+constexpr bool kAgSimpleRingDeferSelf = (PACE_AG_SRING_DEFER_SELF != 0);
+constexpr int kAgSimpleRingReqSlots = PACE_AG_SRING_SLOTS;
+
+template <int kSlots>
+__device__ __forceinline__ size_t ag_sr_slot_idx(uint64_t step) {
+    if constexpr ((kSlots & (kSlots - 1)) == 0) {
+        return static_cast<size_t>(step & static_cast<uint64_t>(kSlots - 1));
+    } else {
+        return static_cast<size_t>(step % static_cast<uint64_t>(kSlots));
+    }
+}
 
 struct alignas(32) ag_sr_u32x8 {
     uint32_t d0, d1, d2, d3, d4, d5, d6, d7;
@@ -104,11 +122,14 @@ __device__ __forceinline__ uint8_t ag_sr_ld_u8_byte(const uint8_t* p) {
 }
 
 __device__ __forceinline__ void ag_sr_st_out_u4(uint4* p, const uint4& v) {
-    if constexpr (kAgSimpleRingOutStore != 0) {
-        asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
+    if constexpr (kAgSimpleRingOutStore == 0) {
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    } else if constexpr (kAgSimpleRingOutStore == 2) {
+        asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
                      :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
     } else {
-        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+        asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
                      :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
     }
 }
@@ -190,15 +211,21 @@ __device__ __forceinline__ ag_sr_u32x8 ag_sr_load_comm_u8(const ag_sr_u32x8* bas
 }
 
 __device__ __forceinline__ void ag_sr_st_out_u8(ag_sr_u32x8* p, const ag_sr_u32x8& v) {
-    if constexpr (kAgSimpleRingOutStore != 0) {
+    if constexpr (kAgSimpleRingOutStore == 0) {
         asm volatile(
-            "st.global.L1::no_allocate.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+            "st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+            :: "l"(p),
+               "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
+               "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
+    } else if constexpr (kAgSimpleRingOutStore == 2) {
+        asm volatile(
+            "st.global.wt.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
             :: "l"(p),
                "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
                "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
     } else {
         asm volatile(
-            "st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+            "st.global.L1::no_allocate.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
             :: "l"(p),
                "r"(v.d0), "r"(v.d1), "r"(v.d2), "r"(v.d3),
                "r"(v.d4), "r"(v.d5), "r"(v.d6), "r"(v.d7));
@@ -535,8 +562,12 @@ void pace_ag_simple_ring_kernel(
                   "kAgSimpleRingImap must be kAgImapNone or kAgImapFp32ToBf16");
 
     using Layout = SmBufferLayout<true, kNumLocalRanks, kNvlRing, kRdmaRing, kSlotBytes>;
-    constexpr int kSlots =
+    constexpr int kAutoSlots =
         (Layout::kNvlRecvBytes >= 8ull * kAgSimpleRingSliceBytes) ? 8 : 4;
+    constexpr int kSlots =
+        (kAgSimpleRingReqSlots >= 4) ? kAgSimpleRingReqSlots : kAutoSlots;
+    static_assert(kSlots >= 4 && kSlots <= 16,
+                  "Simple-Ring FIFO kSlots must be in [4, 16]");
     static_assert(static_cast<size_t>(kSlots) * kAgSimpleRingSliceBytes <= Layout::kNvlRecvBytes,
                   "Simple-Ring FIFO (kSlots * slice_bytes) exceeds per-SM nvl_recv buffer");
     static_assert(kAgSimpleRingSpc >= 1 && kAgSimpleRingSpc <= (kSlots / 2),
@@ -580,12 +611,11 @@ void pace_ag_simple_ring_kernel(
         prev_gin_base + static_cast<size_t>(reinterpret_cast<uint8_t*>(my_tail) - buf.gin_base));
 
     constexpr uint64_t kLayoutTag =
-        (static_cast<uint64_t>(kAgSimpleRingSliceBytes) << 4u) | static_cast<uint64_t>(kSlots);
+        (static_cast<uint64_t>(kAgSimpleRingSliceBytes) << 8u) | static_cast<uint64_t>(kSlots);
     const uint64_t base_step = ld_acquire_sys_global(my_step_ptr);
     uint64_t tx_step = base_step;
     uint64_t rx_step = base_step;
 
-    constexpr uint64_t kSlotMask = static_cast<uint64_t>(kSlots - 1);
     constexpr uint64_t kChunkBytes =
         static_cast<uint64_t>(kAgSimpleRingSliceBytes) * static_cast<uint64_t>(kAgSimpleRingSpc);
 
@@ -682,8 +712,11 @@ void pace_ag_simple_ring_kernel(
 
             const uint64_t in_slice_off =
                 (kAgSimpleRingImap == kAgImapFp32ToBf16) ? (slice_off << 1) : slice_off;
-            uint8_t* dst_slot = next_fifo + static_cast<size_t>(tx_step & kSlotMask) * kAgSimpleRingSliceBytes;
-            if (in_place) {
+            uint8_t* dst_slot = next_fifo + ag_sr_slot_idx<kSlots>(tx_step) * kAgSimpleRingSliceBytes;
+            if constexpr (kAgSimpleRingDeferSelf) {
+                ag_sr_copy_1dst<kAgSimpleRingWorkers, true, true, kAgSimpleRingImap>(
+                    in_base + in_slice_off, dst_slot, slice_len, tid);
+            } else if (in_place) {
                 ag_sr_copy_1dst<kAgSimpleRingWorkers, true, true, kAgSimpleRingImap>(
                     in_base + in_slice_off, dst_slot, slice_len, tid);
             } else {
@@ -726,8 +759,8 @@ void pace_ag_simple_ring_kernel(
                     ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                 }
 
-                const uint8_t* src_slot = my_fifo + static_cast<size_t>(rx_step & kSlotMask) * kAgSimpleRingSliceBytes;
-                uint8_t* dst_slot = next_fifo + static_cast<size_t>(tx_step & kSlotMask) * kAgSimpleRingSliceBytes;
+                const uint8_t* src_slot = my_fifo + ag_sr_slot_idx<kSlots>(rx_step) * kAgSimpleRingSliceBytes;
+                uint8_t* dst_slot = next_fifo + ag_sr_slot_idx<kSlots>(tx_step) * kAgSimpleRingSliceBytes;
                 ag_sr_copy_2dst<kAgSimpleRingWorkers, false, kAgImapNone>(
                     src_slot, dst_slot, out_src_base + slice_off, slice_len, tid);
 
@@ -764,7 +797,7 @@ void pace_ag_simple_ring_kernel(
                     ag_sr_full_barrier<kAgSimpleRingTotalThreads>();
                 }
 
-                const uint8_t* src_slot = my_fifo + static_cast<size_t>(rx_step & kSlotMask) * kAgSimpleRingSliceBytes;
+                const uint8_t* src_slot = my_fifo + ag_sr_slot_idx<kSlots>(rx_step) * kAgSimpleRingSliceBytes;
                 ag_sr_copy_1dst<kAgSimpleRingWorkers, false, false, kAgImapNone>(
                     src_slot, out_src_base + slice_off, slice_len, tid);
 
@@ -776,6 +809,13 @@ void pace_ag_simple_ring_kernel(
                     }
                 }
             }
+        }
+    }
+
+    if constexpr (kAgSimpleRingDeferSelf) {
+        if (!in_place) {
+            ag_sr_copy_1dst<kAgSimpleRingWorkers, true, false, kAgSimpleRingImap>(
+                in_base, out_my_base, sm_bytes, tid);
         }
     }
 

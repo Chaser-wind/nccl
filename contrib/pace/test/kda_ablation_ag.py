@@ -28,9 +28,13 @@ ALL_KDA_ENV_KEYS = [
     "PACE_AG_SIMPLE_RING_OUT_STORE",
     "PACE_AG_SIMPLE_RING_UNROLL",
     "PACE_AG_SIMPLE_RING_NO_EXIT_WAIT",
+    "PACE_AG_SIMPLE_RING_DEFER_SELF",
+    "PACE_AG_SIMPLE_RING_SLOTS",
     "PACE_AG_SRING_OUT_STORE",
     "PACE_AG_SRING_UNROLL",
     "PACE_AG_SRING_NO_EXIT_WAIT",
+    "PACE_AG_SRING_DEFER_SELF",
+    "PACE_AG_SRING_SLOTS",
     "PACE_AG_MULTIMEM",
     "PACE_AG_INTERNAL_MM_AUTO_ON",
     "PACE_AG_NLR4_MM_AUTO",
@@ -257,12 +261,15 @@ def verify_correctness(
         )
 
     # 5. True back-to-back mixed-size calls on the SAME AGComm with NO host sync
-    #    between launches (256M -> 64M -> 16M -> 256M) to verify race-free transitions
-    #    between Simple-Ring (>128M) and NVLS / Dual-Ring TMA (<=128M).
+    #    between launches (256M -> 64M -> 16M -> 256M -> 16M -> 64M -> 256M) to
+    #    stress-test race-free transitions between Simple-Ring and NVLS / TMA.
     mixed_sizes = (
         256 * 1024 * 1024,
         64 * 1024 * 1024,
         16 * 1024 * 1024,
+        256 * 1024 * 1024,
+        16 * 1024 * 1024,
+        64 * 1024 * 1024,
         256 * 1024 * 1024,
     )
     mixed_cases = []
@@ -319,8 +326,8 @@ def bench_algbw(
 def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
     if topo == "nvl16":
         return [
-            ("W9_auto", {}),
-            ("W9_nvls_minpoll0_96k", {
+            ("W10_auto", {}),
+            ("W10_nvls_minpoll0_96k", {
                 "PACE_AG_SIMPLE_RING": "0",
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_PER_SM_MB": "4",
@@ -336,130 +343,217 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_NO_BARRIER": "0",
                 "PACE_AG_MM_MIN_POLL": "0",
             }),
-            ("W9_sring_256k_spc2_out1", {
+            ("W10_sring_ds1_out1_u4_nxw0", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "1",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_256k_spc2_out0", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "0",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_128k_spc4_out1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "4",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "1",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_256k_spc2_u2", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "1",
-                "PACE_AG_SRING_UNROLL": "2",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_256k_spc2_exw0", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
                 "PACE_AG_SRING_OUT_STORE": "1",
                 "PACE_AG_SRING_UNROLL": "4",
                 "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
             }),
-            ("W9_sring_256k_640t", {
+            ("W10_sring_ds0_out1_u4_nxw0", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "640",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "0",
+            }),
+            ("W10_sring_ds1_out0_u4_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "0",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out2_u4_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "2",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out1_u8_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "8",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out0_u8_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "0",
+                "PACE_AG_SRING_UNROLL": "8",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out1_sk12_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "12",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out1_sk16_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "16",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_ds1_out1_u4_nxw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
                 "PACE_AG_SRING_OUT_STORE": "1",
                 "PACE_AG_SRING_UNROLL": "4",
                 "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
             }),
         ]
     if topo == "nvl4":
         return [
-            ("W9_auto", {}),
-            ("W9_sring_512k_spc2_out1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "1",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_512k_spc2_out0", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "0",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
-            }),
-            ("W9_sring_256k_spc2_out1", {
+            ("W10_auto", {}),
+            ("W10_sring_256k_ds1_out1_nxw1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
                 "PACE_AG_SRING_OUT_STORE": "1",
                 "PACE_AG_SRING_UNROLL": "4",
                 "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
             }),
-            ("W9_sring_512k_spc2_exw0", {
+            ("W10_sring_256k_ds0_out1_nxw1", {
                 "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
                 "PACE_AG_SIMPLE_RING_POST_WARP": "1",
-                "PACE_AG_SRING_OUT_STORE": "1",
-                "PACE_AG_SRING_UNROLL": "4",
-                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
-            }),
-            ("W9_sring_512k_spc1_out1", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
                 "PACE_AG_SRING_OUT_STORE": "1",
                 "PACE_AG_SRING_UNROLL": "4",
                 "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "0",
+            }),
+            ("W10_sring_256k_ds1_out1_nxw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "0",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_256k_ds1_out0_nxw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "0",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_256k_ds1_out2_nxw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "2",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_256k_ds1_u8_nxw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "8",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "8",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
+            }),
+            ("W10_sring_256k_ds1_sk16_nxw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+                "PACE_AG_SRING_SLOTS": "16",
+                "PACE_AG_SRING_OUT_STORE": "1",
+                "PACE_AG_SRING_UNROLL": "4",
+                "PACE_AG_SRING_NO_EXIT_WAIT": "1",
+                "PACE_AG_SRING_DEFER_SELF": "1",
             }),
         ]
     if topo == "rdma2x4":
@@ -562,13 +656,17 @@ def main() -> None:
                     group,
                 )
             results.append((name, cand_bw))
+            # Stress-test unsynced 256M Simple-Ring -> AGComm destructor/destroy() drain barrier.
+            _, inp_256, out_256 = bench_bufs[256]
+            comm.all_gather(inp_256, out=out_256)
             del comm
             gc.collect()
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
             dist.barrier(group=group)
 
     if rank == 0:
-        header = f"{'Candidate':<28} | {'16 MiB (GB/s / %NCCL)':>22} | {'64 MiB (GB/s / %NCCL)':>22} | {'256 MiB (GB/s / %NCCL)':>23}"
+        header = f"{'Candidate':<30} | {'16 MiB (GB/s / %NCCL)':>22} | {'64 MiB (GB/s / %NCCL)':>22} | {'256 MiB (GB/s / %NCCL)':>23}"
         print("\n" + header)
         print("-" * len(header))
         for name, bw_map in results:
@@ -577,7 +675,7 @@ def main() -> None:
                 bw = bw_map[mib]
                 pct = 100.0 * bw / nccl_bw[mib] if nccl_bw[mib] > 0 else 0.0
                 cols.append(f"{bw:7.1f} ({pct:5.1f}%)")
-            print(f"{name:<28} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
+            print(f"{name:<30} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
         print("\nALL CORRECTNESS CHECKS PASSED (BF16 contiguous, multi-tensor, fp32->bf16 cast, consecutive calls).", flush=True)
 
     dist.destroy_process_group()

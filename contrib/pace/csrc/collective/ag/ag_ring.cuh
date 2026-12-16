@@ -78,6 +78,15 @@ void allgather_ring_func(
     int kernel_backend = 0,
     void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
 
+bool drain_ag_sring_if_dirty(
+    void* gin_buffer,
+    void* signal_buffer,
+    int rank,
+    int num_local_ranks,
+    int num_sms,
+    int cuda_device_id,
+    cudaStream_t stream);
+
 void clear_ag_sring_dirty(void* signal_buffer);
 
 // 0SM Multi-node Ring AllGather: handled by `allgather_zero_sm_func` with

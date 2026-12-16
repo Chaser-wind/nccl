@@ -71,8 +71,13 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                     eff_num_sms = 32;
                 }
                 const int mnnvl_u = parse_env_int("PACE_SG_MNNVL_UNROLL", -1);
+                const int dt_slot_kb = parse_env_int("PACE_SG_DT_SLOT_KB", 0);
                 if (mnnvl_u > 0) {
                     eff_unroll = mnnvl_u;
+                } else if (dt_slot_kb > 0) {
+                    const int need_u = std::min<int>(
+                        64, std::max<int>(1, static_cast<int>(ceil_div(static_cast<size_t>(dt_slot_kb), static_cast<size_t>(16)))));
+                    eff_unroll = std::max<int>(eff_unroll, need_u);
                 } else if (mnnvl_u < 0 && tma_opt != 0 && eff_unroll == 16 && comm.topo.nvl_local_ranks <= 36) {
                     eff_unroll = 32;
                 }
@@ -80,6 +85,18 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 if (mnnvl_ring > 0) {
                     eff_nvl_ring = mnnvl_ring;
                     eff_rdma_ring = mnnvl_ring;
+                }
+            } else if (num_nodes == 1 && comm.topo.nvl_local_ranks >= 2 && eff_num_sms <= 32) {
+                const int dt_slot_kb = parse_env_int("PACE_SG_DT_SLOT_KB", 0);
+                if (dt_slot_kb > 0) {
+                    const int need_u = std::min<int>(
+                        64, std::max<int>(1, static_cast<int>(ceil_div(static_cast<size_t>(dt_slot_kb), static_cast<size_t>(16)))));
+                    eff_unroll = std::max<int>(eff_unroll, need_u);
+                }
+                const int dt_ring = parse_env_int("PACE_SG_DT_RING", -1);
+                if (dt_ring > 0) {
+                    eff_nvl_ring = dt_ring;
+                    eff_rdma_ring = dt_ring;
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
                 // Hierarchical NVLink + IB (e.g. 2x4 IB): allocate ring R=8 and enough slot capacity

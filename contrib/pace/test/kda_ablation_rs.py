@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 7 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 8 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -73,6 +73,7 @@ MANAGED_ENV_VARS = (
     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK",
     "PACE_RS_SIMPLE_RING_BIDIR",
     "PACE_RS_SIMPLE_RING_THREADS",
+    "PACE_RS_SIMPLE_RING_POST_WARP",
     "PACE_RS_RDMA_AGG",
 )
 
@@ -109,88 +110,84 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "W7_auto",
+                "W8_auto",
                 {},
             ),
             (
-                "W7_sring_64k_uni",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_128k_uni",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_256k_uni",
+                "W8_sring_256k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W8_sring_512k_spc1_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
             (
-                "W7_sring_64k_bidir",
+                "W8_sring_512k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
             (
-                "W7_sring_128k_bidir",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_256k_bidir",
+                "W8_sring_256k_bidir_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                     "PACE_RS_SIMPLE_RING_BIDIR": "1",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
             (
-                "W7_sring_128k_spc2_uni",
+                "W8_sring_128k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W8_sring_256k_pw0",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "0",
                 },
             ),
         ]
     if topo == "nvl16":
         return 32, [
             (
-                "W7_auto",
+                "W8_auto",
                 {},
             ),
             (
-                "W7_nvls_128m_2p_minpoll",
+                "W8_nvls_128m_minpoll",
                 {
                     "PACE_RS_SIMPLE_RING": "0",
                     "PACE_RS_MM_PER_SM_MB": "4",
@@ -202,73 +199,58 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 },
             ),
             (
-                "W7_sring_64k_uni",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_128k_uni",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_256k_uni",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_64k_bidir",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_128k_bidir",
-                {
-                    "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
-                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
-                    "PACE_RS_SIMPLE_RING_THREADS": "512",
-                },
-            ),
-            (
-                "W7_sring_128k_spc2_uni",
+                "W8_sring_128k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
                     "PACE_RS_SIMPLE_RING_SLICE_KB": "128",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
             (
-                "W7_sring_64k_640t",
+                "W8_sring_256k_spc2_pw1",
                 {
                     "PACE_RS_SIMPLE_RING": "1",
-                    "PACE_RS_SIMPLE_RING_SLICE_KB": "64",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W8_sring_512k_spc1_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "512",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "0",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W8_sring_256k_bidir_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
+                    "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                    "PACE_RS_SIMPLE_RING_BIDIR": "1",
+                    "PACE_RS_SIMPLE_RING_THREADS": "512",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
+                },
+            ),
+            (
+                "W8_sring_256k_640t_pw1",
+                {
+                    "PACE_RS_SIMPLE_RING": "1",
+                    "PACE_RS_SIMPLE_RING_SLICE_KB": "256",
                     "PACE_RS_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                     "PACE_RS_SIMPLE_RING_BIDIR": "0",
                     "PACE_RS_SIMPLE_RING_THREADS": "640",
+                    "PACE_RS_SIMPLE_RING_POST_WARP": "1",
                 },
             ),
         ]
@@ -573,13 +555,15 @@ def main() -> None:
 
         with pace_env(env_cfg):
             check_all = (
-                ("W7_auto" in label)
+                ("W8_auto" in label)
                 or ("W6_auto" in label)
-                or ("W7_nvls_128m_2p_minpoll" in label)
-                or ("W7_sring_64k_uni" in label)
-                or ("W7_sring_128k_bidir" in label)
-                or ("W7_sring_128k_spc2_uni" in label)
-                or ("W7_sring_64k_640t" in label)
+                or ("W8_nvls_128m_minpoll" in label)
+                or ("W8_sring_256k_spc2_pw1" in label)
+                or ("W8_sring_512k_spc2_pw1" in label)
+                or ("W8_sring_512k_spc1_pw1" in label)
+                or ("W8_sring_256k_bidir_pw1" in label)
+                or ("W8_sring_256k_640t_pw1" in label)
+                or ("W8_sring_256k_pw0" in label)
                 or ("W6_dir_sub64" in label)
                 or ("W6_ring_lead64" in label)
             )
@@ -600,7 +584,7 @@ def main() -> None:
             dist.barrier()
 
     if rank == 0:
-        print(f"\n=== Track B Wave 7 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 8 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(

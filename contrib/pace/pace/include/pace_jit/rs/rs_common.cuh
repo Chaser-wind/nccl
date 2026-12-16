@@ -759,33 +759,98 @@ __device__ __forceinline__ float4 rs_ld_cg_f4(const float4* ptr) {
     return v;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ uint32_t rs_add_bf16x2(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    const __nv_bfloat162 ha = *reinterpret_cast<const __nv_bfloat162*>(&a);
+    const __nv_bfloat162 hb = *reinterpret_cast<const __nv_bfloat162*>(&b);
+    const float2 fa = __bfloat1622float2(ha);
+    const float2 fb = __bfloat1622float2(hb);
+    const __nv_bfloat162 hr = __float22bfloat162_rn(make_float2(fa.x + fb.x, fa.y + fb.y));
+    return *reinterpret_cast<const uint32_t*>(&hr);
+#endif
+}
+
+__device__ __forceinline__ int4 rs_bf16x8_add_native(int4 a, int4 b) {
+    int4 r;
+    r.x = static_cast<int>(rs_add_bf16x2(static_cast<uint32_t>(a.x), static_cast<uint32_t>(b.x)));
+    r.y = static_cast<int>(rs_add_bf16x2(static_cast<uint32_t>(a.y), static_cast<uint32_t>(b.y)));
+    r.z = static_cast<int>(rs_add_bf16x2(static_cast<uint32_t>(a.z), static_cast<uint32_t>(b.z)));
+    r.w = static_cast<int>(rs_add_bf16x2(static_cast<uint32_t>(a.w), static_cast<uint32_t>(b.w)));
+    return r;
+}
+
 struct alignas(32) rs_u32x8 {
     uint32_t a, b, c, d, e, f, g, h;
 };
 
 __device__ __forceinline__ rs_u32x8 rs_ld_nc_u8(const rs_u32x8* ptr) {
     rs_u32x8 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
         : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
           "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
         : "l"(ptr));
+#else
+    const auto* p4 = reinterpret_cast<const uint4*>(ptr);
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ rs_u32x8 rs_ld_cg_u8(const rs_u32x8* ptr) {
+    rs_u32x8 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.cg.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+#else
+    const auto* p4 = reinterpret_cast<const uint4*>(ptr);
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
+#endif
     return v;
 }
 
 __device__ __forceinline__ void rs_st_cs_u8(rs_u32x8* ptr, const rs_u32x8& v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         "st.global.cs.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
         :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
            "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#else
+    auto* p4 = reinterpret_cast<uint4*>(ptr);
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p4), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d));
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p4 + 1), "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#endif
 }
 
 __device__ __forceinline__ void rs_st_l2_u8(rs_u32x8* ptr, const rs_u32x8& v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         ST_NA_FUNC ".v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
         :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
            "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#else
+    auto* p4 = reinterpret_cast<uint4*>(ptr);
+    asm volatile(ST_NA_FUNC ".v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p4), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d));
+    asm volatile(ST_NA_FUNC ".v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p4 + 1), "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#endif
 }
 
 template <bool kL2Hot>
@@ -796,7 +861,19 @@ __device__ __forceinline__ void rs_st_stage_u8(rs_u32x8* ptr, const rs_u32x8& v)
         rs_st_cs_u8(ptr, v);
     }
 }
-#endif
+
+__device__ __forceinline__ rs_u32x8 rs_bf16x16_add_native(const rs_u32x8& a, const rs_u32x8& b) {
+    rs_u32x8 r;
+    r.a = rs_add_bf16x2(a.a, b.a);
+    r.b = rs_add_bf16x2(a.b, b.b);
+    r.c = rs_add_bf16x2(a.c, b.c);
+    r.d = rs_add_bf16x2(a.d, b.d);
+    r.e = rs_add_bf16x2(a.e, b.e);
+    r.f = rs_add_bf16x2(a.f, b.f);
+    r.g = rs_add_bf16x2(a.g, b.g);
+    r.h = rs_add_bf16x2(a.h, b.h);
+    return r;
+}
 
 __device__ __forceinline__ void rs_st_cs_i4(int4* ptr, int4 v) {
     asm volatile(
@@ -1012,6 +1089,39 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
         constexpr int kU = 4;
         constexpr size_t kWc = kWarp * static_cast<size_t>(kU);
         constexpr size_t kGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc;
+        constexpr bool kPureNative = (!kMul) && (!(kIsFinalOut && kNeedFinalScale));
+        if constexpr (kPureNative) {
+            if ((((reinterpret_cast<uintptr_t>(src_in) |
+                   reinterpret_cast<uintptr_t>(src_peer) |
+                   reinterpret_cast<uintptr_t>(dst_buf)) & 31u) == 0u) &&
+                ((n_units & 1u) == 0u)) {
+                const size_t n_v8 = n_units >> 1;
+                const auto* in8 = reinterpret_cast<const rs_u32x8*>(src_in);
+                const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
+                auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
+                const size_t main_n = (n_v8 / kGc) * kGc;
+                for (size_t base = warp_id * kWc + lane_id; base < main_n; base += kGc) {
+                    rs_u32x8 a[kU], b[kU];
+                    #pragma unroll
+                    for (int u = 0; u < kU; ++u) {
+                        const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                        a[u] = rs_ld_nc_u8(in8 + idx);
+                        b[u] = rs_ld_cg_u8(p8 + idx);
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < kU; ++u) {
+                        const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                        rs_st_stage_u8<kStoreL2>(d8 + idx, rs_bf16x16_add_native(a[u], b[u]));
+                    }
+                }
+                #pragma unroll 4
+                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                    rs_st_stage_u8<kStoreL2>(
+                        d8 + idx, rs_bf16x16_add_native(rs_ld_nc_u8(in8 + idx), rs_ld_cg_u8(p8 + idx)));
+                }
+                return;
+            }
+        }
         const auto* in_v = reinterpret_cast<const int4*>(src_in);
         const auto* p_v = reinterpret_cast<const int4*>(src_peer);
         auto* d_v = reinterpret_cast<int4*>(dst_buf);
@@ -1027,15 +1137,21 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
             #pragma unroll
             for (int u = 0; u < kU; ++u) {
                 const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                const int4 r = rs_bf16x8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
-                    a[u], b[u], extra_mul, post_scale);
+                const int4 r = kPureNative
+                                   ? rs_bf16x8_add_native(a[u], b[u])
+                                   : rs_bf16x8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                                         a[u], b[u], extra_mul, post_scale);
                 rs_st_stage_i4<kStoreL2>(d_v + idx, r);
             }
         }
         #pragma unroll 4
         for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
-            const int4 r = rs_bf16x8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
-                ld_nc_global(in_v + idx), rs_ld_cg_i4(p_v + idx), extra_mul, post_scale);
+            const int4 av = ld_nc_global(in_v + idx);
+            const int4 bv = rs_ld_cg_i4(p_v + idx);
+            const int4 r = kPureNative
+                               ? rs_bf16x8_add_native(av, bv)
+                               : rs_bf16x8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                                     av, bv, extra_mul, post_scale);
             rs_st_stage_i4<kStoreL2>(d_v + idx, r);
         }
     } else if constexpr (kInIsBF16) {

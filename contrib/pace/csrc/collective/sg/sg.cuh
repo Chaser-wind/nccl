@@ -66,7 +66,8 @@ void scattergather_kernel_func(
     cudaStream_t stream,
     int scatter_dim,
     int kernel_backend = 0,
-    uint64_t in_D_bytes = 0);
+    uint64_t in_D_bytes = 0,
+    int gin_split_ctx_override = -1);
 
 }  // namespace pace
 

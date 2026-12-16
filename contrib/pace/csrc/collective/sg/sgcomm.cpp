@@ -297,7 +297,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
             st.last_mode = SgKernelMode::kNone;
             set_sg_comm_no_exit_ack_state(this, st);
         }
-        return {{}, std::nullopt};
+        return std::make_tuple(std::vector<torch::Tensor>{}, std::optional<EventHandle>{std::nullopt});
     }
     const int num_tensors = src.size();
     std::optional<EventHandle> event;

@@ -183,7 +183,7 @@ int resolve_nonneg_int_env(const char* name, int default_val) {
 int resolve_pp_gin_sms(bool sm_opt) {
     const char* env = std::getenv("PACE_PP_GIN_SMS");
     if (env == nullptr || env[0] == '\0') {
-        return sm_opt ? 16 : 0;
+        return sm_opt ? 24 : 0;
     }
     std::string raw(env);
     size_t start = 0;
@@ -195,11 +195,11 @@ int resolve_pp_gin_sms(bool sm_opt) {
         --end;
     }
     if (start == end) {
-        return sm_opt ? 16 : 0;
+        return sm_opt ? 24 : 0;
     }
     const std::string trimmed = raw.substr(start, end - start);
     if (trimmed == "auto" || trimmed == "AUTO") {
-        return sm_opt ? 16 : 0;
+        return sm_opt ? 24 : 0;
     }
     errno = 0;
     char* endptr = nullptr;
@@ -213,7 +213,7 @@ int resolve_pp_gin_sms(bool sm_opt) {
 
 size_t resolve_pp_gin_chunk_target_bytes(bool sm_opt, bool& out_explicit) {
     out_explicit = false;
-    const size_t auto_target = sm_opt ? (512ull << 10) : 0u;
+    const size_t auto_target = sm_opt ? (384ull << 10) : 0u;
     const char* env = std::getenv("PACE_PP_GIN_CHUNK_KB");
     if (env == nullptr || env[0] == '\0') {
         return auto_target;
@@ -245,12 +245,21 @@ size_t resolve_pp_gin_chunk_target_bytes(bool sm_opt, bool& out_explicit) {
 }
 
 int resolve_pp_tma_chunk_kb(bool sm_opt) {
-    const int default_kb = sm_opt ? 32 : 16;
-    const int val = resolve_nonneg_int_env("PACE_PP_TMA_CHUNK_KB", default_kb);
+    (void)sm_opt;
+    constexpr int kDefaultKb = 16;
+    const int val = resolve_nonneg_int_env("PACE_PP_TMA_CHUNK_KB", kDefaultKb);
     if (val <= 0) {
-        return default_kb;
+        return kDefaultKb;
     }
     return std::max<int>(16, val);
+}
+
+bool resolve_pp_gin_lead_chunk(bool sm_opt) {
+    const char* env = std::getenv("PACE_PP_GIN_LEAD_CHUNK");
+    if (env != nullptr && env[0] != '\0') {
+        return resolve_bool_env("PACE_PP_GIN_LEAD_CHUNK", sm_opt);
+    }
+    return resolve_bool_env("PACE_PP_GIN_PIPE_PUT", sm_opt);
 }
 
 size_t resolve_pp_gin_chunk_bytes(size_t max_sub_slot, bool sm_opt) {
@@ -374,7 +383,9 @@ PPComm::PPComm(int rank,
         gin_async_flush_ = resolve_bool_env("PACE_PP_GIN_ASYNC_FLUSH", false);
         gin_peer_ring_ = resolve_bool_env("PACE_PP_GIN_PEER_RING", sm_opt && !gin_async_flush_);
         gin_exit_flush_ = resolve_bool_env("PACE_PP_GIN_EXIT_FLUSH", !gin_peer_ring_);
+        gin_lead_chunk_ = resolve_pp_gin_lead_chunk(sm_opt);
         tma_l2_staging_ = resolve_bool_env("PACE_PP_TMA_L2_STAGING", sm_opt);
+        tma_2w_ = resolve_bool_env("PACE_PP_TMA_2W", false);
         use_kernel_cache_ = resolve_bool_env("PACE_PP_KERNEL_CACHE", sm_opt);
         tma_chunk_kb_ = resolve_pp_tma_chunk_kb(sm_opt);
         gin_sharing_mode_ = 0;
@@ -458,12 +469,14 @@ PPComm::PPComm(int rank,
                         comm.transport.gin_allow_shared_ctx = true;
                         comm.transport.gin_qps = static_cast<uint32_t>(
                             gin_split_ctx_ ? (2 * inter_gin_sms_) : inter_gin_sms_);
+                        const size_t shared_sigs =
+                            2u * static_cast<size_t>(num_inter_peers_) * static_cast<size_t>(inter_gin_sms_);
                         const bool need_shared_ctx_sigs =
-                            (env_ctx > 0 && env_ctx < inter_gin_sms_) || (inter_gin_sms_ > 16);
+                            (env_ctx > 0 && env_ctx < inter_gin_sms_) || (shared_sigs <= 4096u);
                         comm.transport.gin_sigs = static_cast<uint32_t>(
                             need_shared_ctx_sigs
-                                ? (2 * num_inter_peers_ * inter_gin_sms_)
-                                : (2 * num_inter_peers_));
+                                ? shared_sigs
+                                : (2u * static_cast<size_t>(num_inter_peers_)));
                     }
                 }
                 if (inter_gin_sms_ == 0 && req_backend == "gin") {
@@ -1101,7 +1114,9 @@ EventHandle PPComm::BatchIsendIrecv(const std::vector<torch::Tensor>& send_tenso
             sm_in.gin_async_flush = gin_async_flush_;
             sm_in.gin_peer_ring = gin_peer_ring_;
             sm_in.gin_exit_flush = gin_exit_flush_;
+            sm_in.gin_lead_chunk = gin_lead_chunk_;
             sm_in.tma_l2_staging = tma_l2_staging_;
+            sm_in.tma_2w = tma_2w_;
             sm_in.use_kernel_cache = use_kernel_cache_;
             sm_in.gin_sharing_mode = gin_sharing_mode_;
             sm_in.tma_chunk_kb = tma_chunk_kb_;

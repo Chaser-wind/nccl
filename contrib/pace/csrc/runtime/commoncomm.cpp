@@ -350,6 +350,8 @@ Comm::Comm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl_rin
     launch.num_sms = num_sms;
     launch.marshals_args = marshals_args;
     launch.kernel_backend = kernel_backend;
+    const char* reuse_env = std::getenv("PACE_EVENT_REUSE");
+    launch.reuse_launch_event = (reuse_env == nullptr || std::strcmp(reuse_env, "0") != 0);
     CUDACHECK(cudaGetDevice(&topo.cuda_device_id));
     if (!marshals_args) {
         // EP drives kernels directly; no batched-memop arg marshaling.
@@ -765,7 +767,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 const int min_required_ctx = transport.gin_allow_shared_ctx
                     ? 1
                     : std::max<int>(int(transport.gin_qps), GIN_QPS);
-                const int fallback_caps[] = {32, 16, min_required_ctx};
+                const int fallback_caps[] = {48, 32, 16, min_required_ctx};
                 for (int cap : fallback_caps) {
                     if (dev_res == ncclSuccess) {
                         break;

@@ -224,7 +224,9 @@ struct PPSmBatchInput {
     bool gin_async_flush = false;
     bool gin_peer_ring = false;
     bool gin_exit_flush = false;
+    bool gin_lead_chunk = false;
     bool tma_l2_staging = false;
+    bool tma_2w = false;
     bool use_kernel_cache = false;
     int gin_sharing_mode = 0;
     int tma_chunk_kb = 16;
@@ -301,6 +303,20 @@ private:
     std::shared_ptr<void> last_kernel_owner_;
     CUfunction last_kernel_fn_ = nullptr;
     int last_smem_configured_ = 0;
+
+    std::vector<PPIntraPeerBucket> scratch_intra_send_buckets_;
+    std::vector<PPIntraOp> scratch_intra_send_ops_;
+    std::vector<PPIntraPeerBucket> scratch_intra_recv_buckets_;
+    std::vector<PPIntraOp> scratch_intra_recv_ops_;
+    std::vector<PPGinPeerBucket> scratch_gin_send_buckets_;
+    std::vector<PPGinOp> scratch_gin_send_ops_;
+    std::vector<PPGinPeerBucket> scratch_gin_recv_buckets_;
+    std::vector<PPGinOp> scratch_gin_recv_ops_;
+    std::vector<PPInterTxDesc> scratch_tx_batch_;
+    std::vector<PPInterSendSlotBucket> scratch_inter_send_buckets_;
+    std::vector<PPInterSendChunk> scratch_inter_send_chunks_;
+    std::vector<PPInterRecvPeerBucket> scratch_inter_recv_buckets_;
+    std::vector<PPInterRecvChunk> scratch_inter_recv_chunks_;
 };
 
 }  // namespace pace

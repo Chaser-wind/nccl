@@ -130,6 +130,7 @@ struct LaunchContext {
     // num_ranks). Zero (and unused) when the build flag is not set.
     int arrival_sig_base = 0;
     int kernel_backend = 0;
+    bool reuse_launch_event = true;
     std::optional<EventHandle> last_launch_event;
     cudaStream_t last_launch_stream = nullptr;
     LaunchContext();  // grabs the four launch streams from the pool
@@ -163,9 +164,7 @@ public:
     }
 
     void RecordLaunchStream(const at::cuda::CUDAStream& s) {
-        const char* reuse_env = std::getenv("PACE_EVENT_REUSE");
-        const bool reuse_event = (reuse_env == nullptr || std::strcmp(reuse_env, "0") != 0);
-        if (reuse_event && launch.last_launch_event.has_value() &&
+        if (launch.reuse_launch_event && launch.last_launch_event.has_value() &&
             launch.last_launch_event->event.use_count() == 1) {
             launch.last_launch_event->event->record(s);
         } else {

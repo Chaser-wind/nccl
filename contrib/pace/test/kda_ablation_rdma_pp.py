@@ -49,8 +49,11 @@ TRACK_D_ENV_KEYS = (
     "PACE_PP_GIN_ASYNC_FLUSH",
     "PACE_PP_GIN_PEER_RING",
     "PACE_PP_GIN_EXIT_FLUSH",
+    "PACE_PP_GIN_LEAD_CHUNK",
+    "PACE_PP_GIN_PIPE_PUT",
     "PACE_PP_TMA_CHUNK_KB",
     "PACE_PP_TMA_L2_STAGING",
+    "PACE_PP_TMA_2W",
     "PACE_PP_DIRECT_STREAM",
     "PACE_PP_KERNEL_CACHE",
 )
@@ -142,52 +145,97 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
             ("0sm_ib_verbs", 0, auto_env),
             ("baseline_sm16", num_sms, baseline_env),
             ("auto_default", num_sms, auto_env),
-            # Active SM + split-ctx / context scaling sweep (Wave 3)
-            ("sm16_ctx32_s1", max(num_sms, 16), {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "1",
+            # Wave 4: Combined Wave 3 winners (16K TMA + 256K/384K chunk + 16/20/24 SM split-ctx)
+            ("sm16_tma16k_c384k", max(num_sms, 16), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "16",
+                "PACE_GIN_CTX_COUNT": "32",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_CHUNK_KB": "384",
+                "PACE_PP_GIN_LEAD_CHUNK": "0",
             }),
-            ("sm24_ctx48_s1", max(num_sms, 24), {
-                **auto_env, "PACE_PP_GIN_SMS": "24", "PACE_GIN_CTX_COUNT": "48", "PACE_PP_GIN_SPLIT_CTX": "1",
+            ("sm20_ctx40_s1_tma16k", max(num_sms, 20), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "20",
+                "PACE_GIN_CTX_COUNT": "40",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_LEAD_CHUNK": "0",
             }),
-            ("sm24_ctx24_s0", max(num_sms, 24), {
-                **auto_env, "PACE_PP_GIN_SMS": "24", "PACE_GIN_CTX_COUNT": "24", "PACE_PP_GIN_SPLIT_CTX": "0",
+            ("sm24_ctx48_s1_tma16k_c384k", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_CHUNK_KB": "384",
+                "PACE_PP_GIN_LEAD_CHUNK": "0",
             }),
-            ("sm32_ctx32_s0", max(num_sms, 32), {
-                **auto_env, "PACE_PP_GIN_SMS": "32", "PACE_GIN_CTX_COUNT": "32", "PACE_PP_GIN_SPLIT_CTX": "0",
+            ("sm24_ctx48_s1_tma16k_c256k", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_CHUNK_KB": "256",
+                "PACE_PP_GIN_LEAD_CHUNK": "0",
             }),
-            # TMA chunk size sweep (16 / 32 / 48 / 64 KiB)
-            ("tma16k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "16"}),
-            ("tma32k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "32"}),
-            ("tma48k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "48"}),
-            ("tma64k_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_CHUNK_KB": "64"}),
-            # Exit flush A/B in peer-ring mode
-            ("no_exit_flush", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_PEER_RING": "1", "PACE_PP_GIN_EXIT_FLUSH": "0",
+            # Wave 4: Lead-in small first chunk (64 KiB slot 0 -> steady 384 KiB)
+            ("lead_chunk_sm16", max(num_sms, 16), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "16",
+                "PACE_GIN_CTX_COUNT": "32",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_CHUNK_KB": "384",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
             }),
-            ("exit_flush1", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_PEER_RING": "1", "PACE_PP_GIN_EXIT_FLUSH": "1",
+            ("lead_chunk_sm24", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_CHUNK_KB": "384",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
             }),
-            # Ring depth A/B (L2 working-set fit vs deeper ring)
-            ("ring4_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4"}),
-            ("ring8_sm16", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "8"}),
-            # Chunk schedule sweep at ring4 + ginsms=16
-            ("chunk256k_sm16", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "256",
+            # Wave 4: Decoupled GIN Post warp + wait_group<1> TMA pipeline (PACE_PP_TMA_2W=1)
+            ("tma2w_sm16", max(num_sms, 16), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "16",
+                "PACE_GIN_CTX_COUNT": "32",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_TMA_2W": "1",
             }),
-            ("chunk384k_sm16", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "384",
+            ("tma2w_sm24", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_TMA_2W": "1",
             }),
-            ("chunk512k_sm16", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "512",
+            # Wave 4: Ring depth A/B (ring4 vs ring6 at sm24 + 16K TMA)
+            ("ring4_sm24", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_RING": "4",
             }),
-            ("chunk1024k_sm16", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_RING": "4", "PACE_PP_GIN_CHUNK_KB": "1024",
+            ("ring6_sm24", max(num_sms, 24), {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_RING": "6",
             }),
-            # Flush & L2 staging references
-            ("flush_async1", num_sms, {
-                **auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_GIN_ASYNC_FLUSH": "1", "PACE_PP_GIN_PEER_RING": "0",
-            }),
-            ("l2_evict_all", num_sms, {**auto_env, "PACE_PP_GIN_SMS": "16", "PACE_PP_TMA_L2_STAGING": "0"}),
             # SM + ib_verbs reference
             ("sm_ib_verbs", num_sms, {**auto_env, "PACE_PP_SM_INTER_BACKEND": "ib_verbs"}),
         ]
@@ -296,6 +344,51 @@ def _verify_consecutive_stress(
     dist.barrier()
 
 
+def _verify_uneven_sizes(
+    pp: PPComm, rank: int, nxt: int, prv: int, cand_name: str
+) -> None:
+    """2x consecutive exact verification on uneven & non-16B-aligned sizes (including >32 MiB lead-in)."""
+    uneven_cases = (
+        (4096 + 17, torch.uint8),                  # odd byte count -> ThreadCopy + uneven SM slice
+        ((3 << 20) + 131072, torch.bfloat16),      # 3.125 MiB aligned -> TMA partial tail
+        ((38 << 20) + 32768, torch.bfloat16),      # >36 MiB aligned -> TMA + lead-in (16/20/24 SM) + uneven tail
+        ((38 << 20) + 19, torch.uint8),            # >36 MiB odd bytes -> ThreadCopy + lead-in + odd tail
+    )
+    for nbytes, dtype in uneven_cases:
+        esize = 1 if dtype == torch.uint8 else 2
+        nelems = nbytes // esize
+        idx = torch.arange(nelems, device="cuda", dtype=torch.int32)
+        if dtype == torch.uint8:
+            s_fwd = ((idx + rank * 19 + 5) % 251).to(torch.uint8)
+            s_bwd = ((idx + rank * 37 + 9) % 251).to(torch.uint8)
+            exp_prv = ((idx + prv * 19 + 5) % 251).to(torch.uint8)
+            exp_nxt = ((idx + nxt * 37 + 9) % 251).to(torch.uint8)
+        else:
+            s_fwd = (((idx + rank * 19 + 5) % 251) - 125).to(torch.bfloat16)
+            s_bwd = (((idx + rank * 37 + 9) % 251) - 125).to(torch.bfloat16)
+            exp_prv = (((idx + prv * 19 + 5) % 251) - 125).to(torch.bfloat16)
+            exp_nxt = (((idx + nxt * 37 + 9) % 251) - 125).to(torch.bfloat16)
+        r_prv = torch.empty_like(s_fwd)
+        r_nxt = torch.empty_like(s_bwd)
+        for chk in range(2):
+            r_prv.zero_()
+            r_nxt.zero_()
+            pp.batch_isend_irecv([
+                P2POp("send", s_fwd, nxt),
+                P2POp("recv", r_prv, prv),
+                P2POp("send", s_bwd, prv),
+                P2POp("recv", r_nxt, nxt),
+            ])
+            torch.cuda.synchronize()
+            assert torch.equal(r_prv, exp_prv), (
+                f"[rank {rank}] {cand_name} uneven {nbytes}B r_prv mismatch (chk={chk})!"
+            )
+            assert torch.equal(r_nxt, exp_nxt), (
+                f"[rank {rank}] {cand_name} uneven {nbytes}B r_nxt mismatch (chk={chk})!"
+            )
+    dist.barrier()
+
+
 def bench_pp_ablation(
     topo: str,
     group: dist.ProcessGroup,
@@ -367,6 +460,7 @@ def bench_pp_ablation(
                     assert pp.p2p_domain_size == 1, f"{cand_name}: expected p2p_domain_size=1"
                 _verify_onesided_and_async(pp, rank, nxt, prv)
                 _verify_consecutive_stress(pp, rank, nxt, prv, cand_name, num_calls=20)
+                _verify_uneven_sizes(pp, rank, nxt, prv, cand_name)
 
                 row: Dict[str, Any] = {
                     "env": dict(env_map),
@@ -415,11 +509,11 @@ def bench_pp_ablation(
                 cand_results[cand_name] = row
                 _rank0(
                     rank,
-                    f"  [{cand_name:15s} | {row['inter_backend']:17s}] " + " | ".join(parts),
+                    f"  [{cand_name:26s} | {row['inter_backend']:17s}] " + " | ".join(parts),
                 )
             except Exception as exc:
                 cand_results[cand_name] = {"error": str(exc), "env": dict(env_map)}
-                _rank0(rank, f"  [SKIP {cand_name:15s}] {exc}")
+                _rank0(rank, f"  [SKIP {cand_name:26s}] {exc}")
             finally:
                 if pp is not None:
                     pp.destroy()

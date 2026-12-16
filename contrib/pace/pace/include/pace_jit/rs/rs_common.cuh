@@ -830,6 +830,84 @@ __device__ __forceinline__ rs_u32x8 rs_ld_cg_u8(const rs_u32x8* ptr) {
     return v;
 }
 
+__device__ __forceinline__ rs_u32x8 rs_ld_peer_u8(const rs_u32x8* ptr) {
+    rs_u32x8 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+#else
+    const auto* p4 = reinterpret_cast<const uint4*>(ptr);
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d) : "l"(p4));
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h) : "l"(p4 + 1));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float8 rs_u8_to_f8(const rs_u32x8& v) {
+    float8 f;
+    f.low = make_float4(__uint_as_float(v.a), __uint_as_float(v.b),
+                        __uint_as_float(v.c), __uint_as_float(v.d));
+    f.high = make_float4(__uint_as_float(v.e), __uint_as_float(v.f),
+                         __uint_as_float(v.g), __uint_as_float(v.h));
+    return f;
+}
+
+__device__ __forceinline__ rs_u32x8 rs_f8_to_u8(const float8& f) {
+    rs_u32x8 v;
+    v.a = __float_as_uint(f.low.x);
+    v.b = __float_as_uint(f.low.y);
+    v.c = __float_as_uint(f.low.z);
+    v.d = __float_as_uint(f.low.w);
+    v.e = __float_as_uint(f.high.x);
+    v.f = __float_as_uint(f.high.y);
+    v.g = __float_as_uint(f.high.z);
+    v.h = __float_as_uint(f.high.w);
+    return v;
+}
+
+__device__ __forceinline__ rs_u32x8 rs_bf16x16_scale_u8(const rs_u32x8& a, float s) {
+    const int4 r0 = rs_bf16x8_scale(
+        make_int4(static_cast<int>(a.a), static_cast<int>(a.b),
+                  static_cast<int>(a.c), static_cast<int>(a.d)),
+        s);
+    const int4 r1 = rs_bf16x8_scale(
+        make_int4(static_cast<int>(a.e), static_cast<int>(a.f),
+                  static_cast<int>(a.g), static_cast<int>(a.h)),
+        s);
+    return rs_u32x8{
+        static_cast<uint32_t>(r0.x), static_cast<uint32_t>(r0.y),
+        static_cast<uint32_t>(r0.z), static_cast<uint32_t>(r0.w),
+        static_cast<uint32_t>(r1.x), static_cast<uint32_t>(r1.y),
+        static_cast<uint32_t>(r1.z), static_cast<uint32_t>(r1.w)};
+}
+
+template <bool kMul, bool kPostScale>
+__device__ __forceinline__ rs_u32x8 rs_bf16x16_reduce_u8(
+    const rs_u32x8& a, const rs_u32x8& b, float extra_mul, float post_scale) {
+    const int4 r0 = rs_bf16x8_reduce<kMul, kPostScale>(
+        make_int4(static_cast<int>(a.a), static_cast<int>(a.b),
+                  static_cast<int>(a.c), static_cast<int>(a.d)),
+        make_int4(static_cast<int>(b.a), static_cast<int>(b.b),
+                  static_cast<int>(b.c), static_cast<int>(b.d)),
+        extra_mul, post_scale);
+    const int4 r1 = rs_bf16x8_reduce<kMul, kPostScale>(
+        make_int4(static_cast<int>(a.e), static_cast<int>(a.f),
+                  static_cast<int>(a.g), static_cast<int>(a.h)),
+        make_int4(static_cast<int>(b.e), static_cast<int>(b.f),
+                  static_cast<int>(b.g), static_cast<int>(b.h)),
+        extra_mul, post_scale);
+    return rs_u32x8{
+        static_cast<uint32_t>(r0.x), static_cast<uint32_t>(r0.y),
+        static_cast<uint32_t>(r0.z), static_cast<uint32_t>(r0.w),
+        static_cast<uint32_t>(r1.x), static_cast<uint32_t>(r1.y),
+        static_cast<uint32_t>(r1.z), static_cast<uint32_t>(r1.w)};
+}
+
 __device__ __forceinline__ void rs_st_cs_u8(rs_u32x8* ptr, const rs_u32x8& v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
@@ -938,30 +1016,35 @@ __device__ __forceinline__ void rs_dir_copy_contiguous(
     const size_t lane_id = wg_tid & 31u;
     if constexpr (kWireBF16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        if constexpr (!kMul) {
-            if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
-                ((n_units & 1u) == 0u)) {
-                const size_t n_v8 = n_units >> 1;
-                const auto* s8 = reinterpret_cast<const rs_u32x8*>(src_in);
-                auto* d8 = reinterpret_cast<rs_u32x8*>(dst_wire);
-                const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
-                for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
-                    rs_u32x8 v[kUnroll];
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        v[u] = rs_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        rs_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
-                    }
+        if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
+            ((n_units & 1u) == 0u)) {
+            const size_t n_v8 = n_units >> 1;
+            const auto* s8 = reinterpret_cast<const rs_u32x8*>(src_in);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_wire);
+            const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
+            for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+                rs_u32x8 v[kUnroll];
+                #pragma unroll
+                for (int u = 0; u < kUnroll; ++u) {
+                    v[u] = rs_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
                 }
-                #pragma unroll 4
-                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
-                    rs_st_stage_u8<kL2Hot>(d8 + idx, rs_ld_nc_u8(s8 + idx));
+                #pragma unroll
+                for (int u = 0; u < kUnroll; ++u) {
+                    if constexpr (kMul) {
+                        v[u] = rs_bf16x16_scale_u8(v[u], extra_mul);
+                    }
+                    rs_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
                 }
-                return;
             }
+            #pragma unroll 4
+            for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                rs_u32x8 v = rs_ld_nc_u8(s8 + idx);
+                if constexpr (kMul) {
+                    v = rs_bf16x16_scale_u8(v, extra_mul);
+                }
+                rs_st_stage_u8<kL2Hot>(d8 + idx, v);
+            }
+            return;
         }
 #endif
         const auto* src = reinterpret_cast<const int4*>(src_in);
@@ -1011,9 +1094,7 @@ __device__ __forceinline__ void rs_dir_copy_contiguous(
                     if constexpr (kMul) {
                         f = rs_f8_scale(f, extra_mul);
                     }
-                    rs_st_stage_u8<kL2Hot>(
-                        d8 + base + static_cast<size_t>(u) * kWarp,
-                        *reinterpret_cast<const rs_u32x8*>(&f));
+                    rs_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, rs_f8_to_u8(f));
                 }
             }
             #pragma unroll 4
@@ -1022,7 +1103,7 @@ __device__ __forceinline__ void rs_dir_copy_contiguous(
                 if constexpr (kMul) {
                     f = rs_f8_scale(f, extra_mul);
                 }
-                rs_st_stage_u8<kL2Hot>(d8 + idx, *reinterpret_cast<const rs_u32x8*>(&f));
+                rs_st_stage_u8<kL2Hot>(d8 + idx, rs_f8_to_u8(f));
             }
             return;
         }
@@ -1056,30 +1137,35 @@ __device__ __forceinline__ void rs_dir_copy_contiguous(
     } else {
         const size_t n_f4 = kOutIsBF16 ? (n_units * 2ULL) : n_units;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        if constexpr (!kMul) {
-            if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
-                ((n_f4 & 1u) == 0u)) {
-                const size_t n_v8 = n_f4 >> 1;
-                const auto* s8 = reinterpret_cast<const rs_u32x8*>(src_in);
-                auto* d8 = reinterpret_cast<rs_u32x8*>(dst_wire);
-                const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
-                for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
-                    rs_u32x8 v[kUnroll];
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        v[u] = rs_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        rs_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
-                    }
+        if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
+            ((n_f4 & 1u) == 0u)) {
+            const size_t n_v8 = n_f4 >> 1;
+            const auto* s8 = reinterpret_cast<const rs_u32x8*>(src_in);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_wire);
+            const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
+            for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
+                rs_u32x8 v[kUnroll];
+                #pragma unroll
+                for (int u = 0; u < kUnroll; ++u) {
+                    v[u] = rs_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
                 }
-                #pragma unroll 4
-                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
-                    rs_st_stage_u8<kL2Hot>(d8 + idx, rs_ld_nc_u8(s8 + idx));
+                #pragma unroll
+                for (int u = 0; u < kUnroll; ++u) {
+                    if constexpr (kMul) {
+                        v[u] = rs_f8_to_u8(rs_f8_scale(rs_u8_to_f8(v[u]), extra_mul));
+                    }
+                    rs_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
                 }
-                return;
             }
+            #pragma unroll 4
+            for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                rs_u32x8 v = rs_ld_nc_u8(s8 + idx);
+                if constexpr (kMul) {
+                    v = rs_f8_to_u8(rs_f8_scale(rs_u8_to_f8(v), extra_mul));
+                }
+                rs_st_stage_u8<kL2Hot>(d8 + idx, v);
+            }
+            return;
         }
 #endif
         const auto* src = reinterpret_cast<const float4*>(src_in);
@@ -1128,37 +1214,44 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
         constexpr size_t kWc = kWarp * static_cast<size_t>(kU);
         constexpr size_t kGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc;
         constexpr bool kPureNative = (!kMul) && (!(kIsFinalOut && kNeedFinalScale));
-        if constexpr (kPureNative) {
-            if ((((reinterpret_cast<uintptr_t>(src_in) |
-                   reinterpret_cast<uintptr_t>(src_peer) |
-                   reinterpret_cast<uintptr_t>(dst_buf)) & 31u) == 0u) &&
-                ((n_units & 1u) == 0u)) {
-                const size_t n_v8 = n_units >> 1;
-                const auto* in8 = reinterpret_cast<const rs_u32x8*>(src_in);
-                const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
-                auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
-                const size_t main_n = (n_v8 / kGc) * kGc;
-                for (size_t base = warp_id * kWc + lane_id; base < main_n; base += kGc) {
-                    rs_u32x8 a[kU], b[kU];
-                    #pragma unroll
-                    for (int u = 0; u < kU; ++u) {
-                        const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                        a[u] = rs_ld_nc_u8(in8 + idx);
-                        b[u] = rs_ld_cg_u8(p8 + idx);
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < kU; ++u) {
-                        const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                        rs_st_stage_u8<kStoreL2>(d8 + idx, rs_bf16x16_add_native(a[u], b[u]));
-                    }
+        if ((((reinterpret_cast<uintptr_t>(src_in) |
+               reinterpret_cast<uintptr_t>(src_peer) |
+               reinterpret_cast<uintptr_t>(dst_buf)) & 31u) == 0u) &&
+            ((n_units & 1u) == 0u)) {
+            const size_t n_v8 = n_units >> 1;
+            const auto* in8 = reinterpret_cast<const rs_u32x8*>(src_in);
+            const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
+            const size_t main_n = (n_v8 / kGc) * kGc;
+            for (size_t base = warp_id * kWc + lane_id; base < main_n; base += kGc) {
+                rs_u32x8 a[kU], b[kU];
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    a[u] = rs_ld_nc_u8(in8 + idx);
+                    b[u] = rs_ld_peer_u8(p8 + idx);
                 }
-                #pragma unroll 4
-                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
-                    rs_st_stage_u8<kStoreL2>(
-                        d8 + idx, rs_bf16x16_add_native(rs_ld_nc_u8(in8 + idx), rs_ld_cg_u8(p8 + idx)));
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    const rs_u32x8 r = kPureNative
+                                           ? rs_bf16x16_add_native(a[u], b[u])
+                                           : rs_bf16x16_reduce_u8<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                                                 a[u], b[u], extra_mul, post_scale);
+                    rs_st_stage_u8<kStoreL2>(d8 + idx, r);
                 }
-                return;
             }
+            #pragma unroll 4
+            for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                const rs_u32x8 av = rs_ld_nc_u8(in8 + idx);
+                const rs_u32x8 bv = rs_ld_peer_u8(p8 + idx);
+                const rs_u32x8 r = kPureNative
+                                       ? rs_bf16x16_add_native(av, bv)
+                                       : rs_bf16x16_reduce_u8<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                                             av, bv, extra_mul, post_scale);
+                rs_st_stage_u8<kStoreL2>(d8 + idx, r);
+            }
+            return;
         }
         const auto* in_v = reinterpret_cast<const int4*>(src_in);
         const auto* p_v = reinterpret_cast<const int4*>(src_peer);
@@ -1193,10 +1286,47 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
             rs_st_stage_i4<kStoreL2>(d_v + idx, r);
         }
     } else if constexpr (kInIsBF16) {
+        const auto* in_v = reinterpret_cast<const int4*>(src_in);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if (((reinterpret_cast<uintptr_t>(src_peer) | reinterpret_cast<uintptr_t>(dst_buf)) & 31u) == 0u) {
+            constexpr int kU8 = 4;
+            constexpr size_t kWc8 = kWarp * static_cast<size_t>(kU8);
+            constexpr size_t kGc8 = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc8;
+            const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
+            const size_t main_n8 = (n_units / kGc8) * kGc8;
+            for (size_t base = warp_id * kWc8 + lane_id; base < main_n8; base += kGc8) {
+                int4 a[kU8];
+                rs_u32x8 b[kU8];
+                #pragma unroll
+                for (int u = 0; u < kU8; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    a[u] = ld_nc_global(in_v + idx);
+                    b[u] = rs_ld_peer_u8(p8 + idx);
+                }
+                #pragma unroll
+                for (int u = 0; u < kU8; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    const float8 fa = rs_bf16x8_to_f8(a[u]);
+                    const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                        fa, rs_u8_to_f8(b[u]), extra_mul, post_scale);
+                    rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+                }
+            }
+            #pragma unroll 4
+            for (size_t idx = main_n8 + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+                const float8 fa = rs_bf16x8_to_f8(ld_nc_global(in_v + idx));
+                const float8 fb = rs_u8_to_f8(rs_ld_peer_u8(p8 + idx));
+                const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                    fa, fb, extra_mul, post_scale);
+                rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+            }
+            return;
+        }
+#endif
         constexpr int kU = 2;
         constexpr size_t kWc = kWarp * static_cast<size_t>(kU);
         constexpr size_t kGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc;
-        const auto* in_v = reinterpret_cast<const int4*>(src_in);
         const auto* p_v = reinterpret_cast<const float4*>(src_peer);
         auto* d_v = reinterpret_cast<float4*>(dst_buf);
         const size_t main_n = (n_units / kGc) * kGc;
@@ -1235,6 +1365,42 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
         constexpr int kU = 4;
         constexpr size_t kWc = kWarp * static_cast<size_t>(kU);
         constexpr size_t kGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if ((((reinterpret_cast<uintptr_t>(src_in) |
+               reinterpret_cast<uintptr_t>(src_peer) |
+               reinterpret_cast<uintptr_t>(dst_buf)) & 31u) == 0u) &&
+            ((n_units & 1u) == 0u)) {
+            const size_t n_v8 = n_units >> 1;
+            const auto* in8 = reinterpret_cast<const rs_u32x8*>(src_in);
+            const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
+            const size_t main_n8 = (n_v8 / kGc) * kGc;
+            for (size_t base = warp_id * kWc + lane_id; base < main_n8; base += kGc) {
+                rs_u32x8 a[kU], b[kU];
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    a[u] = rs_ld_nc_u8(in8 + idx);
+                    b[u] = rs_ld_peer_u8(p8 + idx);
+                }
+                #pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                        rs_u8_to_f8(a[u]), rs_u8_to_f8(b[u]), extra_mul, post_scale);
+                    rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+                }
+            }
+            #pragma unroll 4
+            for (size_t idx = main_n8 + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
+                const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                    rs_u8_to_f8(rs_ld_nc_u8(in8 + idx)), rs_u8_to_f8(rs_ld_peer_u8(p8 + idx)),
+                    extra_mul, post_scale);
+                rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+            }
+            return;
+        }
+#endif
         const auto* in_v = reinterpret_cast<const float4*>(src_in);
         const auto* p_v = reinterpret_cast<const float4*>(src_peer);
         auto* d_v = reinterpret_cast<float4*>(dst_buf);
@@ -1262,6 +1428,52 @@ __device__ __forceinline__ void rs_dir_reduce2_contiguous(
             rs_st_stage_f4<kStoreL2>(d_v + idx, r);
         }
     } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if (((reinterpret_cast<uintptr_t>(src_in) |
+              reinterpret_cast<uintptr_t>(src_peer) |
+              (kIsFinalOut ? 0u : reinterpret_cast<uintptr_t>(dst_buf))) & 31u) == 0u) {
+            constexpr int kU8 = 4;
+            constexpr size_t kWc8 = kWarp * static_cast<size_t>(kU8);
+            constexpr size_t kGc8 = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc8;
+            const auto* in8 = reinterpret_cast<const rs_u32x8*>(src_in);
+            const auto* p8 = reinterpret_cast<const rs_u32x8*>(src_peer);
+            auto* d8 = reinterpret_cast<rs_u32x8*>(dst_buf);
+            auto* d_i4 = reinterpret_cast<int4*>(dst_buf);
+            const size_t main_n8 = (n_units / kGc8) * kGc8;
+            for (size_t base = warp_id * kWc8 + lane_id; base < main_n8; base += kGc8) {
+                rs_u32x8 a[kU8], b[kU8];
+                #pragma unroll
+                for (int u = 0; u < kU8; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    a[u] = rs_ld_nc_u8(in8 + idx);
+                    b[u] = rs_ld_peer_u8(p8 + idx);
+                }
+                #pragma unroll
+                for (int u = 0; u < kU8; ++u) {
+                    const size_t idx = base + static_cast<size_t>(u) * kWarp;
+                    const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                        rs_u8_to_f8(a[u]), rs_u8_to_f8(b[u]), extra_mul, post_scale);
+                    if constexpr (kIsFinalOut) {
+                        rs_st_cs_i4(d_i4 + idx, rs_f8_to_bf16x8(r));
+                    } else {
+                        rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+                    }
+                }
+            }
+            #pragma unroll 4
+            for (size_t idx = main_n8 + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
+                const float8 r = rs_f8_reduce<kMul, (kIsFinalOut && kNeedFinalScale)>(
+                    rs_u8_to_f8(rs_ld_nc_u8(in8 + idx)), rs_u8_to_f8(rs_ld_peer_u8(p8 + idx)),
+                    extra_mul, post_scale);
+                if constexpr (kIsFinalOut) {
+                    rs_st_cs_i4(d_i4 + idx, rs_f8_to_bf16x8(r));
+                } else {
+                    rs_st_stage_u8<kStoreL2>(d8 + idx, rs_f8_to_u8(r));
+                }
+            }
+            return;
+        }
+#endif
         constexpr int kU = 2;
         constexpr size_t kWc = kWarp * static_cast<size_t>(kU);
         constexpr size_t kGc = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc;

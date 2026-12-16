@@ -75,6 +75,12 @@ constexpr bool kRdmaRingThr = false;
 #ifndef PACE_RS_HAS_RDMA_RING_LEAD64
 constexpr bool kRdmaRingLead64 = false;
 #endif
+#ifndef PACE_RS_HAS_RDMA_RING_TAIL64
+constexpr bool kRdmaRingTail64 = false;
+#endif
+#ifndef PACE_RS_HAS_RDMA_RING_DT_THREADS
+constexpr int kRdmaRingDtThreads = 256;
+#endif
 #ifndef PACE_RS_HAS_RDMA_DIRECT_SUB_KB
 constexpr int kRdmaDirectSubKb = 0;
 #endif
@@ -272,11 +278,12 @@ constexpr bool kRdmaTmaRingGinPwActive =
     (pace_rs_cfg::kNumNodes > 1) && (pace_rs_cfg::kNumLocalRanks == 1);
 constexpr int kTmaGinPostWarp = kTmaWgWarps;
 constexpr int kRdmaDirThrEff = (pace_rs_cfg::kRdmaDirectThreads >= 512) ? 512 : 256;
+constexpr int kRdmaRingDtEff = (pace_rs_cfg::kRdmaRingDtThreads >= 512) ? 512 : 256;
 constexpr int kTmaLaunchThreads =
     pace_rs_cfg::kNlr4ThreadRing ? 512 :
     kRdmaDirectPwActive ? 416 :
     kRdmaDirectThrActive ? kRdmaDirThrEff :
-    kRdmaRingThrActive ? (kRdmaRingPwActive ? 288 : 256) :
+    kRdmaRingThrActive ? (kRdmaRingDtEff + (kRdmaRingPwActive ? 32 : 0)) :
     pace_rs_cfg::kPeerPull ? kPeerPullLaunchThreads :
     kRdmaTmaRingGinPwActive ? (kTmaWgThreads + 32) :
     (pace_rs_cfg::kTmaWG * kTmaWgThreads);
@@ -2474,7 +2481,7 @@ pace_reduce_scatter_tma_ring(
     if constexpr (kRdmaRingThrActive) {
         static_assert(!kRdmaRingThrActive || (kNumNodes > 1 && kNumLocalRanks == 1),
                       "RS Direct-Thread RDMA Ring requires pure RDMA");
-        constexpr int kRtThreads = 256;
+        constexpr int kRtThreads = kRdmaRingDtEff;
         constexpr size_t kOutUnitBytes = kUnitElems * kOutElemBytes;
         constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
         constexpr size_t kSmHalfBytes = kWgStride * static_cast<size_t>(kSafeRdmaRing) * kSlotBytes;
@@ -2514,13 +2521,38 @@ pace_reduce_scatter_tma_ring(
         const bool use_wide_rdma_slot = (eff_slot_units > kSlotUnits);
 
         constexpr size_t kLead64Units = 65536ULL / kWireUnitBytes;
+        constexpr size_t kTail64Units = 65536ULL / kWireUnitBytes;
         const size_t lead_units =
             (kRdmaRingLead64 && eff_slot_units > kLead64Units && sm_units > kLead64Units) ? kLead64Units : 0ULL;
-        const size_t my_segs = (sm_units == 0)
-                                   ? 0ULL
-                                   : ((lead_units > 0)
-                                          ? (1ULL + ceil_div<size_t>(sm_units - lead_units, eff_slot_units))
-                                          : ceil_div<size_t>(sm_units, eff_slot_units));
+        const size_t rem_after_lead = sm_units - lead_units;
+        const size_t natural_last = (eff_slot_units > 0ULL) ? (rem_after_lead % eff_slot_units) : 0ULL;
+        const bool natural_last_small = (natural_last > 0ULL && natural_last <= kTail64Units);
+        const size_t tail_units =
+            (kRdmaRingTail64 && eff_slot_units > kTail64Units &&
+             rem_after_lead > kTail64Units && !natural_last_small)
+                ? kTail64Units
+                : 0ULL;
+        const size_t mid_units = rem_after_lead - tail_units;
+        const size_t lead_segs = (lead_units > 0ULL) ? 1ULL : 0ULL;
+        const size_t tail_segs = (tail_units > 0ULL) ? 1ULL : 0ULL;
+        const size_t mid_segs = ceil_div<size_t>(mid_units, eff_slot_units);
+        const size_t my_segs = (sm_units == 0ULL) ? 0ULL : (lead_segs + mid_segs + tail_segs);
+
+        auto get_seg_range = [&](size_t s_idx, size_t& seg_u_off, size_t& seg_units) {
+            if (lead_units > 0ULL && s_idx == 0ULL) {
+                seg_u_off = sm_u_start;
+                seg_units = lead_units;
+            } else if (tail_units > 0ULL && s_idx == my_segs - 1ULL) {
+                seg_u_off = sm_u_end - tail_units;
+                seg_units = tail_units;
+            } else {
+                const size_t m_idx = s_idx - lead_segs;
+                const size_t m_off = m_idx * eff_slot_units;
+                const size_t m_rem = mid_units - m_off;
+                seg_u_off = sm_u_start + lead_units + m_off;
+                seg_units = (m_rem < eff_slot_units) ? m_rem : eff_slot_units;
+            }
+        };
 
         auto mode3_send_off = [&](int slot) -> size_t {
             if (use_wide_rdma_slot) {
@@ -2571,12 +2603,9 @@ pace_reduce_scatter_tma_ring(
                 rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
                     gstart, my_segs,
                     [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
-                        const size_t seg_u_off =
-                            (lead_units > 0)
-                                ? ((s_idx == 0) ? sm_u_start : (sm_u_start + lead_units + (s_idx - 1ULL) * eff_slot_units))
-                                : (sm_u_start + s_idx * eff_slot_units);
-                        const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
-                        const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                        size_t seg_u_off = 0ULL;
+                        size_t seg_units = 0ULL;
+                        get_seg_range(s_idx, seg_u_off, seg_units);
                         const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
 
                         const bool has_peer_in = (_w != 0);
@@ -2601,7 +2630,7 @@ pace_reduce_scatter_tma_ring(
                                 }
                                 cached_data_sig = v;
                             }
-                        } else if (tid == 1ULL) {
+                        } else if (tid == 32ULL) {
                             if (!is_final_out && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
                                 const uint64_t need_ack = ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL;
                                 if (cached_ack_sig < need_ack) {
@@ -2718,12 +2747,9 @@ pace_reduce_scatter_tma_ring(
                         gstart, my_segs,
                         [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
                             (void)rdma_recv_seq;
-                            const size_t seg_u_off =
-                                (lead_units > 0)
-                                    ? ((s_idx == 0) ? sm_u_start : (sm_u_start + lead_units + (s_idx - 1ULL) * eff_slot_units))
-                                    : (sm_u_start + s_idx * eff_slot_units);
-                            const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
-                            const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                            size_t seg_u_off = 0ULL;
+                            size_t seg_units = 0ULL;
+                            get_seg_range(s_idx, seg_u_off, seg_units);
                             const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
                             const bool has_peer_in = (_w != 0);
                             const bool is_final_out = (_w == kNumRanks - 1);
@@ -2772,11 +2798,9 @@ pace_reduce_scatter_tma_ring(
         rs_for_each_sn<kNumNodes, kRdmaRing, (kRdmaOpt >= 1)>(
             gstart, my_segs,
             [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
-                const size_t seg_u_off = (lead_units > 0)
-                                             ? ((s_idx == 0) ? sm_u_start : (sm_u_start + lead_units + (s_idx - 1ULL) * eff_slot_units))
-                                             : (sm_u_start + s_idx * eff_slot_units);
-                const size_t seg_cap = (lead_units > 0 && s_idx == 0) ? lead_units : eff_slot_units;
-                const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
+                size_t seg_u_off = 0ULL;
+                size_t seg_units = 0ULL;
+                get_seg_range(s_idx, seg_u_off, seg_units);
                 const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
 
                 const bool has_peer_in = (_w != 0);
@@ -2790,12 +2814,13 @@ pace_reduce_scatter_tma_ring(
                                       ? ((rank + 1 + _w) % kNumRanks)
                                       : ((rank - 1 - _w + 2 * kNumRanks) % kNumRanks);
 
-                if (threadIdx.x == 0) {
+                if (tid == 0ULL) {
                     if (has_peer_in) {
                         rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
                             gin_tx, data_sig_idx, rdma_recv_sig, rank, rdma_prev, cuda_device_id, "_w", _w,
                             devComm, local_rank, node_id, arrival_sig_base, round_n);
                     }
+                } else if (tid == 32ULL) {
                     if (!is_final_out && ack_before >= static_cast<uint64_t>(kRdmaRing)) {
                         rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
                             gin_rx, ack_sig_idx, ack_before - static_cast<uint64_t>(kRdmaRing) + 1ULL,

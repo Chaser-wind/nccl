@@ -310,6 +310,12 @@ void launch_rs_rdma_drain_barrier(
         cuda_device_id);
 }
 
+bool is_rs_env_explicit(const char* name) {
+    const char* env = std::getenv(name);
+    return env != nullptr && env[0] != '\0' &&
+           std::strcmp(env, "auto") != 0 && std::strcmp(env, "AUTO") != 0;
+}
+
 int resolve_rs_int_env(const char* name, int default_val, int max_val) {
     const char* env = std::getenv(name);
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
@@ -591,7 +597,9 @@ std::string build_rs_cfg_preamble(
     bool rdma_direct_pw = false,
     bool rdma_ring_pw = false,
     bool rdma_no_exit_ack = false,
-    bool rdma_ring_ginpw = false) {
+    bool rdma_ring_ginpw = false,
+    bool rdma_ring_tail64 = false,
+    int rdma_ring_dt_threads = 256) {
     return std::format(
         "#include <cstddef>\n"
         "#include <cstdint>\n"
@@ -638,6 +646,8 @@ std::string build_rs_cfg_preamble(
         "#define PACE_RS_HAS_RDMA_RING_PW 1\n"
         "#define PACE_RS_HAS_RDMA_NO_EXIT_ACK 1\n"
         "#define PACE_RS_HAS_RDMA_RING_GINPW 1\n"
+        "#define PACE_RS_HAS_RDMA_RING_TAIL64 1\n"
+        "#define PACE_RS_HAS_RDMA_RING_DT_THREADS 1\n"
         "namespace pace_rs_cfg {{\n"
         "constexpr bool kInIsBF16 = {};\n"
         "constexpr bool kWireBF16 = {};\n"
@@ -701,6 +711,8 @@ std::string build_rs_cfg_preamble(
         "constexpr bool kRdmaRingPw = {};\n"
         "constexpr bool kRdmaNoExitAck = {};\n"
         "constexpr bool kRdmaRingGinPw = {};\n"
+        "constexpr bool kRdmaRingTail64 = {};\n"
+        "constexpr int kRdmaRingDtThreads = {};\n"
         "}}  // namespace pace_rs_cfg\n",
         in_is_bf16 ? "true" : "false",
         wire_bf16 ? "true" : "false",
@@ -763,7 +775,9 @@ std::string build_rs_cfg_preamble(
         rdma_direct_pw ? "true" : "false",
         rdma_ring_pw ? "true" : "false",
         rdma_no_exit_ack ? "true" : "false",
-        rdma_ring_ginpw ? "true" : "false");
+        rdma_ring_ginpw ? "true" : "false",
+        rdma_ring_tail64 ? "true" : "false",
+        rdma_ring_dt_threads);
 }
 
 }  // namespace
@@ -881,7 +895,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
     constexpr int kRsMultimemThreads = 256;
     const size_t full_slot_bytes = (use_wg ? static_cast<size_t>(kRSRingWarpGroups) : 1ULL) * slot_bytes;
     const size_t mm_per_sm_sig_bytes =
-        (((static_cast<size_t>(std::max(0, nvl_ring)) * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t)) + 127ULL) / 128ULL) * 128ULL;
+        (((static_cast<size_t>(std::max<int>(0, nvl_ring)) * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t)) + 127ULL) / 128ULL) * 128ULL;
     const bool mm_sig_fits =
         (kRsMultimemSigOffset + kRsMultimemFoldSigReserve + static_cast<size_t>(num_sms) * mm_per_sm_sig_bytes)
         <= (4ULL * 1024ULL * 1024ULL);
@@ -1452,18 +1466,31 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (rdma_direct_thr && (rdma_direct_pipe || rdma_direct_pw))
                 ? ((device_smem >= 131072 + 16384) ? 131072 : ((device_smem >= 65536 + 16384) ? 65536 : 0))
                 : 0;
+        const int default_rdma_ring_dt = 1;
         const int rdma_ring_thr_env =
-            (std::getenv("PACE_RS_RDMA_RING_DIRECT_THR") != nullptr)
-                ? resolve_rs_int_env("PACE_RS_RDMA_RING_DIRECT_THR", /*default_val=*/1, /*max_val=*/1)
-                : resolve_rs_int_env("PACE_RS_RDMA_RING_THR", /*default_val=*/1, /*max_val=*/1);
+            is_rs_env_explicit("PACE_RS_RDMA_RING_DT")
+                ? resolve_rs_int_env("PACE_RS_RDMA_RING_DT", /*default_val=*/default_rdma_ring_dt, /*max_val=*/1)
+                : (is_rs_env_explicit("PACE_RS_RDMA_RING_DIRECT_THR")
+                       ? resolve_rs_int_env("PACE_RS_RDMA_RING_DIRECT_THR", /*default_val=*/default_rdma_ring_dt, /*max_val=*/1)
+                       : resolve_rs_int_env("PACE_RS_RDMA_RING_THR", /*default_val=*/default_rdma_ring_dt, /*max_val=*/1));
         const bool rdma_ring_thr =
             is_pure_rdma && (!rdma_direct) && (rdma_ring_thr_env != 0);
+        const int rdma_ring_dt_threads_req =
+            rdma_ring_thr
+                ? resolve_rs_int_env("PACE_RS_RDMA_RING_DT_THREADS", /*default_val=*/256, /*max_val=*/512)
+                : 256;
+        const int rdma_ring_dt_threads = (rdma_ring_dt_threads_req >= 512) ? 512 : 256;
         const bool rdma_ring_pw =
             rdma_ring_thr &&
             (resolve_rs_int_env("PACE_RS_RDMA_RING_PW", /*default_val=*/1, /*max_val=*/1) != 0);
+        const int default_rdma_ring_lead64 =
+            (rdma_ring_thr && total_in_bytes > 96ULL * 1024ULL * 1024ULL) ? 1 : 0;
         const bool rdma_ring_lead64 =
             rdma_ring_thr &&
-            (resolve_rs_int_env("PACE_RS_RDMA_RING_LEAD64", /*default_val=*/0, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_RDMA_RING_LEAD64", /*default_val=*/default_rdma_ring_lead64, /*max_val=*/1) != 0);
+        const bool rdma_ring_tail64 =
+            rdma_ring_thr &&
+            (resolve_rs_int_env("PACE_RS_RDMA_RING_TAIL64", /*default_val=*/0, /*max_val=*/1) != 0);
         const int rdma_lead_kb =
             (is_pure_rdma && (!rdma_direct) && (!rdma_ring_thr))
                 ? resolve_rs_int_env("PACE_RS_RDMA_LEAD_KB", /*default_val=*/0, /*max_val=*/256)
@@ -1474,9 +1501,11 @@ void reduce_scatter_func(const int& type, const int& red_op,
         const bool rdma_no_exit_ack =
             is_pure_rdma &&
             (resolve_rs_int_env("PACE_RS_RDMA_NO_EXIT_ACK", /*default_val=*/1, /*max_val=*/1) != 0);
+        const int default_rdma_ring_ginpw =
+            (rdma_ring_thr && total_in_bytes > 96ULL * 1024ULL * 1024ULL) ? 1 : 0;
         const bool rdma_ring_ginpw =
             is_pure_rdma && (!rdma_direct) &&
-            (resolve_rs_int_env("PACE_RS_RDMA_RING_GINPW", /*default_val=*/0, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_RDMA_RING_GINPW", /*default_val=*/default_rdma_ring_ginpw, /*max_val=*/1) != 0);
         if (nlr4_thread_ring || rdma_ring_thr) {
             tma_num_wg = 1;
             smem_bytes = 0;
@@ -1510,7 +1539,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             nlr4_thread_ring ? 512 :
             rdma_direct_pw ? 416 :
             rdma_direct_thr ? rdma_direct_threads :
-            rdma_ring_thr ? (rdma_ring_pw ? 288 : 256) :
+            rdma_ring_thr ? (rdma_ring_dt_threads + (rdma_ring_pw ? 32 : 0)) :
             peer_pull ? 352 :
             rdma_tma_ring_ginpw_active ? (tma_wg_threads + 32) :
             (tma_num_wg * tma_wg_threads);
@@ -1540,7 +1569,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
             ((rdma_direct_pw ? 1u : 0u) << 18u) |
             ((rdma_ring_pw ? 1u : 0u) << 19u) |
             ((rdma_no_exit_ack ? 1u : 0u) << 20u) |
-            ((rdma_ring_ginpw ? 1u : 0u) << 21u);
+            ((rdma_ring_ginpw ? 1u : 0u) << 21u) |
+            ((rdma_ring_tail64 ? 1u : 0u) << 22u) |
+            (((rdma_ring_thr && rdma_ring_dt_threads >= 512) ? 1u : 0u) << 23u);
         const uint32_t tma_cfg_mask =
             (static_cast<uint32_t>(out_mode & 3) << 0u) |
             (static_cast<uint32_t>(tma_num_wg & 3) << 2u) |
@@ -1554,13 +1585,18 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (static_cast<uint32_t>((rdma_direct_thr ? (rdma_direct_threads >> 8) : 0) & 3) << 26u) |
             (static_cast<uint32_t>((peer_pull ? (pp_prod_chunk_bytes >> 13) : 0) & 3) << 28u) |
             (static_cast<uint32_t>((rdma_direct_smem_bytes >> 16) & 3) << 30u);
+        const uint64_t tma_kb_mask =
+            (static_cast<uint64_t>(ring_sub_kb & 0x3FF) << 0u) |
+            (static_cast<uint64_t>((is_pure_rdma ? rdma_sub_kb : 0) & 0x7FF) << 10u) |
+            (static_cast<uint64_t>(peer_pull_sub_kb & 0x3FF) << 21u) |
+            (static_cast<uint64_t>(nlr4_sub_kb & 0x3FF) << 31u) |
+            (static_cast<uint64_t>(rdma_direct_sub_kb & 0x3FF) << 41u) |
+            (static_cast<uint64_t>(rdma_lead_kb & 0x1FF) << 51u);
         const std::string tag = std::format(
-            "pace_rs_tma_v11_nl{}_nr{}_nvr{}_rr{}_sb{}_nsm{}_f{:x}_r{:x}_kb{}_{}_{}_{}_{}_{}",
+            "pace_rs_tma_v12_l{}_r{}_v{}_d{}_s{:x}_m{}_f{:x}_c{:x}_k{:x}",
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes, num_sms,
-            tma_flag_mask, tma_cfg_mask,
-            ring_sub_kb, is_pure_rdma ? rdma_sub_kb : 0, peer_pull_sub_kb,
-            nlr4_sub_kb, rdma_direct_sub_kb, rdma_lead_kb);
-        HOST_ASSERT(tag.size() < 140);
+            tma_flag_mask, tma_cfg_mask, tma_kb_mask);
+        HOST_ASSERT(tag.size() < 96);
 
         std::string source = build_rs_cfg_preamble(
             in_is_bf16, wire_bf16, use_mul, out_mode,
@@ -1579,7 +1615,8 @@ void reduce_scatter_func(const int& type, const int& red_op,
             rdma_direct_thr, rdma_direct_threads, rdma_ring_thr, rdma_ring_lead64,
             /*mm_tma_prods=*/1, /*mm_cons_threads=*/0, /*mm_min_poll=*/false,
             rdma_direct_sub_kb, rdma_direct_pipe, rdma_direct_smem_bytes, rdma_lead_kb, rdma_agg,
-            rdma_direct_pw, rdma_ring_pw, rdma_no_exit_ack, rdma_ring_ginpw);
+            rdma_direct_pw, rdma_ring_pw, rdma_no_exit_ack, rdma_ring_ginpw,
+            rdma_ring_tail64, rdma_ring_dt_threads);
         source += "#include <pace_jit/rs/rs_tma_ring_kernel.cuh>\n";
 
         if (is_pure_rdma) {

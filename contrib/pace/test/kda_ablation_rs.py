@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 10 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 11 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -60,10 +60,13 @@ MANAGED_ENV_VARS = (
     "PACE_RS_RDMA_DIRECT_PIPE",
     "PACE_RS_RDMA_DIRECT_PW",
     "PACE_RS_RDMA_DIRECT_SUB_KB",
+    "PACE_RS_RDMA_RING_DT",
     "PACE_RS_RDMA_RING_THR",
     "PACE_RS_RDMA_RING_DIRECT_THR",
     "PACE_RS_RDMA_RING_PW",
     "PACE_RS_RDMA_RING_LEAD64",
+    "PACE_RS_RDMA_RING_TAIL64",
+    "PACE_RS_RDMA_RING_DT_THREADS",
     "PACE_RS_RDMA_COMP_WARPS",
     "PACE_RS_GIN_OPT",
     "PACE_RS_GIN_SPLIT_CTX",
@@ -223,95 +226,113 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "rdma2x4":
         return 16, [
             (
-                "W9_ref (exack1, ginpw0)",
+                "W10_tma_ref",
                 {
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "0",
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "0",
+                    "PACE_RS_RDMA_RING_DIRECT_THR": "0",
+                    "PACE_RS_RDMA_RING_THR": "0",
                     "PACE_RS_RDMA_RING_GINPW": "0",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
                 },
             ),
             (
-                "W10_auto",
+                "W11_auto",
                 {},
             ),
             (
-                "W10_no_exack_only",
+                "W11_dt_512k_l0_t0",
                 {
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
                     "PACE_RS_RDMA_RING_GINPW": "0",
-                },
-            ),
-            (
-                "W10_tma_ginpw_256k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "0",
-                    "PACE_RS_RDMA_RING_THR": "0",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_RDMA_SUB_KB": "256",
-                },
-            ),
-            (
-                "W10_tma_ginpw_512k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "0",
-                    "PACE_RS_RDMA_RING_THR": "0",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "0",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
                     "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
                 },
             ),
             (
-                "W10_dt_ginpw_128k",
+                "W11_dt_512k_l64_t0",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_RING_DT": "1",
                     "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_RDMA_SUB_KB": "128",
-                },
-            ),
-            (
-                "W10_dt_ginpw_256k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_RDMA_SUB_KB": "256",
-                },
-            ),
-            (
-                "W10_dt_ginpw_512k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_RING_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_RING_PW": "1",
-                    "PACE_RS_RDMA_RING_GINPW": "1",
-                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "0",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
                     "PACE_RS_RDMA_SUB_KB": "512",
-                },
-            ),
-            (
-                "W10_dir_pw_48k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_DIRECT_PW": "1",
-                    "PACE_RS_RDMA_DIRECT_SUB_KB": "48",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
                 },
             ),
             (
-                "W10_dir_pw_128k",
+                "W11_dt_512k_l64_t64",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_DIRECT_PW": "1",
-                    "PACE_RS_RDMA_DIRECT_SUB_KB": "128",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "1",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                },
+            ),
+            (
+                "W11_dt_256k_l64_t64",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "1",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
+                    "PACE_RS_RDMA_SUB_KB": "256",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                },
+            ),
+            (
+                "W11_dt512t_512k_l64",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "512",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                },
+            ),
+            (
+                "W11_dt_512k_l64_ginpw1",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_GINPW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                    "PACE_RS_RDMA_NO_EXIT_ACK": "1",
+                },
+            ),
+            (
+                "W11_dt_all_sizes",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_RING_DT": "1",
+                    "PACE_RS_RDMA_RING_PW": "1",
+                    "PACE_RS_RDMA_RING_LEAD64": "1",
+                    "PACE_RS_RDMA_RING_TAIL64": "0",
+                    "PACE_RS_RDMA_RING_DT_THREADS": "256",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
                 },
             ),
@@ -352,14 +373,18 @@ def verify_fsdp2_and_bf16(
     world_size: int,
     label: str,
     check_all_dtypes: bool = False,
+    topo: str = "",
 ) -> None:
     torch.manual_seed(1234 + rank)
     align = comm.out_numel_alignment()
+    is_rdma = topo == "rdma2x4"
+    bf16_sizes = (16, 64, 256) if is_rdma else (16, 64)
+    bf16_reps = 4 if is_rdma else 2
 
-    # 1. Pure BF16 SUM at 16 MiB and 64 MiB (2 consecutive calls per size to verify signal/step reuse)
-    for check_mib in (16, 64):
+    # 1. Pure BF16 SUM (4x consecutive per size on rdma2x4 across 16/64/256 MiB)
+    for check_mib in bf16_sizes:
         shard_chk = aligned_shard_elems(check_mib * 1024 * 1024, 2, world_size, align)
-        for rep in range(2):
+        for rep in range(bf16_reps):
             x_bf16 = torch.randn(world_size, shard_chk, dtype=torch.bfloat16, device="cuda") * (0.1 * (rep + 1))
             ref_bf16 = torch.empty(shard_chk, dtype=torch.bfloat16, device="cuda")
             dist.reduce_scatter_tensor(ref_bf16, x_bf16.view(-1), op=dist.ReduceOp.SUM, group=group)
@@ -377,29 +402,32 @@ def verify_fsdp2_and_bf16(
                 f"max_diff={(out_bf16 - ref_bf16).abs().max().item():.6f}"
             )
 
-    shard_16m = aligned_shard_elems(16 * 1024 * 1024, 2, world_size, align)
-
-    # 2. FSDP2 fused bf16->fp32 AVG + post-scale (single tensor)
+    # 2. FSDP2 fused bf16->fp32 AVG + post-scale (single tensor; 4x consecutive across 16/64/256 MiB on rdma2x4)
     post_scale = 0.5
-    x_fsdp = torch.randn(world_size, shard_16m, dtype=torch.bfloat16, device="cuda") * 0.25
-    ref_fsdp = torch.empty(shard_16m, dtype=torch.float32, device="cuda")
-    dist.reduce_scatter_tensor(ref_fsdp, x_fsdp.float().view(-1), op=dist.ReduceOp.SUM, group=group)
-    ref_fsdp = (ref_fsdp / float(world_size)) * post_scale
+    fsdp_sizes = (16, 64, 256) if is_rdma else (16,)
+    fsdp_reps = 4 if is_rdma else 1
+    for check_mib in fsdp_sizes:
+        shard_fsdp = aligned_shard_elems(check_mib * 1024 * 1024, 2, world_size, align)
+        for rep in range(fsdp_reps):
+            x_fsdp = torch.randn(world_size, shard_fsdp, dtype=torch.bfloat16, device="cuda") * (0.25 * (1.0 + 0.1 * rep))
+            ref_fsdp = torch.empty(shard_fsdp, dtype=torch.float32, device="cuda")
+            dist.reduce_scatter_tensor(ref_fsdp, x_fsdp.float().view(-1), op=dist.ReduceOp.SUM, group=group)
+            ref_fsdp = (ref_fsdp / float(world_size)) * post_scale
 
-    out_fsdp = torch.empty(shard_16m, dtype=torch.float32, device="cuda")
-    comm.reduce_scatter(
-        x_fsdp,
-        red_op=dist.ReduceOp.AVG,
-        extra_mul=1.0,
-        extra_post_mul=post_scale,
-        out_dtype=torch.float32,
-        out=out_fsdp,
-    )
-    torch.cuda.synchronize()
-    assert torch.allclose(out_fsdp, ref_fsdp, rtol=2e-2, atol=2e-2), (
-        f"[{label}] FSDP2 bf16->fp32 AVG+post_scale mismatch: "
-        f"max_diff={(out_fsdp - ref_fsdp).abs().max().item():.6f}"
-    )
+            out_fsdp = torch.empty(shard_fsdp, dtype=torch.float32, device="cuda")
+            comm.reduce_scatter(
+                x_fsdp,
+                red_op=dist.ReduceOp.AVG,
+                extra_mul=1.0,
+                extra_post_mul=post_scale,
+                out_dtype=torch.float32,
+                out=out_fsdp,
+            )
+            torch.cuda.synchronize()
+            assert torch.allclose(out_fsdp, ref_fsdp, rtol=2e-2, atol=2e-2), (
+                f"[{label}] FSDP2 bf16->fp32 AVG+post_scale ({check_mib} MiB rep={rep}) mismatch: "
+                f"max_diff={(out_fsdp - ref_fsdp).abs().max().item():.6f}"
+            )
 
     # 3. FSDP2 fused bf16->fp32 AVG + post-scale (multi-tensor list)
     shard_2m = aligned_shard_elems(2 * 1024 * 1024, 2, world_size, align)
@@ -429,32 +457,34 @@ def verify_fsdp2_and_bf16(
         )
 
     if check_all_dtypes:
-        shard_4m = aligned_shard_elems(4 * 1024 * 1024, 4, world_size, align)
-        for in_dt, out_dt in (
-            (torch.bfloat16, torch.bfloat16),
-            (torch.bfloat16, torch.float32),
-            (torch.float32, torch.float32),
-            (torch.float32, torch.bfloat16),
-        ):
-            xin = torch.randn(world_size, shard_4m, dtype=in_dt, device="cuda") * 0.2
-            ref = torch.empty(shard_4m, dtype=torch.float32, device="cuda")
-            dist.reduce_scatter_tensor(ref, xin.float().view(-1), op=dist.ReduceOp.SUM, group=group)
-            ref = ((ref * 0.75) / float(world_size) * 1.25).to(out_dt)
+        dtype_check_mibs = (4, 128) if is_rdma else (4,)
+        for dt_mib in dtype_check_mibs:
+            shard_dt = aligned_shard_elems(dt_mib * 1024 * 1024, 4, world_size, align)
+            for in_dt, out_dt in (
+                (torch.bfloat16, torch.bfloat16),
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                xin = torch.randn(world_size, shard_dt, dtype=in_dt, device="cuda") * 0.2
+                ref = torch.empty(shard_dt, dtype=torch.float32, device="cuda")
+                dist.reduce_scatter_tensor(ref, xin.float().view(-1), op=dist.ReduceOp.SUM, group=group)
+                ref = ((ref * 0.75) / float(world_size) * 1.25).to(out_dt)
 
-            out = torch.empty(shard_4m, dtype=out_dt, device="cuda")
-            comm.reduce_scatter(
-                xin,
-                red_op=dist.ReduceOp.AVG,
-                extra_mul=0.75,
-                extra_post_mul=1.25,
-                out_dtype=out_dt,
-                out=out,
-            )
-            torch.cuda.synchronize()
-            assert torch.allclose(out.float(), ref.float(), rtol=2e-2, atol=2e-2), (
-                f"[{label}] dtype combo {in_dt}->{out_dt} mismatch: "
-                f"max_diff={(out.float() - ref.float()).abs().max().item():.6f}"
-            )
+                out = torch.empty(shard_dt, dtype=out_dt, device="cuda")
+                comm.reduce_scatter(
+                    xin,
+                    red_op=dist.ReduceOp.AVG,
+                    extra_mul=0.75,
+                    extra_post_mul=1.25,
+                    out_dtype=out_dt,
+                    out=out,
+                )
+                torch.cuda.synchronize()
+                assert torch.allclose(out.float(), ref.float(), rtol=2e-2, atol=2e-2), (
+                    f"[{label}] dtype combo {in_dt}->{out_dt} ({dt_mib} MiB) mismatch: "
+                    f"max_diff={(out.float() - ref.float()).abs().max().item():.6f}"
+                )
 
     dist.barrier()
 
@@ -597,16 +627,17 @@ def main() -> None:
         with pace_env(env_cfg):
             check_all = (
                 ("W10_auto" in label)
+                or ("W11_auto" in label)
                 or ("W10_nvls_opt1" in label)
                 or ("W10_nvls_opt4" in label)
                 or ("W10_sring_512k_spc2" in label)
-                or ("W10_tma_ginpw_256k" in label)
-                or ("W10_dt_ginpw_256k" in label)
-                or ("W10_dir_pw_48k" in label)
-                or ("W10_dir_pw_128k" in label)
+                or ("W11_dt_512k_l64_t64" in label)
+                or ("W11_dt512t_512k_l64" in label)
+                or ("W11_dt_512k_l64_ginpw1" in label)
+                or ("W11_dt_all_sizes" in label)
             )
             verify_fsdp2_and_bf16(
-                comm, group, rank, world_size, label, check_all_dtypes=check_all
+                comm, group, rank, world_size, label, check_all_dtypes=check_all, topo=topo
             )
             algbw_map: Dict[int, float] = {}
             for mib in SIZES_MIB:
@@ -659,7 +690,7 @@ def main() -> None:
             fsdp2_nccl_algbw[mib] = actual_bytes / (ms * 1e6)
 
     if rank == 0:
-        print(f"\n=== Track B Wave 10 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 11 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(

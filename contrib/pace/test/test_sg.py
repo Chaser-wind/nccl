@@ -120,6 +120,17 @@ def _run_strided_validator_checks():
     # input index appears in the message
     _expect_strided_error(v, base[:, :, ::2], 2, 'input 2')
 
+    # 0-SM SG: contiguous and strided-S pass, while strided-H and transposed are rejected (no silent .contiguous())
+    v0 = _make_sg_validator()
+    v0.config = CommConfig(slot_unroll=1024, nvl_ring_size=2, rdma_ring_size=0, num_sms=0)
+    v0._validate_sg_input(t, 0)
+    q_s0 = torch.empty((8, 3, 16, 16), dtype=torch.bfloat16)[:, 0, :, :]
+    v0._validate_sg_input(q_s0, 0)
+    q_h0 = torch.empty((8, 16, 3, 16), dtype=torch.bfloat16)[:, :, 0, :]
+    _expect_strided_error(v0, q_h0, 0, '0-SM SG requires stride.1.')
+    q_t0 = torch.empty((16, 8, 16), dtype=torch.bfloat16).transpose(0, 1)
+    _expect_strided_error(v0, q_t0, 0, '0-SM SG requires stride.1.')
+
 
 def test_main(args: argparse.Namespace, num_local_ranks: int, num_ranks: int, rank: int,
               seed: int, buffer: SGComm, group: dist.ProcessGroup):

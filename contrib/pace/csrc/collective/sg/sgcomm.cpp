@@ -353,7 +353,6 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         HOST_ASSERT((reinterpret_cast<int64_t>(o.data_ptr()) % sizeof(int4)) == 0);
         return o;
     };
-    std::vector<torch::Tensor> src_eff(num_tensors);
     for (int i = 0; i < num_tensors; ++i) {
         HOST_ASSERT(src[i].dim() == 3);
         if (size2 == 0) {
@@ -376,35 +375,33 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         HOST_ASSERT((src[i].stride(0) * esize) % sizeof(float4) == 0);
         HOST_ASSERT((reinterpret_cast<uintptr_t>(src[i].data_ptr()) % sizeof(float4)) == 0);
 
-        const bool zero_sm_strided_s_ok =
-            (src[i].stride(1) == src[i].size(2)) &&
-            (src[i].stride(0) >= src[i].size(1) * src[i].size(2));
-        if (comm.launch.num_sms == 0 && !zero_sm_strided_s_ok) {
-            c10::cuda::CUDAStreamGuard stream_guard(launch_stream);
-            src_eff[i] = src[i].contiguous();
-            src_eff[i].record_stream(launch_stream);
-            src_eff[i].record_stream(comm.launch.c1_stream);
-        } else {
-            src_eff[i] = src[i];
+        if (comm.launch.num_sms == 0) {
+            // 0-SM Copy Engine path supports contiguous and strided-S inputs only
+            // (stride(1) == size(2) && stride(0) >= size(1) * size(2)).
+            // Fail loudly instead of silently calling .contiguous().
+            const bool zero_sm_strided_s_ok =
+                (src[i].stride(1) == src[i].size(2)) &&
+                (src[i].stride(0) >= src[i].size(1) * src[i].size(2));
+            HOST_ASSERT(zero_sm_strided_s_ok);
         }
 
         std::vector<size_t> shape(4);
         if (scatter_dim == 0) {
             shape[0] = uint64_t(comm.topo.num_ranks);
-            shape[1] = uint64_t(src_eff[i].size(0) / comm.topo.num_ranks);
-            shape[2] = uint64_t(src_eff[i].size(1));
-            shape[3] = uint64_t(src_eff[i].size(2));
-            results[i] = alloc_or_adopt(i, {src_eff[i].size(0) / comm.topo.num_ranks, src_eff[i].size(1) * comm.topo.num_ranks, src_eff[i].size(2)});
-            rlayouts[i] = TensorLayout(results[i].data_ptr(), {uint64_t(src_eff[i].size(0) / comm.topo.num_ranks), uint64_t(comm.topo.num_ranks), uint64_t(src_eff[i].size(1)), uint64_t(src_eff[i].size(2))}, results[i].element_size(), gather_dim);
+            shape[1] = uint64_t(src[i].size(0) / comm.topo.num_ranks);
+            shape[2] = uint64_t(src[i].size(1));
+            shape[3] = uint64_t(src[i].size(2));
+            results[i] = alloc_or_adopt(i, {src[i].size(0) / comm.topo.num_ranks, src[i].size(1) * comm.topo.num_ranks, src[i].size(2)});
+            rlayouts[i] = TensorLayout(results[i].data_ptr(), {uint64_t(src[i].size(0) / comm.topo.num_ranks), uint64_t(comm.topo.num_ranks), uint64_t(src[i].size(1)), uint64_t(src[i].size(2))}, results[i].element_size(), gather_dim);
         } else {
-            shape[0] = uint64_t(src_eff[i].size(0));
+            shape[0] = uint64_t(src[i].size(0));
             shape[1] = uint64_t(comm.topo.num_ranks);
-            shape[2] = uint64_t(src_eff[i].size(1) / comm.topo.num_ranks);
-            shape[3] = uint64_t(src_eff[i].size(2));
-            results[i] = alloc_or_adopt(i, {src_eff[i].size(0) * comm.topo.num_ranks, src_eff[i].size(1) / comm.topo.num_ranks, src_eff[i].size(2)});
-            rlayouts[i] = TensorLayout(results[i].data_ptr(), {uint64_t(comm.topo.num_ranks), uint64_t(src_eff[i].size(0)), uint64_t(src_eff[i].size(1) / comm.topo.num_ranks), uint64_t(src_eff[i].size(2))}, results[i].element_size(), gather_dim);
+            shape[2] = uint64_t(src[i].size(1) / comm.topo.num_ranks);
+            shape[3] = uint64_t(src[i].size(2));
+            results[i] = alloc_or_adopt(i, {src[i].size(0) * comm.topo.num_ranks, src[i].size(1) / comm.topo.num_ranks, src[i].size(2)});
+            rlayouts[i] = TensorLayout(results[i].data_ptr(), {uint64_t(comm.topo.num_ranks), uint64_t(src[i].size(0)), uint64_t(src[i].size(1) / comm.topo.num_ranks), uint64_t(src[i].size(2))}, results[i].element_size(), gather_dim);
         }
-        layouts[i] = TensorLayout(src_eff[i].data_ptr(), shape, src_eff[i].element_size(), scatter_dim);
+        layouts[i] = TensorLayout(src[i].data_ptr(), shape, src[i].element_size(), scatter_dim);
         // Calculate total chunk bytes for kernel version
         total_chunk_bytes += align_up(layouts[i].get_total_bytes() / comm.topo.num_ranks, sizeof(int4));
     }
@@ -415,13 +412,13 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         // per-tensor in_stride_h_bytes = stride(1) * esize.
         args_host[i * 8 + 0] = reinterpret_cast<uint64_t>(layouts[i].get_base_ptr());
         args_host[i * 8 + 1] = static_cast<uint64_t>(layouts[i].get_X());
-        args_host[i * 8 + 2] = static_cast<uint64_t>(src_eff[i].stride(0)) * esize;
+        args_host[i * 8 + 2] = static_cast<uint64_t>(src[i].stride(0)) * esize;
         args_host[i * 8 + 3] = static_cast<uint64_t>(layouts[i].get_Z());
 
         // Output: [base_ptr, X, in_stride_h_bytes, Z (in bytes)]
         args_host[i * 8 + 4] = reinterpret_cast<uint64_t>(rlayouts[i].get_base_ptr());
         args_host[i * 8 + 5] = static_cast<uint64_t>(rlayouts[i].get_X());
-        args_host[i * 8 + 6] = static_cast<uint64_t>(src_eff[i].stride(1)) * esize;
+        args_host[i * 8 + 6] = static_cast<uint64_t>(src[i].stride(1)) * esize;
         args_host[i * 8 + 7] = static_cast<uint64_t>(rlayouts[i].get_Z());
     }
     // Device pointer in signal buffer (at SG_ARGS_OFFSET)
@@ -457,7 +454,7 @@ std::tuple<std::vector<torch::Tensor>, std::optional<EventHandle>> SGComm::Scatt
         }
         std::vector<uint64_t> src_row_strides(num_tensors);
         for (int i = 0; i < num_tensors; ++i) {
-            src_row_strides[i] = static_cast<uint64_t>(src_eff[i].stride(0)) * esize;
+            src_row_strides[i] = static_cast<uint64_t>(src[i].stride(0)) * esize;
         }
         scattergatherfunc(
             layouts, rlayouts, comm.buffer.gin_win, comm.buffer.data_buffer,

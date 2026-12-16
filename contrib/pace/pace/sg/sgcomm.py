@@ -183,6 +183,12 @@ class SGComm(BaseComm):
             reasons.append(f"stride(0)*element_size={st[0] * esize} (must be %{self._STRIDE_ALIGN} == 0)")
         if (t.data_ptr() % self._STRIDE_ALIGN) != 0:
             reasons.append(f"data_ptr()={t.data_ptr()} (must be %{self._STRIDE_ALIGN} == 0)")
+        cfg = getattr(self, "config", None)
+        if cfg is not None and cfg.num_sms == 0:
+            if st[1] != D:
+                reasons.append(f"0-SM SG requires stride(1)==size(2)={D}, got stride(1)=={st[1]} (no silent contiguous fallback)")
+            if st[0] < H * D:
+                reasons.append(f"0-SM SG requires stride(0)>=size(1)*size(2)={H * D}, got stride(0)=={st[0]} (no silent contiguous fallback)")
         if reasons:
             raise ValueError(
                 f"[SGComm] input {idx}: non-contiguous tensor does not satisfy the 3-D strided "

@@ -210,7 +210,9 @@ def test_legacy_files_removed_and_sg_cpp_clean():
     assert "comm.launch.c2_stream" in sgcomm_text
     assert "comm.launch.kernel_backend" in sgcomm_text
     assert "zero_sm_strided_s_ok" in sgcomm_text
-    assert "src_eff[i].stride(1)" in sgcomm_text
+    assert "HOST_ASSERT(zero_sm_strided_s_ok)" in sgcomm_text
+    assert "src[i].contiguous()" not in sgcomm_text
+    assert "src[i].stride(1)" in sgcomm_text
 
     print(f"[PASS] Legacy SG files removed; sg.cpp is pure C++20 and references {len(embedded)} valid JIT headers")
 

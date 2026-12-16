@@ -543,15 +543,18 @@ def main() -> None:
 
     # 2. Correctness + Benchmark all PACE A/B candidates
     results: List[Tuple[str, Dict[int, float]]] = []
+    comm_split_key = None
     for label, env_cfg in candidates:
         want_mm_comm = needs_multimem_comm(topo, env_cfg)
-        if want_mm_comm != comm_is_mm:
+        want_split_key = env_cfg.get("PACE_RS_GIN_SPLIT_CTX", "auto")
+        if want_mm_comm != comm_is_mm or want_split_key != comm_split_key:
             del comm
             torch.cuda.synchronize()
             dist.barrier()
             with pace_env({"PACE_RS_MULTIMEM": "1"} if want_mm_comm else {}):
                 comm = build_comm(topo, group, local_world_size, world_size, num_sms)
             comm_is_mm = want_mm_comm
+            comm_split_key = want_split_key
 
         with pace_env(env_cfg):
             check_all = (

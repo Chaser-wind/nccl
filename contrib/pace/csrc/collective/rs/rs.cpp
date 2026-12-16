@@ -497,7 +497,7 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (static_cast<size_t>(num_sms) * mm_ps_per_sm_sig_bytes <= 262144ULL);
         const bool mm_per_shard =
             mm_per_shard_fits &&
-            (resolve_rs_int_env("PACE_RS_MM_PER_SHARD", /*default_val=*/1, /*max_val=*/1) != 0);
+            (resolve_rs_int_env("PACE_RS_MM_PER_SHARD", /*default_val=*/0, /*max_val=*/1) != 0);
         const int mm_shard_group =
             mm_per_shard
                 ? std::max<int>(1, resolve_rs_int_env("PACE_RS_MM_SHARD_GROUP", /*default_val=*/1, /*max_val=*/16))

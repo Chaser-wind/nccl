@@ -236,13 +236,14 @@ int resolve_ag_direct_opt() {
     return env_is_true(env) ? 1 : 0;
 }
 
-int resolve_ag_ring_l2_hot(bool use_hypernode_direct, size_t total_gathered_bytes) {
+int resolve_ag_ring_l2_hot(bool single_node, bool use_hypernode_direct, size_t total_gathered_bytes) {
     const char* env = std::getenv("PACE_AG_RING_L2_HOT");
     if (env_is_auto(env)) {
         // Adaptive L2-hot gating for Ring / Dual-Ring: keep L2-hot for <= 128 MiB
         // (1x4 Dual-Ring hits 357.9 / 601.1 GB/s at 16M / 64M) and evict_first > 128 MiB
-        // to avoid L2 thrashing at 256M. Direct-Push stays L2-hot to lock in 2x4 IB wins.
-        if (!use_hypernode_direct && total_gathered_bytes > (128ull * 1024ull * 1024ull)) {
+        // to avoid L2 thrashing at 256M (restores 718 GB/s on 1x4 Direct-Push 256M).
+        // Multi-node IB Direct-Push stays L2-hot to lock in 2x4 IB wins.
+        if ((single_node || !use_hypernode_direct) && total_gathered_bytes > (128ull * 1024ull * 1024ull)) {
             return 0;
         }
         return 1;
@@ -1275,7 +1276,7 @@ void allgather_ring_func(
             : 0ull;
         const int direct_opt = use_hypernode_direct ? resolve_ag_direct_opt() : 1;
         const int direct_batch = use_hypernode_direct ? resolve_ag_direct_batch() : 0;
-        const int ring_l2_hot = resolve_ag_ring_l2_hot(use_hypernode_direct, total_gathered_bytes);
+        const int ring_l2_hot = resolve_ag_ring_l2_hot(single_node, use_hypernode_direct, total_gathered_bytes);
         const int ring_bidir_dual = use_peer_pull
             ? 0
             : resolve_ag_ring_bidir_dual(single_node, num_local_ranks, use_hypernode_direct, tma_wg);

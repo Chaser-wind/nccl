@@ -67,46 +67,29 @@ Measured on **NVIDIA GB300 NVL72** trays (4× GB300 per tray, NV18 NVLink / MNNV
 Comparison against raw NCCL collectives (`all_gather_into_tensor`, `reduce_scatter_tensor`, `all_to_all_single`, `batch_isend_irecv`) with **no** extra pre/post glue operations:
 
 *Buffer allocation & automatic SM backend dispatch*: At `Comm::Connect()` time, single-node communicators without NVLS take the zero-overhead IPC path (`cudaMalloc` + `cudaIpcMemHandle`), while multi-node or NVLS-enabled communicators allocate CUDA VMM buffers (`ncclMemAlloc` + `ncclCommWindowRegister`). At launch time, **NVLS Multimem** is selected orthogonally to `kernel_backend` when `multimem_ptr` is available and enabled (`auto` for `nvl_local_ranks >= 8`, overridable via `PACE_{AG,RS}_MULTIMEM` / `PACE_DISABLE_MULTIMEM`), automatically falling back when `multimem_ptr == nullptr`. Otherwise, `kernel_backend="auto"` selects **TMA** (`sm_90`/`sm_100+` except `sm_120`, 16B-aligned) or **ThreadCopy**:
-* **AG TMA**: auto-selects **1-hop Direct-Push TMA** for all NVLink domains (`nvl_local_ranks >= 2`, both single-node and multi-node NVL+IB) whenever per-peer slots fit, and **1-D TMA Ring** for `nvl_local_ranks == 1` (pure RDMA / single-rank) or tight-buffer fallback (overridable via `PACE_AG_HYPERNODE_DIRECT=0|1|auto`).
-* **RS TMA**: auto-selects **1-D TMA Ring** (`1×4`, `2×4 IB`, pure RDMA) and **Direct-Push TMA** on single-node hypernodes (`nvl_local_ranks > 8`) when NVLS Multimem is unavailable/disabled (overridable via `PACE_RS_HYPERNODE_DIRECT=0|1|auto`).
-* **SG**: auto-selects **3-D TMA** on Hopper/Blackwell and **ThreadCopy** elsewhere.
+* **AG** *(auto)*: on Blackwell (`sm_100a`) single-node NVLink/MNNVL, auto-selects **TMA Multicast NVLS** (`<= 128 MiB` on `NVL16`) / **Overlapped-Post-Warp `v8.u32` Simple-Ring** (`> 128 MiB` on `NVL16` and `> 32 MiB` on `1×4`, with 1-hop Direct-Push TMA for `<= 32 MiB` on `1×4`); on multi-node NVL+IB, auto-selects hybrid **NVLS (`<= 128 MiB`) + Direct-Push TMA (`> 128 MiB`)**; on pure RDMA (`p2p=1`), auto-selects **1-hop Direct-Push (`<= 32 MiB`) + 1-WG Ring-TMA (`> 32 MiB`)**.
+* **RS** *(auto)*: on Blackwell (`sm_100a`) single-node NVLink/MNNVL, auto-selects **NVLS Multimem (`<= 128 MiB` on `NVL16`) / Overlapped-Post-Warp `v8.u32` Simple-Ring (`> 128 MiB` on `NVL16` and `>= 16 MiB` on `1×4`)**; on `2×4` NVL+IB, auto-selects hybrid **multi-node NVLS (`<= 128 MiB`) + Ring-TMA (`> 128 MiB`)** with `THREAD`-sharing GIN; on pure RDMA (`p2p=1`), auto-selects **1-hop Direct-Push (`<= 32 MiB`) + 2-WG Direct-Thread `v8.u32` Ring (`> 32 MiB`)** with no-exit-ack pipelining.
+* **SG** *(auto)*: auto-selects **3-D/1-D Asymmetric Bulk TMA** with host tensor-map caching, out-of-order peer polling, async GIN TX/RX post warps, zero-SMEM `v8.u32` concurrent self-copy, and GB300 L2-aware buffer sizing (`u=6, R=4` = `100.7 MiB` on `2×4 IB`, streaming evict-first `u=8, R=8` on Pure RDMA).
+* **PP (`1F1B`)** *(auto)*: auto-selects **SM-TMA** on NVLink/MNNVL and **24-SM Split-TX/RX (48 GIN ctx) Lead-Chunk Peer-Ring SM-GIN** on IB/Pure RDMA.
 
 | Topology | Collective | Backend | 16 MiB (PACE / NCCL) | 64 MiB (PACE / NCCL) | 256 MiB (PACE / NCCL) |
 |---|---|---|---:|---:|---:|
-| **4×4 NVL16 Hypernode**<br>(`16× GB300`, `32 SM` vs NCCL `24–32 SM`) | **AG** | **NVLS Multimem** *(auto)* | **323.0** / 126.4 (**256%**) | 462.9 / 479.7 (96%) | 505.6 / 658.4 (77%) |
-| | | **Direct-Push TMA** *(non-NVLS auto)* | **300.8** / 126.4 (**238%**) | 471.2 / 479.7 (98%) | 549.8 / 658.4 (84%) |
-| | | TMA Ring / ThreadCopy Ring | 53.3 / 47.6 | 165.5 / 158.7 | 484.4 / 426.7 |
-| | **RS** | **NVLS Multimem** *(auto)* | **281.6** / 120.8 (**233%**) | **457.9** / 377.7 (**121%**) | 592.3 / 661.7 (90%) |
-| | | **Direct-Push TMA** *(non-NVLS auto)* | **222.4** / 120.8 (**184%**) | 330.0 / 377.7 (87%) | 432.7 / 661.7 (65%) |
-| | | TMA Ring / ThreadCopy Ring | 91.9 / 71.2 | 222.5 / 213.3 | 482.4 / 438.2 |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **245.2** / 78.2 (**314%**) | **455.1** / 319.8 (**142%**) | 601.0 / 615.1 (98%) |
-| | | ThreadCopy | **200.6** / 78.2 (**257%**) | **408.4** / 319.8 (**128%**) | 540.3 / 615.1 (88%) |
+| **4×4 NVL16 Hypernode**<br>(`16× GB300`, `32 SM` vs NCCL `24–32 SM`) | **AG** | **NVLS / Simple-Ring** *(auto)* | **339.9** / 127.3 (**267%**) | **516.7** / 483.8 (**107%**) | **676.3** / 661.3 (**102%**) |
+| | **RS** | **NVLS / Simple-Ring** *(auto)* | **293.0** / 136.4 (**215%**) | **462.9** / 379.5 (**122%**) | **684.7** / 660.1 (**104%**) |
+| | **SG** (`s0g1`) | **3-D / 1-D Bulk TMA** *(auto)* | **269.6** / 107.6 (**251%**) | **464.3** / 440.5 (**105%**) | **627.1** / 618.3 (**101%**) |
 | | **PP** (`1F1B`) | **SM-TMA** *(dev)* | **325.8** / 44.2 (**738%**) | **456.0** / 88.0 (**518%**) | **500.3** / 343.2 (**146%**) |
-| **1×4 NVLink**<br>(`4× GB300`, `32 SM` vs NCCL `32 SM`) | **AG** | **Direct-Push TMA** *(auto)* | **352.3** / 266.0 (**132%**) | 513.6 / 615.6 (83%) | 680.0 / 711.7 (96%) |
-| | | NVLS Multimem *(opt-in)* | **354.3** / 266.0 (**133%**) | 515.8 / 615.6 (84%) | 599.0 / 711.7 (84%) |
-| | | TMA Ring / ThreadCopy Ring | 209.6 / 209.2 | 519.5 / 505.2 | 677.0 / 675.9 |
-| | **RS** | **TMA Ring** *(auto)* | 249.3 / 269.9 (92%) | 449.9 / 618.2 (73%) | 628.2 / 689.0 (91%) |
-| | | NVLS Multimem *(opt-in)* | **286.3** / 269.9 (**106%**) | 454.9 / 618.2 (74%) | 582.4 / 689.0 (85%) |
-| | | ThreadCopy Ring | 231.9 / 269.9 (86%) | 495.9 / 618.2 (80%) | 649.2 / 689.0 (94%) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **312.9** / 173.0 (**181%**) | **550.9** / 539.5 (**102%**) | **700.4** / 643.9 (**109%**) |
-| | | ThreadCopy | **262.3** / 173.0 (**152%**) | 529.9 / 539.5 (98%) | **697.2** / 643.9 (**108%**) |
+| **1×4 NVLink**<br>(`4× GB300`, `32 SM` vs NCCL `32 SM`) | **AG** | **Direct-TMA / Simple-Ring** *(auto)* | **350.2** / 252.1 (**139%**) | **680.5** / 614.1 (**111%**) | **772.4** / 724.7 (**107%**) |
+| | **RS** | **Simple-Ring** *(auto)* | **286.6** / 236.8 (**121%**) | **654.5** / 617.7 (**106%**) | **779.4** / 693.2 (**112%**) |
+| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **318.0** / 166.6 (**191%**) | **543.7** / 535.3 (**102%**) | **704.8** / 642.7 (**110%**) |
 | | **PP** (`1F1B`) | **SM-TMA** *(dev)* | **322.1** / 124.9 (**258%**) | **457.8** / 167.5 (**273%**) | **503.6** / 342.3 (**147%**) |
-| **2×4 NVLink + IB RDMA**<br>(`8× GB300`, `16 SM` AG/SG, `32 SM` RS) | **AG** | **Direct-Push TMA** *(auto)* | **193.0** / 108.6 (**178%**) | **274.0** / 264.6 (**104%**) | **426.8** / 378.9 (**113%**) |
-| | | NVLS Multimem *(opt-in)* | **191.6** / 108.6 (**176%**) | **315.5** / 264.6 (**119%**) | 319.8 / 378.9 (84%) |
-| | | TMA Ring / ThreadCopy Ring | 96.9 / 89.1 | **273.1** / 256.3 | **387.8** / 364.1 |
-| | **RS** | **TMA Ring** *(auto)* | 116.8 / 159.1 (73%) | 243.6 / 301.6 (81%) | **446.0** / 378.1 (**118%**) |
-| | | NVLS Multimem *(opt-in)* | **186.9** / 159.1 (**117%**) | 274.9 / 301.6 (91%) | **388.6** / 378.1 (**103%**) |
-| | | ThreadCopy Ring | 100.8 / 159.1 (63%) | 240.6 / 301.6 (80%) | **441.2** / 378.1 (**117%**) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | **96.3** / 83.4 (**115%**) | 149.7 / 153.4 (98%) | 174.7 / 182.9 (96%) |
-| | | ThreadCopy | **92.3** / 83.4 (**111%**) | 147.1 / 153.4 (96%) | 168.4 / 182.9 (92%) |
-| | **PP** (`1F1B`) | **SM-GIN** *(dev)* | **95.5** / 78.3 (**122%**) | **97.7** / 80.6 (**121%**) | **98.1** / 79.1 (**124%**) |
-| **2×4 Pure RDMA**<br>(`p2p_domain_size=1` vs `NCCL_P2P_DISABLE=1`, `16 SM`) | **AG** | **TMA Ring** *(auto)* | 70.0 / 77.0 (91%) | **96.5** / 86.8 (**111%**) | **101.4** / 98.0 (**103%**) |
-| | | ThreadCopy Ring | 70.4 / 77.0 (91%) | **98.9** / 86.8 (**114%**) | **105.0** / 98.0 (**107%**) |
-| | **RS** | **TMA Ring** *(auto)* | 66.7 / 67.2 (99%) | 98.1 / 98.6 (99%) | 103.8 / 105.9 (98%) |
-| | | ThreadCopy Ring | 62.9 / 67.2 (94%) | 97.1 / 98.6 (98%) | 103.7 / 105.9 (98%) |
-| | **SG** (`s0g1`) | **3-D TMA** *(auto)* | 76.2 / 87.2 (87%) | 97.3 / 103.3 (94%) | 105.3 / 107.2 (98%) |
-| | | ThreadCopy | 66.7 / 87.2 (76%) | 91.4 / 103.3 (89%) | 102.2 / 107.2 (95%) |
-| | **PP** (`1F1B`) | **SM-GIN** *(dev)* | 73.1 / 77.8 (94%) | 85.1 / 85.4 (100%) | **89.3** / 86.3 (**104%**) |
+| **2×4 NVLink + IB RDMA**<br>(`8× GB300`, `16 SM` AG/SG, `32 SM` RS) | **AG** | **NVLS / Direct-TMA** *(auto)* | **203.4** / 157.8 (**129%**) | **325.9** / 293.5 (**111%**) | **424.5** / 379.0 (**112%**) |
+| | **RS** | **NVLS / Ring-TMA** *(auto)* | **170.6** / 158.0 (**108%**) | **341.1** / 303.7 (**112%**) | **449.5** / 378.4 (**119%**) |
+| | **SG** (`s0g1`) | **3-D / 1-D Bulk TMA** *(auto)* | **104.7** / 71.2 (**147%**) | **154.6** / 149.7 (**103%**) | **183.2** / 181.8 (**101%**) |
+| | **PP** (`1F1B`) | **SM-GIN (24 SM, 48 ctx)** *(auto)* | **83.6** / 49.8 (**168%**) | **92.4** / 82.7 (**112%**) | **96.4** / 66.8 (**144%**) |
+| **2×4 Pure RDMA**<br>(`p2p_domain_size=1` vs `NCCL_P2P_DISABLE=1`, `16 SM`) | **AG** | **Direct-Push / Ring-TMA** *(auto)* | **81.8** / 73.0 (**112%**) | **96.7** / 85.6 (**113%**) | **105.3** / 97.1 (**108%**) |
+| | **RS** | **Direct-Push / 2-WG DT Ring** *(auto)* | **78.8** / 74.0 (**106%**) | **99.5** / 98.2 (**101%**) | **106.1** / 105.9 (**100%**) |
+| | **SG** (`s0g1`) | **3-D / 1-D Bulk TMA** *(auto)* | **82.6** / 82.6 (**100%**) | 100.8 / 102.1 (99%) | **107.7** / 107.4 (**100%**) |
+| | **PP** (`1F1B`) | **SM-GIN (24 SM, 48 ctx)** *(auto)* | **85.6** / 81.2 (**105%**) | **93.9** / 92.9 (**101%**) | **96.5** / 95.7 (**101%**) |
 
 *(Note: on `1×4` GB300, pure NCCL's `NCCL_ALGO=NVLS` at `24 SM` measures `532.0` AG / `471.7` RS GB/s at 256 MiB while default NCCL selects `RING` at `32 SM`; PACE's tuned NVLS Multimem at `24–32 SM` reaches `514–599` AG / `532–582` RS GB/s. On dedicated communication streams where more SMs are available, increasing `num_sms=64` further lifts 256 MiB throughput to `636` AG / `625` RS / `629` SG on `4×4 NVL16` and `743` AG / `716` RS / `768` SG on `1×4`.)*
 
@@ -121,22 +104,22 @@ In real LLM training workloads, PyTorch + NCCL requires extra memory passes befo
 
 | Topology | Real Workload | 16 MiB (PACE / PyTorch+NCCL) | 64 MiB (PACE / PyTorch+NCCL) | 256 MiB (PACE / PyTorch+NCCL) |
 |---|---|---:|---:|---:|
-| **4×4 NVL16 Hypernode** (`32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **245.7** / 72.7 (**3.38×**) | **454.6** / 275.2 (**1.65×**) | **596.0** / 333.0 (**1.79×**) |
-| | **Ulysses-CP Bwd** (`post-permute`) | **250.6** / 65.4 (**3.83×**) | **454.2** / 259.9 (**1.75×**) | **597.7** / 302.0 (**1.98×**) |
-| | **FSDP2 AG** (8× `fp32→bf16`) | **288.5** / 41.2 (**7.00×**) | **439.2** / 162.0 (**2.71×**) | **486.5** / 324.2 (**1.50×**) |
-| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **133.5** / 49.7 (**2.69×**) | **243.3** / 160.1 (**1.52×**) | **300.4** / 215.0 (**1.40×**) |
-| **1×4 NVLink** (`32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **309.6** / 134.9 (**2.30×**) | **546.2** / 307.1 (**1.78×**) | **683.4** / 340.6 (**2.01×**) |
-| | **Ulysses-CP Bwd** (`post-permute`) | **310.0** / 118.1 (**2.62×**) | **548.3** / 286.1 (**1.92×**) | **692.8** / 311.0 (**2.23×**) |
-| | **FSDP2 AG** (8× `fp32→bf16`) | **184.9** / 52.4 (**3.53×**) | **433.1** / 196.4 (**2.21×**) | **544.2** / 329.3 (**1.65×**) |
-| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **136.0** / 67.5 (**2.02×**) | **267.2** / 192.1 (**1.39×**) | **318.0** / 217.9 (**1.46×**) |
-| **2×4 NVLink + IB RDMA** (`16–32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **96.0** / 84.2 (**1.14×**) | **148.9** / 126.9 (**1.17×**) | **174.1** / 146.2 (**1.19×**) |
-| | **Ulysses-CP Bwd** (`post-permute`) | **97.3** / 82.2 (**1.18×**) | **149.4** / 122.8 (**1.22×**) | **174.5** / 140.0 (**1.25×**) |
-| | **FSDP2 AG** (8× `fp32→bf16`) | **89.5** / 51.8 (**1.73×**) | **217.6** / 170.9 (**1.27×**) | **282.0** / 237.9 (**1.19×**) |
-| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **80.2** / 68.7 (**1.17×**) | **151.2** / 124.1 (**1.22×**) | **249.0** / 150.4 (**1.66×**) |
-| **2×4 Pure RDMA** (`p2p=1`, `16 SM`) | **Ulysses-CP Fwd** (`strided_H`) | 76.2 / 78.2 (0.97×) | **97.3** / 90.0 (**1.08×**) | **105.4** / 94.3 (**1.12×**) |
-| | **Ulysses-CP Bwd** (`post-permute`) | **76.2** / 76.4 (**1.00×**) | **96.3** / 88.3 (**1.09×**) | **105.4** / 89.9 (**1.17×**) |
-| | **FSDP2 AG** (8× `fp32→bf16`) | **65.1** / 48.1 (**1.35×**) | **94.6** / 71.8 (**1.32×**) | **103.7** / 84.6 (**1.23×**) |
-| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **39.0** / 38.4 (**1.02×**) | **49.2** / 47.2 (**1.04×**) | **52.2** / 48.8 (**1.07×**) |
+| **4×4 NVL16 Hypernode** (`32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **256.4** / 93.7 (**2.74×**) | **463.4** / 280.1 (**1.65×**) | **624.8** / 331.8 (**1.88×**) |
+| | **Ulysses-CP Bwd** (`post-permute`) | **268.2** / 92.6 (**2.90×**) | **463.7** / 258.5 (**1.79×**) | **627.1** / 300.1 (**2.09×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **265.3** / 44.3 (**5.98×**) | **392.4** / 189.9 (**2.07×**) | **583.0** / 326.1 (**1.79×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **144.3** / 60.4 (**2.39×**) | **237.7** / 191.5 (**1.24×**) | **325.4** / 288.2 (**1.13×**) |
+| **1×4 NVLink** (`32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **316.9** / 138.5 (**2.29×**) | **549.2** / 304.7 (**1.80×**) | **692.9** / 341.3 (**2.03×**) |
+| | **Ulysses-CP Bwd** (`post-permute`) | **318.8** / 124.0 (**2.57×**) | **550.1** / 284.7 (**1.93×**) | **698.5** / 311.1 (**2.25×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **190.0** / 49.8 (**3.82×**) | **433.2** / 189.8 (**2.28×**) | **546.8** / 329.4 (**1.66×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **142.1** / 67.2 (**2.12×**) | **268.6** / 191.0 (**1.41×**) | **322.2** / 218.4 (**1.48×**) |
+| **2×4 NVLink + IB RDMA** (`16–32 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **106.2** / 76.4 (**1.39×**) | **154.7** / 123.9 (**1.25×**) | **183.4** / 145.2 (**1.26×**) |
+| | **Ulysses-CP Bwd** (`post-permute`) | **104.6** / 78.3 (**1.34×**) | **155.0** / 120.4 (**1.29×**) | **182.9** / 139.1 (**1.31×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **190.4** / 53.0 (**3.59×**) | **315.1** / 149.9 (**2.10×**) | **279.2** / 236.8 (**1.18×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **112.4** / 55.1 (**2.04×**) | **196.3** / 124.4 (**1.58×**) | **252.8** / 149.7 (**1.69×**) |
+| **2×4 Pure RDMA** (`p2p=1`, `16 SM`) | **Ulysses-CP Fwd** (`strided_H`) | **82.1** / 70.3 (**1.17×**) | **100.8** / 89.9 (**1.12×**) | **107.6** / 93.7 (**1.15×**) |
+| | **Ulysses-CP Bwd** (`post-permute`) | **81.6** / 60.7 (**1.34×**) | **101.1** / 87.9 (**1.15×**) | **107.6** / 92.0 (**1.17×**) |
+| | **FSDP2 AG** (8× `fp32→bf16`) | **59.6** / 47.8 (**1.25×**) | **80.4** / 70.9 (**1.13×**) | **105.5** / 83.9 (**1.26×**) |
+| | **FSDP2 RS** (8× `bf16→fp32` AVG+scale) | **42.0** / 38.0 (**1.11×**) | **50.8** / 47.2 (**1.08×**) | **54.1** / 48.9 (**1.11×**) |
 
 ### 3. True 0-SM Multi-Node (`ib_verbs` vs `gin_cord`) & Peer Staging (`d2d_over_p2p`)
 

@@ -54,13 +54,21 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     const char* mm_env = std::getenv("PACE_AG_MULTIMEM");
     const bool mm_env_auto = (mm_env == nullptr || mm_env[0] == '\0'
                               || std::strcmp(mm_env, "auto") == 0 || std::strcmp(mm_env, "AUTO") == 0);
+    const bool mm_env_off = (mm_env != nullptr && (std::strcmp(mm_env, "0") == 0
+                             || std::strcmp(mm_env, "false") == 0 || std::strcmp(mm_env, "FALSE") == 0
+                             || std::strcmp(mm_env, "off") == 0 || std::strcmp(mm_env, "OFF") == 0));
     const char* nlr4_mm_env = std::getenv("PACE_AG_NLR4_MM_AUTO");
-    const bool nlr4_mm_on = (nlr4_mm_env != nullptr && (std::strcmp(nlr4_mm_env, "1") == 0
-                             || std::strcmp(nlr4_mm_env, "true") == 0 || std::strcmp(nlr4_mm_env, "TRUE") == 0
-                             || std::strcmp(nlr4_mm_env, "on") == 0 || std::strcmp(nlr4_mm_env, "ON") == 0));
-    comm.transport.multimem_env_name = (mm_env_auto && nlr4_mm_on && num_ranks == num_local_ranks && num_ranks >= 4)
-        ? "PACE_AG_NLR4_MM_AUTO"
-        : "PACE_AG_MULTIMEM";
+    const bool nlr4_mm_off = (nlr4_mm_env != nullptr && (std::strcmp(nlr4_mm_env, "0") == 0
+                              || std::strcmp(nlr4_mm_env, "false") == 0 || std::strcmp(nlr4_mm_env, "FALSE") == 0
+                              || std::strcmp(nlr4_mm_env, "off") == 0 || std::strcmp(nlr4_mm_env, "OFF") == 0));
+    const bool nlr4_mm_on = !nlr4_mm_off;
+    if (mm_env_auto && nlr4_mm_on && num_sms > 0 && num_ranks == num_local_ranks
+        && num_ranks >= 4 && num_ranks < 8) {
+        setenv("PACE_AG_INTERNAL_MM_AUTO_ON", "1", 1);
+        comm.transport.multimem_env_name = "PACE_AG_INTERNAL_MM_AUTO_ON";
+    } else {
+        comm.transport.multimem_env_name = "PACE_AG_MULTIMEM";
+    }
 
     // Defer buffer/gin_sigs sizing to post_connect_fn — runs in Connect()
     // AFTER the NCCL query sets the authoritative topo.nvl_local_ranks (which
@@ -71,16 +79,34 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     // the authoritative value post-Connect) — would set gin_sigs non-zero
     // (conservative num_nodes>1) for a hypernode where gdaki isn't set up.
     const int eng = std::max(1, num_sms);
-    comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p]() {
+    comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p, mm_env_auto, mm_env_off, nlr4_mm_on]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
         int eff_unroll = unroll;
-        if (num_sms > 0 && comm.topo.nvl_local_ranks >= 8) {
-            constexpr size_t kMinNvlRecvPerSm = 4ull * 1024ull * 1024ull;
-            const size_t min_slot_bytes = ceil_div<size_t>(kMinNvlRecvPerSm, static_cast<size_t>(R));
-            const int min_unroll = static_cast<int>(
-                ceil_div<size_t>(min_slot_bytes, sizeof(int4) * GIN_CTA_THREADS));
-            if (eff_unroll < min_unroll) {
-                eff_unroll = min_unroll;
+        if (num_sms > 0 && comm.topo.nvl_local_ranks >= 4) {
+            const char* mb_env = std::getenv("PACE_AG_MM_PER_SM_MB");
+            const bool nlr4_nvls_active = (comm.topo.nvl_local_ranks >= 8)
+                || (!mm_env_off && (!mm_env_auto || nlr4_mm_on));
+            int per_sm_mb = (num_nodes == 1)
+                ? (nlr4_nvls_active ? 8 : 0)
+                : ((comm.topo.nvl_local_ranks >= 8) ? 4 : 0);
+            if (mb_env != nullptr && mb_env[0] != '\0'
+                && std::strcmp(mb_env, "auto") != 0 && std::strcmp(mb_env, "AUTO") != 0) {
+                char* end = nullptr;
+                const long v = std::strtol(mb_env, &end, 10);
+                if (end != mb_env && *end == '\0' && v >= 0 && v <= 64) {
+                    per_sm_mb = static_cast<int>(v);
+                }
+            }
+            if (per_sm_mb > 0) {
+                const size_t min_nvl_recv_per_sm =
+                    static_cast<size_t>(per_sm_mb) * 1024ull * 1024ull;
+                const size_t min_slot_bytes =
+                    ceil_div<size_t>(min_nvl_recv_per_sm, static_cast<size_t>(R));
+                const int min_unroll = static_cast<int>(
+                    ceil_div<size_t>(min_slot_bytes, sizeof(int4) * GIN_CTA_THREADS));
+                if (eff_unroll < min_unroll) {
+                    eff_unroll = min_unroll;
+                }
             }
         }
         comm.launch.unroll = eff_unroll;

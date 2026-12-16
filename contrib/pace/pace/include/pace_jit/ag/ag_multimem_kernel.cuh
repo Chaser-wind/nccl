@@ -69,6 +69,9 @@
 #ifndef PACE_AG_MM_NO_BARRIER
 #define PACE_AG_MM_NO_BARRIER 0
 #endif
+#ifndef PACE_AG_MM_MIN_POLL
+#define PACE_AG_MM_MIN_POLL 0
+#endif
 
 namespace pace_jit::ag {
 
@@ -84,6 +87,7 @@ constexpr int kAgMmProdOut = PACE_AG_MM_PROD_OUT;
 constexpr int kAgMmL2Hot = PACE_AG_MM_L2_HOT;
 constexpr int kAgMmGinOpt = PACE_AG_MM_GIN_OPT;
 constexpr int kAgMmNoBarrierCfg = PACE_AG_MM_NO_BARRIER;
+constexpr int kAgMmMinPollCfg = PACE_AG_MM_MIN_POLL;
 constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
 constexpr int kAgMultimemWgThreads = 256;
 constexpr int kAgMultimemProdThreads = 256;
@@ -93,7 +97,8 @@ constexpr int kAgMultimemUnroll = 4;
 
 constexpr bool kAgMmUsePC = kSingleNode && (kNvlRing >= 2);
 constexpr bool kAgMmUseTma = kAgMmUsePC && (kAgMmTma != 0) && (kAgMmImap == kAgImapNone);
-constexpr bool kAgMmNoBarrier = kAgMmUseTma && (kAgMmNoBarrierCfg != 0);
+constexpr bool kAgMmMinPoll = kAgMmUsePC && (kAgMmMinPollCfg != 0);
+constexpr bool kAgMmNoBarrier = kAgMmUseTma && (!kAgMmMinPoll) && (kAgMmNoBarrierCfg != 0);
 constexpr int kAgMmEffConsMode = kAgMmUseTma ? kAgMmConsModeCfg : 0;
 constexpr bool kAgMmSingleWarpProd = kAgMmUseTma && (kAgMmEffConsMode == 3 || kAgMmEffConsMode == 4);
 constexpr bool kAgMmDirectThreadCons = kAgMmUseTma
@@ -106,7 +111,9 @@ constexpr int kAgMmConsT = kAgMmUseTma
            ? 480
            : ((kAgMmEffConsMode == 4)
                   ? 384
-                  : ((kAgMmEffConsMode == 2) ? 128 : ((kAgMmEffConsMode == 1) ? 64 : 448))))
+                  : ((kAgMmEffConsMode == 2 || kAgMmEffConsMode == 5)
+                         ? 128
+                         : ((kAgMmEffConsMode == 1) ? 64 : 448))))
     : (kAgMmUsePC ? kAgMultimemConsThreads : kAgMultimemWgThreads);
 constexpr int kAgMmLaunchThreads = kAgMmUsePC ? (kAgMmProdT + kAgMmConsT) : kAgMultimemWgThreads;
 
@@ -193,6 +200,53 @@ __device__ __forceinline__ uint32_t ag_mm_ld_acquire_sys_u32(const uint32_t* ptr
         : "l"(ptr)
         : "memory");
     return ret;
+}
+
+__device__ __forceinline__ uint64_t ag_mm_ld_reduce_acquire_sys_min_u64(const uint64_t* mm_ptr) {
+    uint64_t ret = 0;
+    asm volatile(
+        "multimem.ld_reduce.acquire.sys.global.min.u64 %0, [%1];"
+        : "=l"(ret)
+        : "l"(mm_ptr)
+        : "memory");
+    return ret;
+}
+
+template <bool kSingleNode, int kNumLocalRanks, int kNumNodes>
+__device__ __forceinline__ uint64_t ag_mm_wait_min_u64_ge(
+    const uint64_t* mm_ptr,
+    uint64_t target,
+    const char* tag,
+    ncclDevComm dev_comm,
+    int arrival_sig_base,
+    int round_n,
+    int rank,
+    uint32_t sm_id,
+    int cuda_device_id) {
+    const auto start_t = clock64();
+    uint64_t value = 0;
+    while ((value = ag_mm_ld_reduce_acquire_sys_min_u64(mm_ptr)) < target) {
+        if (clock64() - start_t > NUM_TIMEOUT_CYCLES) {
+            printf("[rank %d dev %d sm %u] ag_multimem %s min_u64 wait timeout: %llu !>= %llu\n",
+                   rank, cuda_device_id, sm_id, tag,
+                   static_cast<unsigned long long>(value),
+                   static_cast<unsigned long long>(target));
+#ifdef PACE_ARRIVAL_DEBUG
+            if constexpr (!kSingleNode) {
+                ::dump_arrival_status(dev_comm, kNumLocalRanks, kNumNodes,
+                                      rank % kNumLocalRanks, rank / kNumLocalRanks,
+                                      arrival_sig_base, round_n, rank, static_cast<int>(sm_id),
+                                      cuda_device_id);
+            }
+#else
+            (void)dev_comm;
+            (void)arrival_sig_base;
+            (void)round_n;
+#endif
+            __trap();
+        }
+    }
+    return value;
 }
 
 template <bool kSingleNode, int kNumLocalRanks, int kNumNodes>
@@ -426,10 +480,16 @@ pace_ag_multimem_kernel(
     static_assert(kSingleNode || kRdmaRing >= 1, "kRdmaRing must be >= 1 for multi-node");
 
     constexpr bool kUseProducerConsumer = kAgMmUsePC;
-    constexpr int kMmRing = (kUseProducerConsumer && kAgMmRingCfg >= 1 && kAgMmRingCfg <= kNvlRing)
+    constexpr size_t kNvlRecvArea = static_cast<size_t>(kNvlRing) * kSlotBytes;
+    constexpr int kMmRingMax = (kNvlRing > 8) ? kNvlRing : 8;
+    constexpr size_t kMmRingDiv = (kAgMmRingCfg > 0) ? static_cast<size_t>(kAgMmRingCfg) : 1ull;
+    constexpr bool kMmRingCfgValid =
+        (kAgMmRingCfg >= 1 && kAgMmRingCfg <= kMmRingMax)
+        && (((kNvlRecvArea / kMmRingDiv) & ~size_t(255))
+            >= (256ull * static_cast<size_t>(kNumLocalRanks)));
+    constexpr int kMmRing = (kUseProducerConsumer && kMmRingCfgValid)
         ? kAgMmRingCfg
         : kNvlRing;
-    constexpr size_t kNvlRecvArea = static_cast<size_t>(kNvlRing) * kSlotBytes;
     constexpr size_t kMmSlotBytes = (kNvlRecvArea / static_cast<size_t>(kMmRing)) & ~size_t(255);
     static_assert(kMmSlotBytes >= 256 && static_cast<size_t>(kMmRing) * kMmSlotBytes <= kNvlRecvArea,
                   "kMmSlotBytes must fit within nvl_recv area");
@@ -449,12 +509,21 @@ pace_ag_multimem_kernel(
     static_assert(!kAgMmSingleWarpProd || (kAgMmProdT == 32 && (kAgMmConsT == 480 || kAgMmConsT == 384)),
                   "Single-warp TMA Producer requires 32P + 480C/384C");
 
-    constexpr size_t kLegacySigU32 = static_cast<size_t>(kNvlRing) * 2ull;
-    constexpr size_t kNoBarSigU32 = static_cast<size_t>(kNumLocalRanks) + static_cast<size_t>(kNvlRing);
+    constexpr size_t kSigRingSlots = (kNvlRing > 8) ? static_cast<size_t>(kNvlRing) : 8ull;
+    static_assert(static_cast<size_t>(kMmRing) <= kSigRingSlots,
+                  "kMmRing must not exceed kSigRingSlots");
+    constexpr size_t kLegacySigU32 = kSigRingSlots * 2ull;
+    constexpr size_t kNoBarSigU32 = static_cast<size_t>(kNumLocalRanks) + kSigRingSlots;
     constexpr size_t kSigU32 = kAgMmNoBarrier ? kNoBarSigU32 : kLegacySigU32;
-    constexpr size_t kBaseSlotFieldOff = align_up<size_t>(kSigU32 * sizeof(uint32_t), 8ull);
-    constexpr size_t kPerSmSigBytes = align_up<size_t>(kBaseSlotFieldOff + sizeof(uint64_t), 128ull);
-    constexpr size_t kSigRegionOffset = kAgMmNoBarrier ? kAgMultimemNoBarSigOffset : kAgMultimemSigOffset;
+    constexpr size_t kBaseSlotFieldOff = kAgMmMinPoll
+        ? 120ull
+        : align_up<size_t>(kSigU32 * sizeof(uint32_t), 8ull);
+    constexpr size_t kPerSmSigBytes = kAgMmMinPoll
+        ? kAgMmMinPollSigPerSmBytes
+        : align_up<size_t>(kBaseSlotFieldOff + sizeof(uint64_t), 128ull);
+    constexpr size_t kSigRegionOffset = kAgMmMinPoll
+        ? kAgMmMinPollSigOffset
+        : (kAgMmNoBarrier ? kAgMultimemNoBarSigOffset : kAgMultimemSigOffset);
 
     const uint32_t sm_id = blockIdx.x;
     const uint32_t num_sms = gridDim.x;
@@ -467,12 +536,15 @@ pace_ag_multimem_kernel(
     extern __shared__ __align__(128) uint8_t s_mm_tma_buf[];
     constexpr int kProdStages = kAgMmUseTma ? kAgMmProdStages : 2;
     constexpr int kConsStages = kAgMmUseTma ? kAgMmConsStages : 2;
-    constexpr int kConsTmaWGs = (kAgMmEffConsMode == 2) ? 2 : ((kAgMmEffConsMode == 1) ? 1 : 0);
+    constexpr int kConsTmaWGs = (kAgMmEffConsMode == 5)
+        ? 4
+        : ((kAgMmEffConsMode == 2) ? 2 : ((kAgMmEffConsMode == 1) ? 1 : 0));
     __shared__ pace_jit::TmaRingMeta<kProdStages> s_prod_meta;
     __shared__ pace_jit::TmaRingMeta<kConsStages> s_cons_meta[kConsTmaWGs > 0 ? kConsTmaWGs : 1];
     __shared__ volatile int s_cons_peer_ring[kConsTmaWGs > 0 ? kConsTmaWGs : 1][kConsStages];
     __shared__ int s_mm_ready_list[2][kNumLocalRanks];
     __shared__ int s_mm_ready_cnt[2];
+    __shared__ uint64_t s_mm_min_prod;
 
     __shared__ uint64_t s_input_ptrs[kSingleTensor ? 1 : kAgMaxTensors];
     __shared__ uint64_t s_output_ptrs[kSingleTensor ? 1 : kAgMaxTensors];
@@ -545,14 +617,22 @@ pace_ag_multimem_kernel(
     uint8_t* mm_sig_block = mm_data_base + buffer_bytes + sm_sig_off;
 
     const uint32_t* local_data_sig = reinterpret_cast<const uint32_t*>(local_sig_block);
-    const uint32_t* local_ack_sig = local_data_sig + (kAgMmNoBarrier ? kNumLocalRanks : kNvlRing);
+    const uint32_t* local_ack_sig = local_data_sig + (kAgMmNoBarrier ? static_cast<size_t>(kNumLocalRanks) : kSigRingSlots);
     uint32_t* mm_data_sig = reinterpret_cast<uint32_t*>(mm_sig_block);
-    uint32_t* mm_ack_sig = mm_data_sig + (kAgMmNoBarrier ? kNumLocalRanks : kNvlRing);
+    uint32_t* mm_ack_sig = mm_data_sig + (kAgMmNoBarrier ? static_cast<size_t>(kNumLocalRanks) : kSigRingSlots);
     const uint32_t* local_peer_ready = local_data_sig;
     uint32_t* mm_peer_ready = mm_data_sig;
+    uint64_t* local_prod_step = reinterpret_cast<uint64_t*>(local_sig_block + 0ull);
+    uint64_t* local_cons_step = reinterpret_cast<uint64_t*>(local_sig_block + 64ull);
+    const uint64_t* mm_prod_step = reinterpret_cast<const uint64_t*>(mm_sig_block + 0ull);
+    const uint64_t* mm_cons_step = reinterpret_cast<const uint64_t*>(mm_sig_block + 64ull);
     uint64_t* local_base_slot_ptr = reinterpret_cast<uint64_t*>(local_sig_block + kBaseSlotFieldOff);
     (void)local_peer_ready;
     (void)mm_peer_ready;
+    (void)local_prod_step;
+    (void)local_cons_step;
+    (void)mm_prod_step;
+    (void)mm_cons_step;
 
     const uint64_t mm_base_slot = __ldg(local_base_slot_ptr);
 
@@ -821,6 +901,7 @@ pace_ag_multimem_kernel(
 
             auto run_direct_thread_consumer = [&]() {
                 constexpr int kNlrWords = (kNumLocalRanks + 63) / 64;
+                uint64_t cached_min_prod = 0;
                 for (uint64_t s = 0; s < sm_slots; ++s) {
                     const uint64_t nvl_step = mm_base_slot + s;
                     const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
@@ -876,14 +957,27 @@ pace_ag_multimem_kernel(
                             ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
                         }
                     } else {
-                        if (cons_tid == 0) {
-                            const uint32_t data_target =
-                                static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
-                            ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
-                                local_data_sig + m, data_target, "mm_data",
-                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        if constexpr (kAgMmMinPoll) {
+                            const uint64_t need_prod = nvl_step + 1ull;
+                            if (cached_min_prod < need_prod) {
+                                if (cons_tid == 0) {
+                                    s_mm_min_prod = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        mm_prod_step, need_prod, "mm_min_prod",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                ag_mm_wg_sync<kConsT>(2);
+                                cached_min_prod = s_mm_min_prod;
+                            }
+                        } else {
+                            if (cons_tid == 0) {
+                                const uint32_t data_target =
+                                    static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                                ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                    local_data_sig + m, data_target, "mm_data",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                            ag_mm_wg_sync<kConsT>(2);
                         }
-                        ag_mm_wg_sync<kConsT>(2);
 
                         for (int idx = 0; idx < kPeerCnt; ++idx) {
                             const int off_r = kFirstOff + ((idx + peer_rot) % kPeerCnt);
@@ -894,7 +988,11 @@ pace_ag_multimem_kernel(
 
                         ag_mm_wg_sync<kConsT>(2);
                         if (cons_tid == 0) {
-                            ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                            if constexpr (kAgMmMinPoll) {
+                                st_release_sys_global(local_cons_step, nvl_step + 1ull);
+                            } else {
+                                ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                            }
                         }
                     }
                 }
@@ -908,6 +1006,7 @@ pace_ag_multimem_kernel(
                             (kProdStages >= 4) ? static_cast<uint32_t>(kProdStages / 2) : 1u;
                         uint32_t load_iter = 0;
                         uint32_t store_iter = 0;
+                        uint64_t cached_min_cons = 0;
                         for (uint64_t s = 0; s < sm_slots; ++s) {
                             const uint64_t nvl_step = mm_base_slot + s;
                             const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
@@ -938,7 +1037,16 @@ pace_ag_multimem_kernel(
                                 load_one(load_c);
                             }
 
-                            if (ep > 1ull) {
+                            if constexpr (kAgMmMinPoll) {
+                                if (nvl_step >= static_cast<uint64_t>(kMmRing)) {
+                                    const uint64_t need_cons = nvl_step + 1ull - static_cast<uint64_t>(kMmRing);
+                                    if (cached_min_cons < need_cons) {
+                                        cached_min_cons = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                            mm_cons_step, need_cons, "mm_min_cons",
+                                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                    }
+                                }
+                            } else if (ep > 1ull) {
                                 const uint32_t ack_target =
                                     static_cast<uint32_t>((ep - 1ull) * static_cast<uint64_t>(kNumLocalRanks));
                                 ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
@@ -975,11 +1083,16 @@ pace_ag_multimem_kernel(
                             }
 
                             tma_store_wait_complete<0>();
-                            tma_store_gmem_fence<1>();
-                            if constexpr (kAgMmNoBarrier) {
-                                ag_mm_red_release_sys_add_u32(mm_peer_ready + local_rank);
+                            if constexpr (kAgMmMinPoll) {
+                                tma_store_gmem_fence<2>();
+                                st_relaxed_sys_global(local_prod_step, nvl_step + 1ull);
                             } else {
-                                ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                                tma_store_gmem_fence<1>();
+                                if constexpr (kAgMmNoBarrier) {
+                                    ag_mm_red_release_sys_add_u32(mm_peer_ready + local_rank);
+                                } else {
+                                    ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                                }
                             }
                         }
                     }
@@ -1010,6 +1123,7 @@ pace_ag_multimem_kernel(
             } else if (warp_id == 1) {
                 if (lane_id == 0) {
                     uint32_t store_iter = 0;
+                    uint64_t cached_min_cons = 0;
                     for (uint64_t s = 0; s < sm_slots; ++s) {
                         const uint64_t nvl_step = mm_base_slot + s;
                         const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
@@ -1018,7 +1132,16 @@ pace_ag_multimem_kernel(
                         const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
                         const uint64_t ep = nvl_step / static_cast<uint64_t>(kMmRing) + 1ull;
 
-                        if (ep > 1ull) {
+                        if constexpr (kAgMmMinPoll) {
+                            if (nvl_step >= static_cast<uint64_t>(kMmRing)) {
+                                const uint64_t need_cons = nvl_step + 1ull - static_cast<uint64_t>(kMmRing);
+                                if (cached_min_cons < need_cons) {
+                                    cached_min_cons = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        mm_cons_step, need_cons, "mm_min_cons",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                            }
+                        } else if (ep > 1ull) {
                             const uint32_t ack_target =
                                 static_cast<uint32_t>((ep - 1ull) * static_cast<uint64_t>(kNumLocalRanks));
                             ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
@@ -1070,16 +1193,239 @@ pace_ag_multimem_kernel(
                             mbarrier_arrive(&s_prod_meta.empty[done_stage]);
                         }
                         tma_store_wait_complete<0>();
-                        tma_store_gmem_fence<1>();
-                        if constexpr (kAgMmNoBarrier) {
-                            ag_mm_red_release_sys_add_u32(mm_peer_ready + local_rank);
+                        if constexpr (kAgMmMinPoll) {
+                            tma_store_gmem_fence<2>();
+                            st_relaxed_sys_global(local_prod_step, nvl_step + 1ull);
                         } else {
-                            ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                            tma_store_gmem_fence<1>();
+                            if constexpr (kAgMmNoBarrier) {
+                                ag_mm_red_release_sys_add_u32(mm_peer_ready + local_rank);
+                            } else {
+                                ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                            }
                         }
                     }
                 }
             } else if constexpr (kAgMmEffConsMode == 0) {
                 run_direct_thread_consumer();
+            } else if constexpr (kAgMmEffConsMode == 5) {
+                constexpr int kNlrWords = (kNumLocalRanks + 63) / 64;
+                constexpr int kConsWarps = 4;
+                constexpr int kKeep = (kConsStages >= 2) ? (kConsStages - 1) : 1;
+                const int cw = warp_id - 2;
+                const int my_peer_cnt = (kPeerCnt > cw)
+                    ? ((kPeerCnt - 1 - cw) / kConsWarps + 1)
+                    : 0;
+                uint8_t* cons_buf = s_mm_tma_buf
+                    + (static_cast<size_t>(kProdStages)
+                       + static_cast<size_t>(cw) * static_cast<size_t>(kConsStages))
+                          * static_cast<size_t>(kAgMmTmaChunk);
+                pace_jit::TmaRingMeta<kConsStages>& cmeta = s_cons_meta[cw];
+
+                uint32_t c_load_iter = 0;
+                uint32_t c_store_iter = 0;
+                uint64_t cached_min_prod = 0;
+                for (uint64_t s = 0; s < sm_slots; ++s) {
+                    const uint64_t nvl_step = mm_base_slot + s;
+                    const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
+                    const size_t bytes_local = static_cast<size_t>(
+                        ag_min<uint64_t>(static_cast<uint64_t>(sub_bytes), sm_byte_end - v_off));
+                    const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
+                    const uint8_t* local_slot_base =
+                        buf.nvl_recv + static_cast<size_t>(m) * kMmSlotBytes;
+                    const uint32_t num_chunks = static_cast<uint32_t>(
+                        ceil_div<size_t>(bytes_local, static_cast<size_t>(kAgMmTmaChunk)));
+
+                    if constexpr (kAgMmNoBarrier) {
+                        if (lane_id == 0 && my_peer_cnt > 0) {
+                            const uint32_t want_step = static_cast<uint32_t>(nvl_step + 1ull);
+                            AgBitset<kNlrWords> done_bits;
+                            done_bits.clear();
+                            int done_cnt = 0;
+                            auto bt = clock64();
+                            while (done_cnt < my_peer_cnt) {
+                                bool progressed = false;
+                                for (int idx = cw; idx < kPeerCnt; idx += kConsWarps) {
+                                    const int off_r = kFirstOff + ((idx + peer_rot) % kPeerCnt);
+                                    const int r = (local_rank + off_r) % kNumLocalRanks;
+                                    if (done_bits.test(r)) continue;
+                                    const uint32_t val = ag_mm_ld_acquire_sys_u32(local_peer_ready + r);
+                                    if (static_cast<uint32_t>(val - want_step) > 0x7FFFFFFFu) continue;
+                                    done_bits.set(r);
+                                    ++done_cnt;
+                                    progressed = true;
+                                    if (c_store_iter > 0u) {
+                                        tma_store_wait<0>();
+                                    }
+                                    const uint8_t* peer_src =
+                                        local_slot_base + static_cast<size_t>(r) * kSubBytes;
+                                    auto load_peer_chunk = [&](uint32_t c) {
+                                        const size_t off =
+                                            static_cast<size_t>(c) * static_cast<size_t>(kAgMmTmaChunk);
+                                        const int bytes = static_cast<int>(
+                                            ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
+                                        const uint32_t stage = c_load_iter % static_cast<uint32_t>(kConsStages);
+                                        uint8_t* smem_slot = cons_buf
+                                            + static_cast<size_t>(stage) * static_cast<size_t>(kAgMmTmaChunk);
+                                        mbarrier_arrive_and_expect_tx(&cmeta.full[stage], bytes);
+                                        tma_load_1d(smem_slot, peer_src + off, &cmeta.full[stage],
+                                                    bytes, /*evict_first=*/(kAgMmL2Hot == 0));
+                                        ++c_load_iter;
+                                    };
+                                    const uint32_t pre =
+                                        ag_min<uint32_t>(num_chunks, static_cast<uint32_t>(kConsStages));
+                                    uint32_t load_c = 0;
+                                    for (; load_c < pre; ++load_c) {
+                                        load_peer_chunk(load_c);
+                                    }
+                                    for (uint32_t c = 0; c < num_chunks; ++c) {
+                                        const uint32_t stage = c_store_iter % static_cast<uint32_t>(kConsStages);
+                                        const uint32_t phase =
+                                            (c_store_iter / static_cast<uint32_t>(kConsStages)) & 1u;
+                                        mbarrier_wait_parity(&cmeta.full[stage], phase);
+                                        const uint8_t* smem_slot = cons_buf
+                                            + static_cast<size_t>(stage) * static_cast<size_t>(kAgMmTmaChunk);
+                                        const size_t off =
+                                            static_cast<size_t>(c) * static_cast<size_t>(kAgMmTmaChunk);
+                                        const int bytes = static_cast<int>(
+                                            ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
+                                        mm_tma_store_output_chunk(smem_slot, r, v_off + off, bytes);
+                                        tma_commit_group();
+                                        ++c_store_iter;
+                                        if (c >= static_cast<uint32_t>(kKeep) && load_c < num_chunks) {
+                                            tma_store_wait<kKeep>();
+                                            load_peer_chunk(load_c++);
+                                        }
+                                    }
+                                }
+                                if (progressed) {
+                                    bt = clock64();
+                                } else if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                    printf("[rank %d dev %d sm %u] ag_multimem nobar4w timeout cw=%d want=%u done=%d/%d\n",
+                                           rank, cuda_device_id, sm_id, cw, want_step, done_cnt, my_peer_cnt);
+                                    __trap();
+                                }
+                            }
+                        }
+                        ag_mm_wg_sync<kConsT>(2);
+                        if (cw == 0 && lane_id == 0) {
+                            ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                        }
+                    } else {
+                        if constexpr (kAgMmMinPoll) {
+                            const uint64_t need_prod = nvl_step + 1ull;
+                            if (cached_min_prod < need_prod) {
+                                if (cw == 0 && lane_id == 0) {
+                                    s_mm_min_prod = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        mm_prod_step, need_prod, "mm_min_prod",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                                ag_mm_wg_sync<kConsT>(2);
+                                cached_min_prod = s_mm_min_prod;
+                            }
+                        } else {
+                            if (cw == 0 && lane_id == 0) {
+                                const uint64_t ep = nvl_step / static_cast<uint64_t>(kMmRing) + 1ull;
+                                const uint32_t data_target =
+                                    static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                                ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                    local_data_sig + m, data_target, "mm_data",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                            ag_mm_wg_sync<kConsT>(2);
+                        }
+
+                        if (lane_id == 0 && my_peer_cnt > 0) {
+                            if (c_store_iter > 0u) {
+                                tma_store_wait<0>();
+                            }
+                            const uint32_t total_chunks = static_cast<uint32_t>(my_peer_cnt) * num_chunks;
+                            uint32_t lp_idx = 0;
+                            uint32_t lc = 0;
+                            int l_r = (local_rank + kFirstOff + ((cw + peer_rot) % kPeerCnt)) % kNumLocalRanks;
+                            const uint8_t* l_src = local_slot_base + static_cast<size_t>(l_r) * kSubBytes;
+
+                            auto load_next = [&]() {
+                                const size_t off =
+                                    static_cast<size_t>(lc) * static_cast<size_t>(kAgMmTmaChunk);
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
+                                const uint32_t stage = c_load_iter % static_cast<uint32_t>(kConsStages);
+                                uint8_t* smem_slot = cons_buf
+                                    + static_cast<size_t>(stage) * static_cast<size_t>(kAgMmTmaChunk);
+                                mbarrier_arrive_and_expect_tx(&cmeta.full[stage], bytes);
+                                tma_load_1d(smem_slot, l_src + off, &cmeta.full[stage],
+                                            bytes, /*evict_first=*/(kAgMmL2Hot == 0));
+                                ++c_load_iter;
+                                if (++lc == num_chunks) {
+                                    lc = 0;
+                                    ++lp_idx;
+                                    if (lp_idx < static_cast<uint32_t>(my_peer_cnt)) {
+                                        const int idx = cw + static_cast<int>(lp_idx) * kConsWarps;
+                                        const int off_r = kFirstOff + ((idx + peer_rot) % kPeerCnt);
+                                        l_r = (local_rank + off_r) % kNumLocalRanks;
+                                        l_src = local_slot_base + static_cast<size_t>(l_r) * kSubBytes;
+                                    }
+                                }
+                            };
+
+                            const uint32_t pre =
+                                ag_min<uint32_t>(total_chunks, static_cast<uint32_t>(kConsStages));
+                            uint32_t load_k = 0;
+                            for (; load_k < pre; ++load_k) {
+                                load_next();
+                            }
+
+                            uint32_t sp_idx = 0;
+                            uint32_t sc = 0;
+                            int s_r = (local_rank + kFirstOff + ((cw + peer_rot) % kPeerCnt)) % kNumLocalRanks;
+                            for (uint32_t k = 0; k < total_chunks; ++k) {
+                                const uint32_t stage = c_store_iter % static_cast<uint32_t>(kConsStages);
+                                const uint32_t phase =
+                                    (c_store_iter / static_cast<uint32_t>(kConsStages)) & 1u;
+                                mbarrier_wait_parity(&cmeta.full[stage], phase);
+                                const uint8_t* smem_slot = cons_buf
+                                    + static_cast<size_t>(stage) * static_cast<size_t>(kAgMmTmaChunk);
+                                const size_t off =
+                                    static_cast<size_t>(sc) * static_cast<size_t>(kAgMmTmaChunk);
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
+                                mm_tma_store_output_chunk(smem_slot, s_r, v_off + off, bytes);
+                                tma_commit_group();
+                                ++c_store_iter;
+
+                                if (k >= static_cast<uint32_t>(kKeep) && load_k < total_chunks) {
+                                    tma_store_wait<kKeep>();
+                                    load_next();
+                                    ++load_k;
+                                }
+
+                                if (++sc == num_chunks) {
+                                    sc = 0;
+                                    ++sp_idx;
+                                    if (sp_idx < static_cast<uint32_t>(my_peer_cnt)) {
+                                        const int idx = cw + static_cast<int>(sp_idx) * kConsWarps;
+                                        const int off_r = kFirstOff + ((idx + peer_rot) % kPeerCnt);
+                                        s_r = (local_rank + off_r) % kNumLocalRanks;
+                                    }
+                                }
+                            }
+                        }
+
+                        ag_mm_wg_sync<kConsT>(2);
+                        if (cw == 0 && lane_id == 0) {
+                            if constexpr (kAgMmMinPoll) {
+                                st_release_sys_global(local_cons_step, nvl_step + 1ull);
+                            } else {
+                                ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                            }
+                        }
+                    }
+                }
+                if (lane_id == 0 && c_store_iter > 0u) {
+                    tma_store_wait_complete<0>();
+                    tma_store_gmem_fence<1>();
+                }
             } else {
                 constexpr int kNlrWords = (kNumLocalRanks + 63) / 64;
                 const int c_warp = warp_id - 2;
@@ -1095,19 +1441,55 @@ pace_ag_multimem_kernel(
                 pace_jit::TmaRingMeta<kConsStages>& cmeta = s_cons_meta[cwg];
 
                 if (!is_cstore) {
-                    if (lane_id == 0) {
-                        uint32_t c_load_iter = 0;
-                        for (uint64_t s = 0; s < sm_slots; ++s) {
-                            const uint64_t nvl_step = mm_base_slot + s;
-                            const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
-                            const size_t bytes_local = static_cast<size_t>(
-                                ag_min<uint64_t>(static_cast<uint64_t>(sub_bytes), sm_byte_end - v_off));
-                            const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
-                            const uint8_t* local_slot_base =
-                                buf.nvl_recv + static_cast<size_t>(m) * kMmSlotBytes;
-                            const uint32_t num_chunks = static_cast<uint32_t>(
-                                ceil_div<size_t>(bytes_local, static_cast<size_t>(kAgMmTmaChunk)));
+                    uint32_t c_load_iter = 0;
+                    uint64_t cached_min_prod = 0;
+                    for (uint64_t s = 0; s < sm_slots; ++s) {
+                        const uint64_t nvl_step = mm_base_slot + s;
+                        const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
+                        const size_t bytes_local = static_cast<size_t>(
+                            ag_min<uint64_t>(static_cast<uint64_t>(sub_bytes), sm_byte_end - v_off));
+                        const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
+                        const uint8_t* local_slot_base =
+                            buf.nvl_recv + static_cast<size_t>(m) * kMmSlotBytes;
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(bytes_local, static_cast<size_t>(kAgMmTmaChunk)));
 
+                        if constexpr (kAgMmMinPoll) {
+                            const uint64_t need_prod = nvl_step + 1ull;
+                            if (cached_min_prod < need_prod) {
+                                if constexpr (kConsTmaWGs > 1) {
+                                    if (cwg == 0 && lane_id == 0) {
+                                        s_mm_min_prod = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                            mm_prod_step, need_prod, "mm_min_prod",
+                                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                    }
+                                    ag_mm_wg_sync<kConsTmaWGs * 32>(3);
+                                    cached_min_prod = s_mm_min_prod;
+                                    ag_mm_wg_sync<kConsTmaWGs * 32>(3);
+                                } else if (lane_id == 0) {
+                                    cached_min_prod = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        mm_prod_step, need_prod, "mm_min_prod",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                            }
+                            if (lane_id == 0) {
+                                for (int idx = cwg; idx < kPeerCnt; idx += kConsTmaWGs) {
+                                    const int off_r = kFirstOff + ((idx + peer_rot) % kPeerCnt);
+                                    const int r = (local_rank + off_r) % kNumLocalRanks;
+                                    const uint8_t* peer_src =
+                                        local_slot_base + static_cast<size_t>(r) * kSubBytes;
+                                    for (uint32_t c = 0; c < num_chunks; ++c) {
+                                        const size_t off =
+                                            static_cast<size_t>(c) * static_cast<size_t>(kAgMmTmaChunk);
+                                        const int bytes = static_cast<int>(
+                                            ag_min<size_t>(static_cast<size_t>(kAgMmTmaChunk), bytes_local - off));
+                                        pace_jit::tma_ring_load_chunk<kConsStages>(
+                                            cmeta, cons_buf, static_cast<size_t>(kAgMmTmaChunk),
+                                            peer_src + off, bytes, c_load_iter++, /*evict_first=*/(kAgMmL2Hot == 0));
+                                    }
+                                }
+                            }
+                        } else if (lane_id == 0) {
                             if constexpr (kAgMmNoBarrier) {
                                 const uint32_t want_step = static_cast<uint32_t>(nvl_step + 1ull);
                                 AgBitset<kNlrWords> done_bits;
@@ -1255,10 +1637,18 @@ pace_ag_multimem_kernel(
                         if constexpr (kConsTmaWGs > 1) {
                             ag_mm_wg_sync<kConsTmaWGs * 32>(2);
                             if (cwg == 0 && lane_id == 0) {
-                                ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                                if constexpr (kAgMmMinPoll) {
+                                    st_release_sys_global(local_cons_step, nvl_step + 1ull);
+                                } else {
+                                    ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                                }
                             }
                         } else if (lane_id == 0) {
-                            ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                            if constexpr (kAgMmMinPoll) {
+                                st_release_sys_global(local_cons_step, nvl_step + 1ull);
+                            } else {
+                                ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                            }
                         }
                     }
                     if (lane_id == 0 && c_store_iter > 0u) {
@@ -1279,6 +1669,7 @@ pace_ag_multimem_kernel(
             //   Producer (256 threads): 1-shard multimem.st NVLink broadcast (+ own output)
             //   Consumer (256 threads): (Nlr-1)-shard local HBM drain -> output
             if (is_prod) {
+                uint64_t cached_min_cons = 0;
                 for (uint64_t s = 0; s < sm_slots; ++s) {
                     const uint64_t nvl_step = mm_base_slot + s;
                     const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
@@ -1287,12 +1678,23 @@ pace_ag_multimem_kernel(
                     const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
                     const uint64_t ep = nvl_step / static_cast<uint64_t>(kMmRing) + 1ull;
 
-                    if (prod_tid == 0 && ep > 1ull) {
-                        const uint32_t ack_target =
-                            static_cast<uint32_t>((ep - 1ull) * static_cast<uint64_t>(kNumLocalRanks));
-                        ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
-                            local_ack_sig + m, ack_target, "mm_ack",
-                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                    if (prod_tid == 0) {
+                        if constexpr (kAgMmMinPoll) {
+                            if (nvl_step >= static_cast<uint64_t>(kMmRing)) {
+                                const uint64_t need_cons = nvl_step + 1ull - static_cast<uint64_t>(kMmRing);
+                                if (cached_min_cons < need_cons) {
+                                    cached_min_cons = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                        mm_cons_step, need_cons, "mm_min_cons",
+                                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                                }
+                            }
+                        } else if (ep > 1ull) {
+                            const uint32_t ack_target =
+                                static_cast<uint32_t>((ep - 1ull) * static_cast<uint64_t>(kNumLocalRanks));
+                            ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                local_ack_sig + m, ack_target, "mm_ack",
+                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
                     }
                     ag_mm_wg_sync<kProdT>(1);
 
@@ -1304,10 +1706,16 @@ pace_ag_multimem_kernel(
 
                     ag_mm_wg_sync<kProdT>(1);
                     if (prod_tid == 0) {
-                        ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                        if constexpr (kAgMmMinPoll) {
+                            fence_acq_rel_sys();
+                            st_relaxed_sys_global(local_prod_step, nvl_step + 1ull);
+                        } else {
+                            ag_mm_red_release_sys_add_u32(mm_data_sig + m);
+                        }
                     }
                 }
             } else {
+                uint64_t cached_min_prod = 0;
                 for (uint64_t s = 0; s < sm_slots; ++s) {
                     const uint64_t nvl_step = mm_base_slot + s;
                     const uint64_t v_off = sm_byte_start + s * static_cast<uint64_t>(sub_bytes);
@@ -1316,14 +1724,27 @@ pace_ag_multimem_kernel(
                     const uint32_t m = static_cast<uint32_t>(nvl_step % static_cast<uint64_t>(kMmRing));
                     const uint64_t ep = nvl_step / static_cast<uint64_t>(kMmRing) + 1ull;
 
-                    if (cons_tid == 0) {
-                        const uint32_t data_target =
-                            static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
-                        ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
-                            local_data_sig + m, data_target, "mm_data",
-                            dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                    if constexpr (kAgMmMinPoll) {
+                        const uint64_t need_prod = nvl_step + 1ull;
+                        if (cached_min_prod < need_prod) {
+                            if (cons_tid == 0) {
+                                s_mm_min_prod = ag_mm_wait_min_u64_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                    mm_prod_step, need_prod, "mm_min_prod",
+                                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                            }
+                            ag_mm_wg_sync<kConsT>(2);
+                            cached_min_prod = s_mm_min_prod;
+                        }
+                    } else {
+                        if (cons_tid == 0) {
+                            const uint32_t data_target =
+                                static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                            ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                                local_data_sig + m, data_target, "mm_data",
+                                dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
+                        ag_mm_wg_sync<kConsT>(2);
                     }
-                    ag_mm_wg_sync<kConsT>(2);
 
                     const uint8_t* local_slot_base = buf.nvl_recv + static_cast<size_t>(m) * kMmSlotBytes;
                     const int t_start = kSingleTensor ? 0 : find_tensor_byte(v_off);
@@ -1336,25 +1757,31 @@ pace_ag_multimem_kernel(
 
                     ag_mm_wg_sync<kConsT>(2);
                     if (cons_tid == 0) {
-                        ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                        if constexpr (kAgMmMinPoll) {
+                            st_release_sys_global(local_cons_step, nvl_step + 1ull);
+                        } else {
+                            ag_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                        }
                     }
                 }
             }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            // Wait for all local peers' Consumers to finish reading every trailing slot
-            // so a subsequent call (same or different backend) cannot overwrite nvl_recv early.
-            const uint64_t check_cnt = ag_min<uint64_t>(sm_slots, static_cast<uint64_t>(kMmRing));
-            for (uint64_t j = 0; j < check_cnt; ++j) {
-                const uint64_t chk_step = mm_base_slot + sm_slots - 1ull - j;
-                const uint32_t chk_m = static_cast<uint32_t>(chk_step % static_cast<uint64_t>(kMmRing));
-                const uint64_t chk_ep = chk_step / static_cast<uint64_t>(kMmRing) + 1ull;
-                const uint32_t ack_target =
-                    static_cast<uint32_t>(chk_ep * static_cast<uint64_t>(kNumLocalRanks));
-                ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
-                    local_ack_sig + chk_m, ack_target, "mm_final_ack",
-                    dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+            if constexpr (!kAgMmMinPoll) {
+                // Wait for all local peers' Consumers to finish reading every trailing slot
+                // so a subsequent call (same or different backend) cannot overwrite nvl_recv early.
+                const uint64_t check_cnt = ag_min<uint64_t>(sm_slots, static_cast<uint64_t>(kMmRing));
+                for (uint64_t j = 0; j < check_cnt; ++j) {
+                    const uint64_t chk_step = mm_base_slot + sm_slots - 1ull - j;
+                    const uint32_t chk_m = static_cast<uint32_t>(chk_step % static_cast<uint64_t>(kMmRing));
+                    const uint64_t chk_ep = chk_step / static_cast<uint64_t>(kMmRing) + 1ull;
+                    const uint32_t ack_target =
+                        static_cast<uint32_t>(chk_ep * static_cast<uint64_t>(kNumLocalRanks));
+                    ag_mm_wait_sig_ge<kSingleNode, kNumLocalRanks, kNumNodes>(
+                        local_ack_sig + chk_m, ack_target, "mm_final_ack",
+                        dev_comm, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                }
             }
             st_na_global(local_base_slot_ptr, mm_base_slot + sm_slots);
         }

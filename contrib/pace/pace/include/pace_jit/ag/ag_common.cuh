@@ -186,7 +186,8 @@ struct SmBufferLayout {
 //   [1664 KiB, 1792 KiB): Direct-Thread 512T Pipelined Dual-Ring per-SM sigs + gstart (128B/SM)
 //   [1792 KiB, 2 MiB)   : Direct-Thread 512T 1-Hop Direct-Push per-SM peer sigs + gstart
 //   [2 MiB, 2.5 MiB)    : AG NVLS Multimem legacy barrier signals (kAgMultimemSigOffset = 2 MiB)
-//   [2.5 MiB, 3 MiB)    : AG NVLS Multimem lockless per-peer signals (kAgMultimemNoBarSigOffset = 2.5 MiB)
+//   [2.5 MiB, 2.75 MiB) : AG NVLS Multimem lockless per-peer signals (kAgMultimemNoBarSigOffset = 2.5 MiB)
+//   [2.75 MiB, 3 MiB)   : AG NVLS Multimem min.u64 credit signals (kAgMmMinPollSigOffset = 2.75 MiB)
 //   [3 MiB, 3.5 MiB)    : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
 //   [3.5 MiB, 3.75 MiB) : 1-Hop Direct-Push RDMA per-SM persistent uint64_t gstart[sm_id]
 //   [3.75 MiB, 4 MiB)   : 1-Hop L2-Hot Peer-Pull TMA per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
@@ -198,6 +199,8 @@ constexpr size_t kAgThrBidirSigOffset = 1664ull * 1024ull;
 constexpr size_t kAgThrBidirSigPerSmBytes = 128ull;
 constexpr size_t kAgThrDirectSigOffset = 1792ull * 1024ull;
 constexpr size_t kAgMultimemNoBarSigOffset = 2560ull * 1024ull;
+constexpr size_t kAgMmMinPollSigOffset = 2816ull * 1024ull;
+constexpr size_t kAgMmMinPollSigPerSmBytes = 128ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
@@ -207,8 +210,9 @@ static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
               && kAgThrDirectSigOffset < 2ull * 1024ull * 1024ull,
               "Dual-Ring/ThrBidir/ThrDirect signal offsets must be strictly ordered in (1 MiB, 2 MiB)");
 static_assert(2ull * 1024ull * 1024ull < kAgMultimemNoBarSigOffset
-              && kAgMultimemNoBarSigOffset < kAgDirectPeerSigOffset,
-              "kAgMultimemNoBarSigOffset must lie in (2 MiB, 3 MiB)");
+              && kAgMultimemNoBarSigOffset < kAgMmMinPollSigOffset
+              && kAgMmMinPollSigOffset < kAgDirectPeerSigOffset,
+              "kAgMultimemNoBarSigOffset / kAgMmMinPollSigOffset must lie in (2 MiB, 3 MiB)");
 static_assert(kAgDirectPeerSigOffset < kAgRdmaDirectGstartOffset
               && kAgRdmaDirectGstartOffset < kAgPeerPullSigOffset
               && kAgPeerPullSigOffset < kAgSignalBufferBytes,
@@ -224,6 +228,10 @@ __device__ __forceinline__ void fence_acq_rel_sys() {
 
 __device__ __forceinline__ void st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
     asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_release_sys_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
 }
 
 template <int kWords>

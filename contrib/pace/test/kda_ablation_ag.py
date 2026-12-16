@@ -48,6 +48,10 @@ ALL_KDA_ENV_KEYS = [
     "PACE_AG_RING_L2_HOT",
     "PACE_AG_RING_BIDIR",
     "PACE_AG_RING_WIN",
+    "PACE_AG_RING_THREAD",
+    "PACE_AG_THR_SUB_KB",
+    "PACE_AG_THR_L2_HOT",
+    "PACE_AG_THR_RING",
     "PACE_AG_NVL16_RING_THRESH_MB",
     "PACE_AG_NLR4_RING_THRESH_MB",
     "PACE_AG_IB_HYBRID_MB",
@@ -257,10 +261,35 @@ def bench_algbw(
 def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
     if topo == "nvl16":
         return [
-            ("W3_mm_96k_16c_ref", {
+            ("W4_tma_96k_ref", {
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_TMA": "1",
                 "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_auto", {}),
+            ("W5_v8cons480_96k_r2_nobar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_v8cons480_96k_r2_bar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
                 "PACE_AG_MM_RING": "2",
                 "PACE_AG_MM_SUB_KB": "96",
                 "PACE_AG_MM_CHUNK_KB": "16",
@@ -269,71 +298,10 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_L2_HOT": "1",
                 "PACE_AG_MM_NO_BARRIER": "0",
             }),
-            ("W4_auto", {}),
-            ("W4_nobar_96k_r2", {
+            ("W5_v8cons480_112k_r2_nobar", {
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "96",
-                "PACE_AG_MM_CHUNK_KB": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "1",
-                "PACE_AG_MM_L2_HOT": "1",
-                "PACE_AG_MM_NO_BARRIER": "1",
-            }),
-            ("W4_nobar_80k_r3", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "3",
-                "PACE_AG_MM_SUB_KB": "80",
-                "PACE_AG_MM_CHUNK_KB": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "1",
-                "PACE_AG_MM_L2_HOT": "1",
-                "PACE_AG_MM_NO_BARRIER": "1",
-            }),
-            ("W4_nobar_64k_r4", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "4",
-                "PACE_AG_MM_SUB_KB": "64",
-                "PACE_AG_MM_CHUNK_KB": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "1",
-                "PACE_AG_MM_L2_HOT": "1",
-                "PACE_AG_MM_NO_BARRIER": "1",
-            }),
-            ("W4_nobar_96k_r2_po0", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "2",
-                "PACE_AG_MM_SUB_KB": "96",
-                "PACE_AG_MM_CHUNK_KB": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "0",
-                "PACE_AG_MM_L2_HOT": "1",
-                "PACE_AG_MM_NO_BARRIER": "1",
-            }),
-            ("W4_nobar_80k_r3_po0", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
-                "PACE_AG_MM_RING": "3",
-                "PACE_AG_MM_SUB_KB": "80",
-                "PACE_AG_MM_CHUNK_KB": "16",
-                "PACE_AG_MM_GRAY": "1",
-                "PACE_AG_MM_PROD_OUT": "0",
-                "PACE_AG_MM_L2_HOT": "1",
-                "PACE_AG_MM_NO_BARRIER": "1",
-            }),
-            ("W4_nobar_112k_r2", {
-                "PACE_AG_MULTIMEM": "1",
-                "PACE_AG_MM_TMA": "1",
-                "PACE_AG_MM_CONS": "tma2",
+                "PACE_AG_MM_CONS": "3",
                 "PACE_AG_MM_RING": "2",
                 "PACE_AG_MM_SUB_KB": "112",
                 "PACE_AG_MM_CHUNK_KB": "16",
@@ -342,58 +310,103 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_L2_HOT": "1",
                 "PACE_AG_MM_NO_BARRIER": "1",
             }),
+            ("W5_v8cons480_128k_r2_nobar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "128",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_v8cons480_80k_r3_nobar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
+                "PACE_AG_MM_RING": "3",
+                "PACE_AG_MM_SUB_KB": "80",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_v8cons480_64k_r4_nobar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
+                "PACE_AG_MM_RING": "4",
+                "PACE_AG_MM_SUB_KB": "64",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_v8cons384_96k_r2_nobar", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "4",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "1",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
+            ("W5_v8cons480_96k_po0", {
+                "PACE_AG_MULTIMEM": "1",
+                "PACE_AG_MM_TMA": "1",
+                "PACE_AG_MM_CONS": "3",
+                "PACE_AG_MM_RING": "2",
+                "PACE_AG_MM_SUB_KB": "96",
+                "PACE_AG_MM_CHUNK_KB": "16",
+                "PACE_AG_MM_GRAY": "1",
+                "PACE_AG_MM_PROD_OUT": "0",
+                "PACE_AG_MM_L2_HOT": "1",
+                "PACE_AG_MM_NO_BARRIER": "1",
+            }),
         ]
     if topo == "nvl4":
         return [
-            ("baseline_direct", {
+            ("W4_bidir_tma_ref", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "1",
-                "PACE_AG_DIRECT_SLOT_KB": "0",
-                "PACE_AG_DIRECT_SUBSLOT": "0",
-                "PACE_AG_DIRECT_OPT": "0",
-                "PACE_AG_RING_L2_HOT": "0",
-                "PACE_AG_TMA_CHUNK_KB": "16",
-            }),
-            ("W4_auto", {}),
-            ("W4_bidir_adapt_l2", {
-                "PACE_AG_MULTIMEM": "0",
+                "PACE_AG_RING_THREAD": "0",
                 "PACE_AG_PEER_PULL": "0",
                 "PACE_AG_HYPERNODE_DIRECT": "0",
                 "PACE_AG_RING_BIDIR": "1",
                 "PACE_AG_RING_WIN": "0",
             }),
-            ("W4_bidir_evict", {
+            ("W5_auto", {}),
+            ("W5_thr_bidir_64k", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "0",
-                "PACE_AG_HYPERNODE_DIRECT": "0",
-                "PACE_AG_RING_BIDIR": "1",
-                "PACE_AG_RING_WIN": "0",
-                "PACE_AG_RING_L2_HOT": "0",
+                "PACE_AG_RING_THREAD": "1",
+                "PACE_AG_THR_SUB_KB": "64",
             }),
-            ("W4_peer_pull_128k", {
+            ("W5_thr_bidir_128k", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "1",
-                "PACE_AG_PEER_PULL_SUB_KB": "128",
-                "PACE_AG_PEER_PULL_CWG": "1",
+                "PACE_AG_RING_THREAD": "1",
+                "PACE_AG_THR_SUB_KB": "128",
             }),
-            ("W4_peer_pull_256k", {
+            ("W5_thr_bidir_256k", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "1",
-                "PACE_AG_PEER_PULL_SUB_KB": "256",
-                "PACE_AG_PEER_PULL_CWG": "1",
+                "PACE_AG_RING_THREAD": "1",
+                "PACE_AG_THR_SUB_KB": "256",
             }),
-            ("W4_peer_pull_64k", {
+            ("W5_thr_bidir_evict", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "1",
-                "PACE_AG_PEER_PULL_SUB_KB": "64",
-                "PACE_AG_PEER_PULL_CWG": "1",
+                "PACE_AG_RING_THREAD": "1",
+                "PACE_AG_THR_SUB_KB": "128",
+                "PACE_AG_THR_L2_HOT": "0",
             }),
-            ("W4_peer_pull_2wg", {
+            ("W5_thr_direct_push", {
                 "PACE_AG_MULTIMEM": "0",
-                "PACE_AG_PEER_PULL": "1",
-                "PACE_AG_PEER_PULL_SUB_KB": "128",
-                "PACE_AG_PEER_PULL_CWG": "2",
+                "PACE_AG_RING_THREAD": "2",
+                "PACE_AG_THR_SUB_KB": "128",
             }),
         ]
     if topo == "rdma2x4":
@@ -516,7 +529,7 @@ def main() -> None:
             dist.barrier(group=group)
 
     if rank == 0:
-        header = f"{'Candidate':<24} | {'16 MiB (GB/s / %NCCL)':>22} | {'64 MiB (GB/s / %NCCL)':>22} | {'256 MiB (GB/s / %NCCL)':>23}"
+        header = f"{'Candidate':<28} | {'16 MiB (GB/s / %NCCL)':>22} | {'64 MiB (GB/s / %NCCL)':>22} | {'256 MiB (GB/s / %NCCL)':>23}"
         print("\n" + header)
         print("-" * len(header))
         for name, bw_map in results:
@@ -525,7 +538,7 @@ def main() -> None:
                 bw = bw_map[mib]
                 pct = 100.0 * bw / nccl_bw[mib] if nccl_bw[mib] > 0 else 0.0
                 cols.append(f"{bw:7.1f} ({pct:5.1f}%)")
-            print(f"{name:<24} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
+            print(f"{name:<28} | {cols[0]:>22} | {cols[1]:>22} | {cols[2]:>23}")
         print("\nALL CORRECTNESS CHECKS PASSED (BF16 contiguous, multi-tensor, fp32->bf16 cast, consecutive calls).", flush=True)
 
     dist.destroy_process_group()

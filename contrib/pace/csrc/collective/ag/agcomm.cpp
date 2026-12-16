@@ -22,6 +22,7 @@
 #include "collective/ag/ag_zero_sm.cuh"
 #include "collective/ag/ag_ring.cuh"
 #include "device/configs.cuh"
+#include "util/math.hpp"
 #include "services/event.hpp"
 #include <unistd.h>
 #include <fcntl.h>
@@ -72,7 +73,18 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     const int eng = std::max(1, num_sms);
     comm.post_connect_fn = [this, unroll, num_sms, eng, R, d2d_over_p2p]() {
         const int num_nodes = comm.topo.num_ranks / comm.topo.nvl_local_ranks;
-        const size_t slot_bytes = sizeof(int4) * GIN_CTA_THREADS * unroll;
+        int eff_unroll = unroll;
+        if (num_sms > 0 && comm.topo.nvl_local_ranks >= 8) {
+            constexpr size_t kMinNvlRecvPerSm = 4ull * 1024ull * 1024ull;
+            const size_t min_slot_bytes = ceil_div<size_t>(kMinNvlRecvPerSm, static_cast<size_t>(R));
+            const int min_unroll = static_cast<int>(
+                ceil_div<size_t>(min_slot_bytes, sizeof(int4) * GIN_CTA_THREADS));
+            if (eff_unroll < min_unroll) {
+                eff_unroll = min_unroll;
+            }
+        }
+        comm.launch.unroll = eff_unroll;
+        const size_t slot_bytes = sizeof(int4) * GIN_CTA_THREADS * static_cast<size_t>(eff_unroll);
         // Buffer layout:
         //   num_sms == 0 -> cord path (single R x num_nodes data block,
         //                   send slot aliases recv_area[node_id]).

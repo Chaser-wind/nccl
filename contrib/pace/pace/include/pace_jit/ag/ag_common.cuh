@@ -23,6 +23,11 @@ __device__ __forceinline__ T ag_min(T a, T b) {
     return a < b ? a : b;
 }
 
+template <typename T>
+__device__ __forceinline__ T ag_max(T a, T b) {
+    return a > b ? a : b;
+}
+
 constexpr int kAgMaxTensors = 256;
 constexpr int kAgImapNone = 0;
 constexpr int kAgImapFp32ToBf16 = 1;
@@ -177,7 +182,9 @@ struct SmBufferLayout {
 // Signal buffer layout (total SIGNAL_BYTES = 4 MiB, zero-initialized at Connect):
 //   [0, ~128 KiB)       : p2p_ptrs[0..Nlr-1] + Ring NVL sigs / ThreadCopy Direct-Push sigs
 //   [1 MiB, 1.5 MiB)    : per-SM persistent uint64_t ring_gstart[sm_id]
-//   [1.5 MiB, 2 MiB)    : Bidirectional Dual-Ring TMA per-SM sigs + gstart (64B/SM)
+//   [1.5 MiB, 1664 KiB) : Bidirectional Dual-Ring TMA per-SM sigs + gstart (64B/SM)
+//   [1664 KiB, 1792 KiB): Direct-Thread 512T Pipelined Dual-Ring per-SM sigs + gstart (128B/SM)
+//   [1792 KiB, 2 MiB)   : Direct-Thread 512T 1-Hop Direct-Push per-SM peer sigs + gstart
 //   [2 MiB, 2.5 MiB)    : AG NVLS Multimem legacy barrier signals (kAgMultimemSigOffset = 2 MiB)
 //   [2.5 MiB, 3 MiB)    : AG NVLS Multimem lockless per-peer signals (kAgMultimemNoBarSigOffset = 2.5 MiB)
 //   [3 MiB, 3.5 MiB)    : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
@@ -187,13 +194,18 @@ constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
+constexpr size_t kAgThrBidirSigOffset = 1664ull * 1024ull;
+constexpr size_t kAgThrBidirSigPerSmBytes = 128ull;
+constexpr size_t kAgThrDirectSigOffset = 1792ull * 1024ull;
 constexpr size_t kAgMultimemNoBarSigOffset = 2560ull * 1024ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
 constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
 static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
-              && kAgDualRingSigOffset < 2ull * 1024ull * 1024ull,
-              "kAgDualRingSigOffset must lie in (1 MiB, 2 MiB)");
+              && kAgDualRingSigOffset < kAgThrBidirSigOffset
+              && kAgThrBidirSigOffset < kAgThrDirectSigOffset
+              && kAgThrDirectSigOffset < 2ull * 1024ull * 1024ull,
+              "Dual-Ring/ThrBidir/ThrDirect signal offsets must be strictly ordered in (1 MiB, 2 MiB)");
 static_assert(2ull * 1024ull * 1024ull < kAgMultimemNoBarSigOffset
               && kAgMultimemNoBarSigOffset < kAgDirectPeerSigOffset,
               "kAgMultimemNoBarSigOffset must lie in (2 MiB, 3 MiB)");
@@ -258,10 +270,32 @@ __device__ __forceinline__ uint64_t* ag_dual_ring_sig_block_local(
         + static_cast<size_t>(sm_id) * kAgDualRingSigPerSmBytes);
 }
 
+__device__ __forceinline__ uint64_t* ag_thr_bidir_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgThrBidirSigOffset
+        + static_cast<size_t>(sm_id) * kAgThrBidirSigPerSmBytes);
+}
+
 template <int kNumLocalRanks>
 constexpr size_t ag_direct_peer_sig_per_sm_bytes() {
     return align_up<size_t>(
         (static_cast<size_t>(kNumLocalRanks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);
+}
+
+template <int kNumLocalRanks>
+constexpr size_t ag_thr_direct_sig_per_sm_bytes() {
+    return align_up<size_t>(
+        (static_cast<size_t>(kNumLocalRanks) * 2ull + 2ull) * sizeof(uint64_t), 128ull);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* ag_thr_direct_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    constexpr size_t kPerSmBytes = ag_thr_direct_sig_per_sm_bytes<kNumLocalRanks>();
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgThrDirectSigOffset
+        + static_cast<size_t>(sm_id) * kPerSmBytes);
 }
 
 template <int kNumLocalRanks>

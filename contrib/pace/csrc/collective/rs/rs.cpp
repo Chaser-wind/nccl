@@ -1448,7 +1448,9 @@ void reduce_scatter_func(const int& type, const int& red_op,
             (resolve_rs_int_env("PACE_RS_GIN_SPLIT_CTX", /*default_val=*/default_gin_split_ctx, /*max_val=*/1) != 0);
         const bool gin_skip_credit_safe =
             (num_nodes > 1) && (rdma_ring * std::max<int>(1, num_nodes - 1) < 512);
-        const int default_gin_skip_credit = (is_pure_rdma && gin_opt != 0) ? 1 : 0;
+        // Keep default 0: unconditional SKIP_AVAILABILITY_CHECK skips SCQ polling
+        // and overflows the 1024-WQE send queue on sustained runs.
+        const int default_gin_skip_credit = 0;
         const bool gin_skip_credit =
             gin_skip_credit_safe &&
             (resolve_rs_int_env("PACE_RS_GIN_SKIP_CREDIT", /*default_val=*/default_gin_skip_credit, /*max_val=*/1) != 0);

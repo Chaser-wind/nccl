@@ -170,7 +170,7 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 if (ib_u > 0) {
                     eff_unroll = ib_u;
                 } else if (ib_u < 0 && tma_opt != 0 && comm.topo.num_ranks <= 32) {
-                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 16);
+                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 12);
                     const int target_alloc_u = (ib_large_u > 0) ? std::max<int>(8, ib_large_u) : 8;
                     if (eff_unroll == 16 || eff_unroll == 32) {
                         eff_unroll = target_alloc_u;

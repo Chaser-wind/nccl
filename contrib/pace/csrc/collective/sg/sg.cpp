@@ -1756,7 +1756,9 @@ void SgEnvCache::reload() {
     ooo_recv = (parse_env_int("PACE_SG_OOO_RECV", 1) != 0) ? 1 : 0;
     gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 2 : 0);
     gin_split_ctx_env = (parse_env_int("PACE_SG_GIN_SPLIT_CTX", tma_opt ? 1 : 0) != 0) ? 1 : 0;
-    gin_skip_credit_env = (parse_env_int("PACE_SG_GIN_SKIP_CREDIT", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+    // Keep default 0: unconditional SKIP_AVAILABILITY_CHECK skips SCQ polling
+    // and can overflow the send queue on sustained multi-iteration runs.
+    gin_skip_credit_env = (parse_env_int("PACE_SG_GIN_SKIP_CREDIT", 0) != 0) ? 1 : 0;
     gin_queue_depth = parse_env_int("PACE_GIN_QUEUE_DEPTH", 1024);
     ack_coalesce_dt_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 1);
     ack_coalesce_tma_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 0);
@@ -1817,7 +1819,7 @@ void SgEnvCache::reload() {
     rdma_shard_slot_kb_raw = parse_env_int("PACE_SG_RDMA_SHARD_SLOT_KB", 512);
     rdma_unsplit = (parse_env_int("PACE_SG_RDMA_UNSPLIT", 0) != 0) ? 1 : 0;
     has_ib_unroll = has_env("PACE_SG_IB_UNROLL");
-    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 16);
+    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 12);
     has_rdma_unroll = has_env("PACE_SG_RDMA_UNROLL");
     rdma_adaptive_unroll = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
     rdma_large_unroll = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
@@ -2810,7 +2812,7 @@ void scattergather_kernel_func(
                         } else if (num_local_ranks > 4 && !mnnvl_unroll_explicit && mnnvl_adaptive_unroll != 0) {
                             work_unroll = (total_bytes_i <= (96ULL << 20))
                                 ? std::min<size_t>(rdma_unroll, static_cast<size_t>(16))
-                                : std::min<size_t>(rdma_unroll, static_cast<size_t>(8));
+                                : std::min<size_t>(rdma_unroll, static_cast<size_t>(32));
                         }
                         raw_work_slot_bytes = work_unroll * GIN_CTA_THREADS * sizeof(float4);
                     }
@@ -2821,7 +2823,7 @@ void scattergather_kernel_func(
                     if (l2_req >= 0) {
                         l2_stage_keep = l2_req;
                     } else if (tma_opt != 0 && num_nodes == 1 && num_local_ranks > 4) {
-                        l2_stage_keep = 1;
+                        l2_stage_keep = (total_bytes_i <= (96ULL << 20)) ? 1 : 0;
                     } else if (tma_opt != 0 && num_nodes > 1) {
                         const size_t per_sm_peer_bytes = std::min<size_t>(
                             work_slot_bytes, ceil_div(chunk_bytes_i, static_cast<size_t>(num_sms)));
@@ -2840,9 +2842,7 @@ void scattergather_kernel_func(
                                             : ((tma_opt != 0) ? 1 : 0));
                     const int signal_batch_i = (signal_batch_override > 0)
                         ? signal_batch_override
-                        : ((tma_opt != 0 && num_nodes == 1 && num_local_ranks > 4 && total_bytes_i > (96ULL << 20))
-                               ? 1
-                               : 0);
+                        : 0;
 
                     const int use_thr_recv_i = plan.thr_recv_ok ? 1 : 0;
                     const int eff_tma_2w_i = use_thr_recv_i ? 0 : tma_2w;

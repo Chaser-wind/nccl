@@ -257,7 +257,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_TAIL64": "0",
                     "PACE_RS_RDMA_SUB_KB": "512",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -271,7 +271,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_TAIL64": "0",
                     "PACE_RS_RDMA_SUB_KB": "256",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -285,7 +285,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_TAIL64": "0",
                     "PACE_RS_RDMA_SUB_KB": "128",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -299,7 +299,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_TAIL64": "0",
                     "PACE_RS_RDMA_SUB_KB": "512",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -313,7 +313,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_TAIL64": "0",
                     "PACE_RS_RDMA_SUB_KB": "256",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -332,7 +332,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_GINPW": "1",
                     "PACE_RS_RDMA_RING_LEAD64": "0",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
             (
@@ -346,7 +346,7 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                     "PACE_RS_RDMA_RING_LEAD64": "0",
                     "PACE_RS_RDMA_SUB_KB": "128",
                     "PACE_RS_RDMA_NO_EXIT_ACK": "1",
-                    "PACE_RS_GIN_SKIP_CREDIT": "1",
+                    "PACE_RS_GIN_SKIP_CREDIT": "0",
                 },
             ),
         ]

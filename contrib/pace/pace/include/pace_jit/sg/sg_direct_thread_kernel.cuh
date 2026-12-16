@@ -1161,7 +1161,9 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                 for (int p = 0; p < kNlr - 1; ++p) {
                     const int dst_local = pick_nvl_dst(p);
                     const int dst_rank = node_id * kNlr + dst_local;
-                    uint8_t* dst_buf = peer_send_st_ptr(node_id, gslot, dst_local, valid_sub_bytes);
+                    // Local NVLink peers are drained and ACKed out-of-order independently, so each
+                    // local sender must occupy a fixed slot_bytes-strided lane to avoid partial-tail overlap.
+                    uint8_t* dst_buf = peer_send_st_ptr(node_id, gslot, dst_local, slot_bytes);
                     pace_sg::sg_v8_pack_in<kInMode, kScatterDim, 4, kL2StageKeep, kWgThreads>(
                         send_tid, dst_buf, in_ptr, dst_rank, u0, nu, total_sh,
                         S_chunk, H_chunk, in_D_bytes, in_stride_s, in_stride_h,
@@ -1308,7 +1310,7 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                     } else {
                         const int src_local = cmd;
                         const int src_rank = node_id * kNlr + src_local;
-                        const uint8_t* src_buf = my_send_ld_ptr(node_id, gslot, src_local, valid_sub_bytes);
+                        const uint8_t* src_buf = my_send_ld_ptr(node_id, gslot, src_local, slot_bytes);
                         pace_sg::sg_v8_unpack_out<kScatterDim, kNumRanks, 4, kWgThreads>(
                             recv_tid, out_ptr, src_buf, src_rank, u0, nu, total_sh,
                             H_chunk, in_D_bytes, d_vecs, row_vecs, row_vecs_shift);

@@ -2842,6 +2842,14 @@ void scattergather_kernel_func(
                     }
                     const size_t work_slot_bytes = std::max<size_t>(
                         plan.tile_bytes, std::min<size_t>(raw_work_slot_bytes, slot_bytes));
+                    // Pure RDMA adaptive sub-slot inside L2-resident u=6 (96 KiB) buffer:
+                    // 64 KiB for <= 32 MiB (2 rounds/peer -> low latency), 96 KiB for > 32 MiB (fewer puts).
+                    int subslot_bytes_i = subslot_bytes;
+                    if (!env.has_rdma_subslot_kb && num_nodes > 1 && num_local_ranks == 1 &&
+                        rdma_peer_shard == 0 && rdma_unsplit == 0 && rdma_put_kb <= 0 &&
+                        tma_opt != 0 && total_bytes_i > (32ULL << 20)) {
+                        subslot_bytes_i = static_cast<int>(work_slot_bytes);
+                    }
 
                     int l2_stage_keep = 0;
                     if (l2_req >= 0) {
@@ -2914,8 +2922,8 @@ void scattergather_kernel_func(
                         eff_self_warp_i, eff_gin_post_warp_i);
                     if (in_use_1d_i != 0) {
                         const size_t eff_slot_hint =
-                            (num_nodes > 1 && num_local_ranks == 1 && subslot_bytes > 0)
-                                ? std::min<size_t>(work_slot_bytes, static_cast<size_t>(subslot_bytes))
+                            (num_nodes > 1 && num_local_ranks == 1 && subslot_bytes_i > 0)
+                                ? std::min<size_t>(work_slot_bytes, static_cast<size_t>(subslot_bytes_i))
                                 : work_slot_bytes;
                         size_t desired_send_chunk = kTma3dChunkBytes;
                         if (env.send_chunk_kb_req == 16 || env.send_chunk_kb_req == 32 || env.send_chunk_kb_req == 64) {
@@ -3016,8 +3024,8 @@ void scattergather_kernel_func(
                     if (defer_self != 0) {
                         tag << "_ds" << defer_self;
                     }
-                    if (subslot_bytes != 0) {
-                        tag << "_ss" << (subslot_bytes / 1024);
+                    if (subslot_bytes_i != 0) {
+                        tag << "_ss" << (subslot_bytes_i / 1024);
                     }
                     if (rdma_lead_bytes_i != 0) {
                         tag << "_rl" << rdma_lead_kb_i;
@@ -3049,7 +3057,7 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_GIN_SPLIT_CTX " << gin_split_ctx << "\n"
                         << "#define PACE_SG_TMA3D_GIN_SKIP_CREDIT " << gin_skip_credit << "\n"
                         << "#define PACE_SG_TMA3D_DEFER_SELF " << defer_self << "\n"
-                        << "#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES " << subslot_bytes << "\n"
+                        << "#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES " << subslot_bytes_i << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_LEAD_BYTES " << rdma_lead_bytes_i << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_ACK_COALESCE " << ack_coalesce << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_FAST_FLUSH " << rdma_fast_flush << "\n"

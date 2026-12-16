@@ -202,9 +202,10 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                             eff_unroll = rdma_large_u;
                         }
                     } else if (rdma_unsplit == 0) {
-                        const int subslot_kb = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", 64);
+                        // Non-power-of-two L2-resident Pure RDMA buffer: u=6 (96 KiB slot) * r=4 = 100.7 MiB (< 126 MiB GB300 L2).
+                        const int subslot_kb = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", 96);
                         const int need_u = std::min<int>(
-                            16, std::max<int>(4, static_cast<int>(ceil_div(static_cast<size_t>(subslot_kb), static_cast<size_t>(16)))));
+                            16, std::max<int>(6, static_cast<int>(ceil_div(static_cast<size_t>(subslot_kb), static_cast<size_t>(16)))));
                         eff_unroll = need_u;
                     }
                 }

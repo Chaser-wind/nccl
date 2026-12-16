@@ -76,6 +76,11 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 } else if (mnnvl_u < 0 && tma_opt != 0 && eff_unroll == 16 && comm.topo.nvl_local_ranks <= 36) {
                     eff_unroll = 32;
                 }
+                const int mnnvl_ring = parse_env_int("PACE_SG_DT_RING", parse_env_int("PACE_SG_MNNVL_RING", -1));
+                if (mnnvl_ring > 0) {
+                    eff_nvl_ring = mnnvl_ring;
+                    eff_rdma_ring = mnnvl_ring;
+                }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
                 // Hierarchical NVLink + IB (e.g. 2x4 IB): allocate ring R=8 and enough slot capacity
                 // for adaptive per-size unroll (u=8 for <=64M, u=16/24 via PACE_SG_IB_LARGE_UNROLL for >64M).

@@ -968,15 +968,16 @@ pace_reduce_scatter_multimem(
     if constexpr (kUseProducerConsumer) {
         if constexpr (kRsMmUseTmaV3) {
             extern __shared__ uint8_t smem_mm_dyn[];
-            constexpr int kTmaTotalBars = kRsMmTmaProds * kStages;
-            static_assert(kStages >= 3, "TMA V3 requires kStages >= 3 per producer warp");
+            static_assert(!kRsMmUseTmaV3 || kStages >= 3, "TMA V3 requires kStages >= 3 per producer warp");
+            constexpr int kSafeStages = kRsMmUseTmaV3 ? kStages : 3;
+            constexpr int kTmaTotalBars = kRsMmTmaProds * kSafeStages;
             static_assert(sizeof(RsMmTmaV3Meta<kTmaTotalBars>) <= 256,
                           "RsMmTmaV3Meta must fit within 256B header");
             auto* mbar_v3 = reinterpret_cast<RsMmTmaV3Meta<kTmaTotalBars>*>(smem_mm_dyn);
             uint8_t* tma_smem = smem_mm_dyn + 256;
             constexpr size_t kTmaChunkUnits = static_cast<size_t>(kChunkBytes) / kWireUnitBytes;
             constexpr uint32_t kLoadLead = 2u;
-            constexpr uint32_t kStoreLead = static_cast<uint32_t>(kStages - 2);
+            constexpr uint32_t kStoreLead = static_cast<uint32_t>(kSafeStages - 2);
             constexpr bool kPureTmaCopy = (!kMul) && (kInIsBF16 == kWireBF16);
 
             if (threadIdx.x == 0) {
@@ -1022,9 +1023,9 @@ pace_reduce_scatter_multimem(
             if (is_prod) {
                 const int pw = static_cast<int>(prod_tid) >> 5;
                 const int p_lane = static_cast<int>(prod_tid) & 31;
-                uint64_t* my_mbar = &mbar_v3->full[pw * kStages];
+                uint64_t* my_mbar = &mbar_v3->full[pw * kSafeStages];
                 uint8_t* my_smem = tma_smem
-                    + static_cast<size_t>(pw) * static_cast<size_t>(kStages) * static_cast<size_t>(kChunkBytes);
+                    + static_cast<size_t>(pw) * static_cast<size_t>(kSafeStages) * static_cast<size_t>(kChunkBytes);
                 const int my_shards =
                     (pw < kNumLocalRanks) ? ((kNumLocalRanks - 1 - pw) / kRsMmTmaProds + 1) : 0;
                 uint32_t g_chunk = 0;
@@ -1080,7 +1081,7 @@ pace_reduce_scatter_multimem(
                         const size_t c_units =
                             (seg_units - c_u_off) < kTmaChunkUnits ? (seg_units - c_u_off) : kTmaChunkUnits;
                         const uint32_t gi = g_chunk + lidx;
-                        const uint32_t st = gi % static_cast<uint32_t>(kStages);
+                        const uint32_t st = gi % static_cast<uint32_t>(kSafeStages);
                         uint8_t* smem_stage = my_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
                         uint8_t* smem_load_dst =
                             (kInIsBF16 && !kWireBF16) ? (smem_stage + (kChunkBytes / 2)) : smem_stage;
@@ -1134,8 +1135,8 @@ pace_reduce_scatter_multimem(
                                 (seg_units - c_u_off) < kTmaChunkUnits ? (seg_units - c_u_off) : kTmaChunkUnits;
                             const int wire_bytes = static_cast<int>(c_units * kWireUnitBytes);
                             const uint32_t gi = g_chunk + store_idx;
-                            const uint32_t st = gi % static_cast<uint32_t>(kStages);
-                            const uint32_t ph = (gi / static_cast<uint32_t>(kStages)) & 1u;
+                            const uint32_t st = gi % static_cast<uint32_t>(kSafeStages);
+                            const uint32_t ph = (gi / static_cast<uint32_t>(kSafeStages)) & 1u;
                             uint8_t* smem_stage =
                                 my_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
 

@@ -55,7 +55,7 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
     const bool mm_env_auto = (mm_env == nullptr || mm_env[0] == '\0' ||
                               std::strcmp(mm_env, "auto") == 0 || std::strcmp(mm_env, "AUTO") == 0);
     const bool nlr4_mm_auto =
-        (resolve_rscomm_int_env("PACE_RS_NLR4_MM_AUTO", /*default_val=*/1, /*min_val=*/0, /*max_val=*/1) != 0);
+        (resolve_rscomm_int_env("PACE_RS_NLR4_MM_AUTO", /*default_val=*/0, /*min_val=*/0, /*max_val=*/1) != 0);
     const bool single_node_nlr4 =
         (num_sms > 0) && (num_ranks == num_local_ranks) && (num_ranks >= 4) && (num_ranks < 8) &&
         (p2p_domain_size == 0 || p2p_domain_size == num_ranks);
@@ -82,7 +82,7 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                 (per_sm_env != nullptr && per_sm_env[0] != '\0' &&
                  std::strcmp(per_sm_env, "auto") != 0 && std::strcmp(per_sm_env, "AUTO") != 0);
             const int target_per_sm_mb =
-                resolve_rscomm_int_env("PACE_RS_MM_PER_SM_MB", /*default_val=*/8, /*min_val=*/0, /*max_val=*/32);
+                resolve_rscomm_int_env("PACE_RS_MM_PER_SM_MB", /*default_val=*/4, /*min_val=*/0, /*max_val=*/32);
             if (target_per_sm_mb > 0) {
                 const size_t wg_stride = use_wg ? static_cast<size_t>(kRSRingWarpGroups) : 1ULL;
                 const size_t unit_slot_bytes = sizeof(float4) * GIN_CTA_THREADS;

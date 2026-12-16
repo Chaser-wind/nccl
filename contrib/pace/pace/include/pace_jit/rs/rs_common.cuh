@@ -231,8 +231,22 @@ __device__ __forceinline__ uint64_t* rs_bidir_gstart_ptr(
     return base + 6ULL * static_cast<size_t>(alloc_sms) + static_cast<size_t>(sm_id);
 }
 
+constexpr size_t kRsSimpleRingUnidirSigOffset = 3328ULL * 1024ULL;
+constexpr size_t kRsSimpleRingBidirSigOffset = 3456ULL * 1024ULL;
+constexpr size_t kRsSimpleRingSigRegionBytes = 128ULL * 1024ULL;
 constexpr size_t kRsThrRingUnidirSigOffset = 3584ULL * 1024ULL;
 constexpr size_t kRsThrRingBidirSigOffset = 3840ULL * 1024ULL;
+
+static_assert(kRsBidirSigOffset + 256ULL * 1024ULL <= kRsSimpleRingUnidirSigOffset,
+              "SimpleRing unidir signal region overlaps Bidir signal region");
+static_assert(kRsSimpleRingUnidirSigOffset + kRsSimpleRingSigRegionBytes <= kRsSimpleRingBidirSigOffset,
+              "SimpleRing unidir/bidir signal regions overlap");
+static_assert(kRsSimpleRingBidirSigOffset + kRsSimpleRingSigRegionBytes <= kRsThrRingUnidirSigOffset,
+              "SimpleRing bidir signal region overlaps ThrRing unidir signal region");
+static_assert(kRsThrRingUnidirSigOffset < kRsThrRingBidirSigOffset,
+              "ThrRing unidir/bidir signal regions out of order");
+static_assert(kRsThrRingBidirSigOffset + 256ULL * 1024ULL <= 4ULL * 1024ULL * 1024ULL,
+              "Signal regions exceed 4 MiB SIGNAL_BYTES");
 
 template <bool kBidir>
 __device__ __forceinline__ uint8_t* rs_thr_ring_sig_area_ptr(

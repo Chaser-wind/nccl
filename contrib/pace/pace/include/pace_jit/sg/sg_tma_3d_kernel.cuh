@@ -1074,7 +1074,7 @@ pace_sg_tma_3d_kernel(
                                 rpring[stage] = src_peer;
                                 void* smem_slot = rsmem + static_cast<size_t>(stage) * kChunkBytes;
                                 mbarrier_arrive_and_expect_tx(&rmeta.full[stage], step);
-                                tma_load_1d(smem_slot, src_base + k * tile_bytes, &rmeta.full[stage], step, kStageEvictFirst);
+                                tma_load_1d(smem_slot, src_base + k * tile_bytes, &rmeta.full[stage], step, true);
                                 ++recv_iter;
                             }
                         };
@@ -1650,7 +1650,7 @@ pace_sg_tma_3d_kernel(
                             recv_peer_ring[stage] = src_peer;
                             void* smem_slot = recv_smem + static_cast<size_t>(stage) * kChunkBytes;
                             mbarrier_arrive_and_expect_tx(&recv_meta.full[stage], step);
-                            tma_load_1d(smem_slot, src_base + k * tile_bytes, &recv_meta.full[stage], step, kStageEvictFirst);
+                            tma_load_1d(smem_slot, src_base + k * tile_bytes, &recv_meta.full[stage], step, true);
                             ++recv_iter;
                         }
                     };

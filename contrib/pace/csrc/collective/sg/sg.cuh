@@ -49,7 +49,7 @@ struct SgTmapKey {
 };
 
 struct SgTmapLruCache {
-    static constexpr int kCap = 8;
+    static constexpr int kCap = 16;
     struct Entry {
         bool valid = false;
         uint64_t stamp = 0;
@@ -92,6 +92,7 @@ struct SgTmapLruCache {
 
 struct SgEnvCache {
     bool initialized = false;
+    int host_cache = 1;
     int tma_opt = 1;
     int rdma_peer_shard_req = 0;
     int thr_recv = 0;
@@ -106,6 +107,8 @@ struct SgEnvCache {
     int ooo_recv = 1;
     int gin_opt_raw = 2;
     int gin_split_ctx_env = 1;
+    int gin_skip_credit_env = 1;
+    int gin_queue_depth = 1024;
     int ack_coalesce_dt_raw = 2;
     int ack_coalesce_tma_raw = 2;
     int rdma_fast_flush = 1;
@@ -128,6 +131,8 @@ struct SgEnvCache {
     int gin_post_warp_env = 1;
     bool has_v8_self = false;
     int v8_self_env = 0;
+    bool has_v8_self_delay = false;
+    int v8_self_delay_env = 0;
     bool has_ib_v8_local = false;
     int ib_v8_local_env = 0;
     int self_warp_env = 0;

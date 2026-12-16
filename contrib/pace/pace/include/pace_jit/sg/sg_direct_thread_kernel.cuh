@@ -58,6 +58,9 @@
 #ifndef PACE_SG_DT_NO_EXIT_ACK
 #define PACE_SG_DT_NO_EXIT_ACK 1
 #endif
+#ifndef PACE_SG_DT_GIN_SKIP_CREDIT
+#define PACE_SG_DT_GIN_SKIP_CREDIT 0
+#endif
 
 namespace pace_sg_dt {
 
@@ -74,6 +77,8 @@ constexpr bool kOooRecv = (PACE_SG_DT_OOO_RECV != 0);
 constexpr int kSignalBatchOverride = PACE_SG_DT_SIGNAL_BATCH;
 constexpr int kGinOpt = PACE_SG_DT_GIN_OPT;
 constexpr bool kGinSplitCtx = (PACE_SG_DT_GIN_SPLIT_CTX != 0);
+constexpr bool kGinSkipCredit = (PACE_SG_DT_GIN_SKIP_CREDIT != 0) && (kGinOpt != 0);
+constexpr uint32_t kGinOptFlags = kGinSkipCredit ? ncclGinOptFlagsMaySkipCreditCheck : ncclGinOptFlagsDefault;
 constexpr int kRdmaAckCoalesce = (PACE_SG_DT_RDMA_ACK_COALESCE < 1) ? 1 : PACE_SG_DT_RDMA_ACK_COALESCE;
 constexpr bool kRdmaFastFlush = (PACE_SG_DT_RDMA_FAST_FLUSH != 0);
 constexpr bool kNoExitAck = (PACE_SG_DT_NO_EXIT_ACK != 0);
@@ -140,6 +145,19 @@ __device__ __forceinline__ void gin_unlock_opt(int* lock_ptr) {
         gin_unlock(lock_ptr);
     } else {
         (void)lock_ptr;
+    }
+}
+
+template <typename GinT, typename SigOp>
+__device__ __forceinline__ void sg_dt_gin_signal_opt(
+    GinT& gin, const ncclTeam& world, int peer, SigOp sig_op) {
+    if constexpr (kGinSkipCredit) {
+        gin.signal(world, peer, sig_op,
+                   ncclCoopThread{}, ncclGin_None{},
+                   cuda::thread_scope_system, cuda::thread_scope_device,
+                   ncclGinOptFlagsMaySkipCreditCheck);
+    } else {
+        gin.signal(world, peer, sig_op);
     }
 }
 
@@ -792,8 +810,14 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                        ncclCoopThread{},
                                        ncclGin_None{},
                                        cuda::thread_scope_system,
-                                       cuda::thread_scope_device,
-                                       ncclGinOptFlagsDefault);
+                                       cuda::thread_scope_system,
+                                       kGinOptFlags);
+                            if constexpr (kGinSkipCredit) {
+                                if (n + 1 == kNumNodes - 1 &&
+                                    (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                    gin_tx.flush(ncclCoopThread{});
+                                }
+                            }
                             gin_unlock_opt(&s_gin_lock);
                         }
                         if (slot_idx == 0 && n == 0) {
@@ -831,10 +855,12 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
             if constexpr (kPostWarp) {
                 if (lane_id == 0) {
                     uint32_t tx_q_tail = 0u;
+                    uint32_t tx_flush_cnt = 0u;
+                    (void)tx_flush_cnt;
                     while (true) {
                         const pace_sg::SgGinTxTask tx_task = pace_sg::sg_gin_tx_pop(&s_dt_tx_q, tx_q_tail);
                         if (tx_task.dst_node < 0) break;
-                        fence_acq_rel_sys();
+                        fence_release_sys();
                         gin_lock_opt(&s_gin_lock);
                         gin_tx.put(world, tx_task.dst_node,
                                    gin_win, rdma_recv_base_off(node_id, tx_task.gslot),
@@ -845,8 +871,16 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                    ncclCoopThread{},
                                    ncclGin_None{},
                                    cuda::thread_scope_system,
-                                   cuda::thread_scope_device,
-                                   ncclGinOptFlagsDefault);
+                                   cuda::thread_scope_system,
+                                   kGinOptFlags);
+                        if constexpr (kGinSkipCredit) {
+                            if ((tx_task.gslot & static_cast<uint64_t>(255)) == static_cast<uint64_t>(255)) {
+                                if (++tx_flush_cnt == static_cast<uint32_t>(kRemNodes)) {
+                                    gin_tx.flush(ncclCoopThread{});
+                                    tx_flush_cnt = 0u;
+                                }
+                            }
+                        }
                         gin_unlock_opt(&s_gin_lock);
                     }
                     if constexpr (!kRdmaFastFlush || !kNoExitAck) {
@@ -874,19 +908,32 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
             if constexpr (kPostWarp) {
                 if (lane_id == 0) {
                     uint32_t rx_q_tail = 0u;
+                    uint32_t rx_ops = 0u;
+                    (void)rx_ops;
                     while (true) {
                         const pace_sg::SgGinRxTask rx_task = pace_sg::sg_gin_rx_pop(&s_dt_rx_q, rx_q_tail);
                         if (rx_task.src_node < 0) break;
-                        fence_acq_rel_sys();
+                        fence_release_sys();
                         gin_lock_opt(&s_gin_lock);
                         if (rx_task.cnt == 1u) {
-                            gin_rx.signal(world, rx_task.src_node,
-                                          ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                            sg_dt_gin_signal_opt(gin_rx, world, rx_task.src_node,
+                                                 ncclGin_SignalInc{rdma_picked_sig_w_index()});
                         } else {
-                            gin_rx.signal(world, rx_task.src_node,
-                                          ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(rx_task.cnt)});
+                            sg_dt_gin_signal_opt(gin_rx, world, rx_task.src_node,
+                                                 ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(rx_task.cnt)});
+                        }
+                        if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                            if (++rx_ops >= 256u * static_cast<uint32_t>(kRemNodes)) {
+                                gin_rx.flush(ncclCoopThread{});
+                                rx_ops = 0u;
+                            }
                         }
                         gin_unlock_opt(&s_gin_lock);
+                    }
+                    if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                        if (seg_batch > 0 && (((gstart_id + static_cast<size_t>(seg_batch)) >> 8) != (gstart_id >> 8))) {
+                            gin_rx.flush(ncclCoopThread{});
+                        }
                     }
                 }
             }
@@ -936,11 +983,11 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                     fence_release_sys();
                                     gin_lock_opt(&s_gin_lock);
                                     if (cnt == 1) {
-                                        gin_rx.signal(world, src_node,
-                                                      ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                        sg_dt_gin_signal_opt(gin_rx, world, src_node,
+                                                             ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                     } else {
-                                        gin_rx.signal(world, src_node,
-                                                      ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                        sg_dt_gin_signal_opt(gin_rx, world, src_node,
+                                                             ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                     }
                                     gin_unlock_opt(&s_gin_lock);
                                 }
@@ -1010,11 +1057,11 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                         fence_release_sys();
                                         gin_lock_opt(&s_gin_lock);
                                         if (cnt == 1) {
-                                            gin_rx.signal(world, cmd,
-                                                          ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                            sg_dt_gin_signal_opt(gin_rx, world, cmd,
+                                                                 ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                         } else {
-                                            gin_rx.signal(world, cmd,
-                                                          ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                            sg_dt_gin_signal_opt(gin_rx, world, cmd,
+                                                                 ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                         }
                                         gin_unlock_opt(&s_gin_lock);
                                     }
@@ -1022,6 +1069,11 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                             }
                             --nodes_rem;
                         }
+                    }
+                }
+                if constexpr (!kPostWarp && kGinSkipCredit && kGinSplitCtx) {
+                    if (recv_tid == 0 && (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                        gin_rx.flush(ncclCoopThread{});
                     }
                 }
             }
@@ -1243,11 +1295,11 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                 gin_lock_opt(&s_gin_lock);
                                 const int remote_peer = src_node * kNlr + local_rank;
                                 if (cnt == 1) {
-                                    gin_rx.signal(world, remote_peer,
-                                                  ncclGin_SignalInc{rdma_picked_sig_w_index()});
+                                    sg_dt_gin_signal_opt(gin_rx, world, remote_peer,
+                                                         ncclGin_SignalInc{rdma_picked_sig_w_index()});
                                 } else {
-                                    gin_rx.signal(world, remote_peer,
-                                                  ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
+                                    sg_dt_gin_signal_opt(gin_rx, world, remote_peer,
+                                                         ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(cnt)});
                                 }
                                 gin_unlock_opt(&s_gin_lock);
                             }
@@ -1265,6 +1317,11 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                             st_release_sys_global(c2_ack_st_ptr(node_id, src_local), gslot + 1);
                         }
                         --loc_rem;
+                    }
+                }
+                if constexpr (kGinSkipCredit && kGinSplitCtx) {
+                    if (recv_tid == 0 && (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                        gin_rx.flush(ncclCoopThread{});
                     }
                 }
             }
@@ -1308,8 +1365,14 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                    ncclCoopThread{},
                                    ncclGin_None{},
                                    cuda::thread_scope_system,
-                                   cuda::thread_scope_device,
-                                   ncclGinOptFlagsDefault);
+                                   cuda::thread_scope_system,
+                                   kGinOptFlags);
+                        if constexpr (kGinSkipCredit) {
+                            if (n + 1 == kNumNodes - 1 &&
+                                (gslot & static_cast<size_t>(255)) == static_cast<size_t>(255)) {
+                                gin_tx.flush(ncclCoopThread{});
+                            }
+                        }
                         gin_unlock_opt(&s_gin_lock);
                     }
                     __syncwarp();

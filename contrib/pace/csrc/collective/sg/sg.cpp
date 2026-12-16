@@ -1734,6 +1734,7 @@ void SgEnvCache::reload() {
         }
         return default_val;
     };
+    host_cache = (parse_env_int("PACE_SG_HOST_CACHE", 1) != 0) ? 1 : 0;
     tma_opt = parse_env_int("PACE_SG_TMA_OPT", 1);
     rdma_peer_shard_req = (parse_env_int("PACE_SG_RDMA_PEER_SHARD", 0) != 0) ? 1 : 0;
     const int hybrid_nvl = has_env("PACE_SG_HYBRID_NVL")
@@ -1755,6 +1756,8 @@ void SgEnvCache::reload() {
     ooo_recv = (parse_env_int("PACE_SG_OOO_RECV", 1) != 0) ? 1 : 0;
     gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 2 : 0);
     gin_split_ctx_env = (parse_env_int("PACE_SG_GIN_SPLIT_CTX", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+    gin_skip_credit_env = (parse_env_int("PACE_SG_GIN_SKIP_CREDIT", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+    gin_queue_depth = parse_env_int("PACE_GIN_QUEUE_DEPTH", 1024);
     ack_coalesce_dt_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 1);
     ack_coalesce_tma_raw = parse_env_int("PACE_SG_RDMA_ACK_COALESCE", tma_opt ? 2 : 0);
     rdma_fast_flush = (parse_env_int("PACE_SG_RDMA_FAST_FLUSH", tma_opt ? 1 : 0) != 0) ? 1 : 0;
@@ -1800,6 +1803,8 @@ void SgEnvCache::reload() {
     gin_post_warp_env = (parse_env_int("PACE_SG_GIN_POST_WARP", 1) != 0) ? 1 : 0;
     has_v8_self = has_env("PACE_SG_V8_SELF");
     v8_self_env = (parse_env_int("PACE_SG_V8_SELF", 0) != 0) ? 1 : 0;
+    has_v8_self_delay = has_env("PACE_SG_V8_SELF_DELAY");
+    v8_self_delay_env = (parse_env_int("PACE_SG_V8_SELF_DELAY", 1) != 0) ? 1 : 0;
     has_ib_v8_local = has_env("PACE_SG_IB_V8_LOCAL");
     ib_v8_local_env = (parse_env_int("PACE_SG_IB_V8_LOCAL", 0) != 0) ? 1 : 0;
     self_warp_env = (parse_env_int("PACE_SG_SELF_WARP", 0) != 0) ? 1 : 0;
@@ -1913,6 +1918,10 @@ void scattergather_kernel_func(
     SgHostCache* hcache = (host_cache != nullptr) ? host_cache : &local_host_cache;
     if (!hcache->env.initialized) {
         hcache->env.reload();
+    }
+    if (hcache->env.host_cache == 0) {
+        local_host_cache.env.reload();
+        hcache = &local_host_cache;
     }
     const SgEnvCache& env = hcache->env;
 
@@ -2069,6 +2078,12 @@ void scattergather_kernel_func(
                  dev_comm.ginContextCount >= static_cast<uint32_t>(2 * num_sms))
                     ? 1
                     : 0;
+            const int gin_skip_credit =
+                (num_nodes > 1 && gin_opt != 0 && env.gin_skip_credit_env != 0 &&
+                 env.gin_queue_depth >= 1024 &&
+                 rdma_ring * std::max<int>(1, num_nodes - 1) <= 512)
+                    ? 1
+                    : 0;
             const int ack_coalesce = (env.ack_coalesce_dt_raw > 1) ? env.ack_coalesce_dt_raw : 1;
             const int rdma_fast_flush = env.rdma_fast_flush;
             const int xor_order = env.xor_order;
@@ -2172,7 +2187,8 @@ void scattergather_kernel_func(
                     (static_cast<uint32_t>(dt_no_exit_ack != 0) << 4) |
                     (static_cast<uint32_t>(l2_stage_keep != 0) << 5) |
                     (static_cast<uint32_t>(xor_order != 0) << 6) |
-                    (static_cast<uint32_t>(interleave_peers != 0) << 7);
+                    (static_cast<uint32_t>(interleave_peers != 0) << 7) |
+                    (static_cast<uint32_t>(gin_skip_credit != 0) << 8);
 
                 std::ostringstream tag;
                 tag << "pace_sg_dt_v3_l" << num_local_ranks
@@ -2208,6 +2224,7 @@ void scattergather_kernel_func(
                     << "#define PACE_SG_DT_SIGNAL_BATCH " << signal_batch_override << "\n"
                     << "#define PACE_SG_DT_GIN_OPT " << gin_opt << "\n"
                     << "#define PACE_SG_DT_GIN_SPLIT_CTX " << gin_split_ctx << "\n"
+                    << "#define PACE_SG_DT_GIN_SKIP_CREDIT " << gin_skip_credit << "\n"
                     << "#define PACE_SG_DT_RDMA_ACK_COALESCE " << ack_coalesce << "\n"
                     << "#define PACE_SG_DT_RDMA_FAST_FLUSH " << rdma_fast_flush << "\n"
                     << "#define PACE_SG_DT_NO_EXIT_ACK " << dt_no_exit_ack << "\n"
@@ -2262,14 +2279,7 @@ void scattergather_kernel_func(
         in_D_bytes >= 32 &&
         (in_D_bytes % 32) == 0 &&
         simple_p2p_env != 0) {
-        size_t total_bytes_all = 0;
-        for (int i = 0; i < num_tensors; ++i) {
-            const uint64_t S_c = (scatter_dim == 0) ? args_host[8 * i + 5] : args_host[8 * i + 1];
-            const uint64_t row_b = (scatter_dim == 0) ? args_host[8 * i + 7] : args_host[8 * i + 3];
-            total_bytes_all += static_cast<size_t>(S_c) * static_cast<size_t>(row_b) * static_cast<size_t>(num_ranks);
-        }
-        const bool want_simple_p2p = (simple_p2p_env == 1) ||
-            (simple_p2p_env < 0 && tma_opt != 0 && num_local_ranks > 4 && total_bytes_all > (128ULL << 20));
+        const bool want_simple_p2p = (simple_p2p_env == 1);
         if (want_simple_p2p) {
             const int alloc_ring = std::max<int>(nvl_ring, rdma_ring);
             const size_t per_sm_peer_bytes = static_cast<size_t>(alloc_ring) * slot_bytes_common;
@@ -2615,8 +2625,9 @@ void scattergather_kernel_func(
                     static_cast<uint32_t>(box_S),
                     1u,
                 };
+                const bool use_tmap_cache = (env.host_cache != 0);
                 CUresult tmap_res = CUDA_SUCCESS;
-                if (!hcache->tmap_cache.lookup(in_key, &plan.in_tmap)) {
+                if (!use_tmap_cache || !hcache->tmap_cache.lookup(in_key, &plan.in_tmap)) {
                     tmap_res = deep_jit::cuda::driver::lazy_cuTensorMapEncodeTiled(
                         &plan.in_tmap,
                         CU_TENSOR_MAP_DATA_TYPE_UINT64,
@@ -2630,7 +2641,7 @@ void scattergather_kernel_func(
                         CU_TENSOR_MAP_SWIZZLE_NONE,
                         CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-                    if (tmap_res == CUDA_SUCCESS) {
+                    if (tmap_res == CUDA_SUCCESS && use_tmap_cache) {
                         hcache->tmap_cache.insert(in_key, plan.in_tmap);
                     }
                 }
@@ -2647,7 +2658,7 @@ void scattergather_kernel_func(
                         static_cast<uint32_t>(box_S),
                         0u,
                     };
-                    if (!hcache->tmap_cache.lookup(out_key, &plan.out_tmap)) {
+                    if (!use_tmap_cache || !hcache->tmap_cache.lookup(out_key, &plan.out_tmap)) {
                         const cuuint64_t out_dims[3] = {D_u64, out_H_full, out_S_full};
                         const cuuint64_t out_strides[2] = {in_D_bytes, out_stride_s};
                         tmap_res = deep_jit::cuda::driver::lazy_cuTensorMapEncodeTiled(
@@ -2663,7 +2674,7 @@ void scattergather_kernel_func(
                             CU_TENSOR_MAP_SWIZZLE_NONE,
                             CU_TENSOR_MAP_L2_PROMOTION_NONE,
                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-                        if (tmap_res == CUDA_SUCCESS) {
+                        if (tmap_res == CUDA_SUCCESS && use_tmap_cache) {
                             hcache->tmap_cache.insert(out_key, plan.out_tmap);
                         }
                     }
@@ -2712,6 +2723,12 @@ void scattergather_kernel_func(
                     (num_nodes > 1 && gin_split_ctx_req != 0 &&
                      dev_comm.ginContextCount >= static_cast<uint32_t>(2 * num_sms) &&
                      !(rdma_peer_shard != 0 && !pow2_nodes))
+                        ? 1
+                        : 0;
+                const int gin_skip_credit =
+                    (num_nodes > 1 && gin_opt != 0 && env.gin_skip_credit_env != 0 &&
+                     env.gin_queue_depth >= 1024 &&
+                     rdma_ring * std::max<int>(1, num_nodes - 1) <= 512)
                         ? 1
                         : 0;
                 const int rdma_shard_slot_kb =
@@ -2793,7 +2810,7 @@ void scattergather_kernel_func(
                         } else if (num_local_ranks > 4 && !mnnvl_unroll_explicit && mnnvl_adaptive_unroll != 0) {
                             work_unroll = (total_bytes_i <= (96ULL << 20))
                                 ? std::min<size_t>(rdma_unroll, static_cast<size_t>(16))
-                                : std::min<size_t>(rdma_unroll, static_cast<size_t>(32));
+                                : std::min<size_t>(rdma_unroll, static_cast<size_t>(8));
                         }
                         raw_work_slot_bytes = work_unroll * GIN_CTA_THREADS * sizeof(float4);
                     }
@@ -2821,6 +2838,11 @@ void scattergather_kernel_func(
                         ? pipe_sig_env
                         : ((num_nodes == 1) ? ((tma_opt != 0 && total_bytes_i > (64ULL << 20)) ? 1 : 0)
                                             : ((tma_opt != 0) ? 1 : 0));
+                    const int signal_batch_i = (signal_batch_override > 0)
+                        ? signal_batch_override
+                        : ((tma_opt != 0 && num_nodes == 1 && num_local_ranks > 4 && total_bytes_i > (96ULL << 20))
+                               ? 1
+                               : 0);
 
                     const int use_thr_recv_i = plan.thr_recv_ok ? 1 : 0;
                     const int eff_tma_2w_i = use_thr_recv_i ? 0 : tma_2w;
@@ -2833,6 +2855,11 @@ void scattergather_kernel_func(
                             : 0;
                     const int eff_v8_self_i =
                         (!use_thr_recv_i && self_warp == 0 && eff_ib_v8_local_i == 0 && v8_self_req != 0)
+                            ? 1
+                            : 0;
+                    const int eff_v8_self_delay_i =
+                        (eff_v8_self_i != 0 && num_nodes > 1 && num_local_ranks == 1 &&
+                         (env.has_v8_self_delay ? env.v8_self_delay_env : 1) != 0)
                             ? 1
                             : 0;
                     const int eff_self_warp_i =
@@ -2872,7 +2899,9 @@ void scattergather_kernel_func(
                         (static_cast<uint32_t>(rdma_fast_flush != 0) << 11) |
                         (static_cast<uint32_t>(l2_stage_keep != 0) << 12) |
                         (static_cast<uint32_t>(xor_order != 0) << 13) |
-                        (static_cast<uint32_t>(interleave_peers != 0) << 14);
+                        (static_cast<uint32_t>(interleave_peers != 0) << 14) |
+                        (static_cast<uint32_t>(gin_skip_credit != 0) << 15) |
+                        (static_cast<uint32_t>(eff_v8_self_delay_i != 0) << 16);
 
                     std::ostringstream tag;
                     tag << "pace_sg_tma_v10_l" << num_local_ranks
@@ -2887,8 +2916,8 @@ void scattergather_kernel_func(
                     if (kTma3dChunkBytes != 16384) {
                         tag << "_c" << (kTma3dChunkBytes / 1024);
                     }
-                    if (signal_batch_override > 0) {
-                        tag << "_b" << signal_batch_override;
+                    if (signal_batch_i > 0) {
+                        tag << "_b" << signal_batch_i;
                     }
                     if (gin_opt != 0) {
                         tag << "_g" << gin_opt;
@@ -2920,10 +2949,11 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_OUT_USE_3D " << (plan.out_use_3d ? 1 : 0) << "\n"
                         << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
                         << "#define PACE_SG_TMA3D_CHUNK_BYTES " << kTma3dChunkBytes << "\n"
-                        << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_override << "\n"
+                        << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_i << "\n"
                         << "#define PACE_SG_TMA3D_PIPE_SIG " << pipe_sig_i << "\n"
                         << "#define PACE_SG_TMA3D_GIN_OPT " << gin_opt << "\n"
                         << "#define PACE_SG_TMA3D_GIN_SPLIT_CTX " << gin_split_ctx << "\n"
+                        << "#define PACE_SG_TMA3D_GIN_SKIP_CREDIT " << gin_skip_credit << "\n"
                         << "#define PACE_SG_TMA3D_DEFER_SELF " << defer_self << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_SUBSLOT_BYTES " << subslot_bytes << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_LEAD_BYTES " << rdma_lead_bytes_i << "\n"
@@ -2937,6 +2967,7 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_OOO_RECV " << ooo_recv << "\n"
                         << "#define PACE_SG_TMA3D_SELF_WARP " << eff_self_warp_i << "\n"
                         << "#define PACE_SG_TMA3D_V8_SELF " << eff_v8_self_i << "\n"
+                        << "#define PACE_SG_TMA3D_V8_SELF_DELAY " << eff_v8_self_delay_i << "\n"
                         << "#define PACE_SG_TMA3D_IB_V8_LOCAL " << eff_ib_v8_local_i << "\n"
                         << "#define PACE_SG_TMA3D_NO_EXIT_ACK " << no_exit_ack << "\n"
                         << "#define PACE_SG_TMA3D_RDMA_PIPE_STAGE " << rdma_pipe_stage << "\n"

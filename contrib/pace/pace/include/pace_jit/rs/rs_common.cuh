@@ -160,6 +160,44 @@ __device__ __forceinline__ uint64_t* rs_peer_direct_gstart_ptr(
         + static_cast<size_t>(sm_id);
 }
 
+constexpr size_t kRsPeerPullSigOffset = 1536ULL * 1024ULL;
+
+__device__ __forceinline__ uint8_t* rs_peer_pull_sig_area_ptr(
+    int peer_local, int local_rank, int* gmem_barrier, void* gin_win_ptr) {
+    if (peer_local == local_rank) {
+        return reinterpret_cast<uint8_t*>(gmem_barrier) + kRsPeerPullSigOffset;
+    }
+    const uintptr_t peer_base = __ldg(reinterpret_cast<const uint64_t*>(gmem_barrier) + peer_local);
+    const ptrdiff_t barrier_off = reinterpret_cast<uint8_t*>(gmem_barrier) - reinterpret_cast<uint8_t*>(gin_win_ptr);
+    return reinterpret_cast<uint8_t*>(peer_base) + barrier_off + kRsPeerPullSigOffset;
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_pull_ready_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int sm_id, int src_local) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_pull_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(sm_id) * static_cast<size_t>(kNumLocalRanks) + static_cast<size_t>(src_local);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_pull_ack_sig_ptr(
+    int dst_local, int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id, int reader_local) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_pull_sig_area_ptr(dst_local, local_rank, gmem_barrier, gin_win_ptr));
+    return base + static_cast<size_t>(alloc_sms + sm_id) * static_cast<size_t>(kNumLocalRanks)
+        + static_cast<size_t>(reader_local);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* rs_peer_pull_gstart_ptr(
+    int local_rank, int* gmem_barrier, void* gin_win_ptr, int alloc_sms, int sm_id) {
+    auto* base = reinterpret_cast<uint64_t*>(
+        rs_peer_pull_sig_area_ptr(local_rank, local_rank, gmem_barrier, gin_win_ptr));
+    return base + 2ULL * static_cast<size_t>(alloc_sms) * static_cast<size_t>(kNumLocalRanks)
+        + static_cast<size_t>(sm_id);
+}
+
 constexpr size_t kRsBidirSigOffset = 3ULL * 1024ULL * 1024ULL;
 
 __device__ __forceinline__ uint8_t* rs_bidir_sig_area_ptr(
@@ -392,10 +430,22 @@ __device__ __forceinline__ void rs_gin_unlock(int* lock_ptr) {
     atomicExch_block(lock_ptr, 0);
 }
 
-template <int kGinOpt>
-__device__ __forceinline__ ncclGin rs_make_gin(const ncclDevComm& devComm, int sm_id) {
+template <bool kSplitCtx>
+__device__ __forceinline__ bool rs_gin_can_split(const ncclDevComm& devComm) {
+    if constexpr (!kSplitCtx) {
+        return false;
+    } else {
+        return static_cast<uint32_t>(devComm.ginContextCount) >= (2u * static_cast<uint32_t>(gridDim.x));
+    }
+}
+
+template <int kGinOpt, bool kSplitCtx = false>
+__device__ __forceinline__ ncclGin rs_make_gin_split(const ncclDevComm& devComm, int sm_id, bool is_rx) {
     const uint32_t n_ctx = devComm.ginContextCount;
-    const int ctx_id = (n_ctx > 0u) ? (sm_id % static_cast<int>(n_ctx)) : sm_id;
+    const bool can_split = rs_gin_can_split<kSplitCtx>(devComm);
+    const int ctx_id = can_split
+                           ? (sm_id * 2 + (is_rx ? 1 : 0))
+                           : ((n_ctx > 0u) ? (sm_id % static_cast<int>(n_ctx)) : sm_id);
     const bool exclusive_cta = (n_ctx >= static_cast<uint32_t>(gridDim.x));
     if constexpr (kGinOpt == 2) {
         return ncclGin{devComm, ctx_id,
@@ -406,6 +456,11 @@ __device__ __forceinline__ ncclGin rs_make_gin(const ncclDevComm& devComm, int s
     } else {
         return ncclGin{devComm, ctx_id, NCCL_GIN_RESOURCE_SHARING_GPU};
     }
+}
+
+template <int kGinOpt>
+__device__ __forceinline__ ncclGin rs_make_gin(const ncclDevComm& devComm, int sm_id) {
+    return rs_make_gin_split<kGinOpt, false>(devComm, sm_id, false);
 }
 
 template <int kGinOpt, bool kMultiWg>

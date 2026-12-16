@@ -165,7 +165,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
             const int gin_send_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
                 ? pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id)
                 : 0;
-            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing> sched;
+            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing, kGinLeadChunk> sched;
             uint32_t gin_unflushed = 0u;
             if (wg_tid == 0) {
                 PPBucketState* gin_send_state = s_gin_send_state;
@@ -269,7 +269,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
     if constexpr (kHasRecv) {
         if (dir == kRecvDir) {
             constexpr bool kNeedGinLock = kHasSend && !kGinSplitCtx && (kGinSharingMode != 1);
-            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx> sched;
+            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinLeadChunk> sched;
             if (wg_tid == 0) {
                 PPBucketState* gin_recv_state = s_gin_recv_state;
                 if constexpr (kUseGinInter) {

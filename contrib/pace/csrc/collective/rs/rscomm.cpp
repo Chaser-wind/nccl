@@ -53,8 +53,16 @@ RSComm::RSComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         // All-ring path indexes inter GIN signals as (blockIdx.x * WG + wg) * 2,
         // so the kernel uses up to gridDim.x * WG * 2 sigs regardless of which
         // sub-branch (pure-inter or mixed) executes. Reserve 2 extra GIN sigs per
-        // SM after the WG range for the NVLS Multimem multi-node kernel.
-        comm.transport.gin_sigs = (static_cast<uint32_t>(kRSRingWarpGroups) + 1u) * 2u * static_cast<uint32_t>(std::max(1, num_sms));
+        // SM after the WG range for the NVLS Multimem multi-node kernel, plus
+        // num_ultra_nodes extra GIN sigs per SM for Pure RDMA Streaming OOO
+        // 1-Hop Direct-Push (N-1 per-peer data sigs + 1 dedicated ACK sig).
+        const uint32_t eff_sms_u32 = static_cast<uint32_t>(std::max(1, num_sms));
+        const uint32_t base_gin_sigs = (static_cast<uint32_t>(kRSRingWarpGroups) + 1u) * 2u * eff_sms_u32;
+        const uint32_t rdma_ooo_sigs =
+            (comm.topo.nvl_local_ranks == 1 && num_ultra_nodes > 1 && num_ultra_nodes <= 16)
+                ? (static_cast<uint32_t>(num_ultra_nodes) * eff_sms_u32)
+                : 0u;
+        comm.transport.gin_sigs = base_gin_sigs + rdma_ooo_sigs;
 #ifdef PACE_ARRIVAL_DEBUG
         // Kernel-entry arrival debug reserves num_ranks extra GIN sig slots so each
         // peer can increment our local arrival counter once per kernel call.

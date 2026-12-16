@@ -131,7 +131,9 @@ private:
     bool gin_async_flush_ = false;
     bool gin_peer_ring_ = false;
     bool gin_exit_flush_ = false;
+    bool gin_lead_chunk_ = false;
     bool tma_l2_staging_ = false;
+    bool tma_2w_ = false;
     bool direct_sync_stream_ = false;
     bool use_kernel_cache_ = false;
     int gin_sharing_mode_ = 0;

@@ -1799,7 +1799,7 @@ void scattergather_kernel_func(
 
     const int tma_opt = parse_env_int("PACE_SG_TMA_OPT", 1);
     const size_t slot_bytes_common = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
-    const size_t total_bytes_call = total_f4_host * sizeof(float4);
+    const size_t total_bytes_call = total_f4_host * sizeof(float4) * static_cast<size_t>(num_ranks);
     const int rdma_peer_shard_req_common = (parse_env_int("PACE_SG_RDMA_PEER_SHARD", 0) != 0) ? 1 : 0;
     const int rdma_peer_shard_common =
         (num_nodes > 1 && num_local_ranks == 1 && rdma_peer_shard_req_common != 0 &&
@@ -1892,9 +1892,14 @@ void scattergather_kernel_func(
             const int dt_threads_raw = parse_env_int("PACE_SG_DT_THREADS", 512);
             const int dt_worker_threads =
                 (dt_threads_raw == 256 || dt_threads_raw == 640) ? dt_threads_raw : 512;
+            const int dt_post_warp =
+                (num_nodes == 1 && num_local_ranks >= 2 &&
+                 parse_env_int("PACE_SG_DT_POST_WARP", 1) != 0)
+                    ? 1
+                    : 0;
             const unsigned dt_threads = (num_nodes > 1 && num_local_ranks >= 2)
                 ? static_cast<unsigned>(dt_worker_threads + 64)
-                : static_cast<unsigned>(dt_worker_threads);
+                : static_cast<unsigned>(dt_worker_threads + (dt_post_warp != 0 ? 32 : 0));
             const int dt_slot_kb = parse_env_int("PACE_SG_DT_SLOT_KB", 0);
             const int dt_ring_req = parse_env_int("PACE_SG_DT_RING", 0);
             const int alloc_ring = std::max<int>(nvl_ring, rdma_ring);
@@ -1939,8 +1944,12 @@ void scattergather_kernel_func(
                         const size_t work_unroll = std::min<size_t>(rdma_unroll, static_cast<size_t>(mnnvl_work_unroll));
                         raw_work_slot_bytes = work_unroll * GIN_CTA_THREADS * sizeof(float4);
                     } else if (num_local_ranks > 4 && !mnnvl_unroll_explicit && mnnvl_adaptive_unroll != 0) {
-                        // L2-hot pipelined P2P ring on MNNVL (e.g. 4x4 NVL16): 128 KiB slot -> 60 MiB wave << 126 MiB L2
-                        raw_work_slot_bytes = static_cast<size_t>(131072);
+                        // L2-hot pipelined P2P ring on MNNVL (e.g. 4x4 NVL16):
+                        // 256 KiB slot for > 128 MiB (32 SMs * 15 peers * 256 KiB = 120 MiB <= 126 MiB L2)
+                        // 128 KiB slot for <= 128 MiB
+                        raw_work_slot_bytes = (total_bytes_i > (128ULL << 20))
+                            ? static_cast<size_t>(262144)
+                            : static_cast<size_t>(131072);
                     } else {
                         raw_work_slot_bytes = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
                     }
@@ -1983,11 +1992,12 @@ void scattergather_kernel_func(
                 }
 
                 std::ostringstream tag;
-                tag << "pace_sg_dt_v3_nlr" << num_local_ranks
+                tag << "pace_sg_dt_v4_nlr" << num_local_ranks
                     << "_nn" << num_nodes
                     << "_sd" << scatter_dim
                     << "_im" << dp.in_mode
                     << "_th" << dt_worker_threads
+                    << "_pw" << dt_post_warp
                     << "_ooo" << ooo_recv;
                 if (dt_credit_ring > 0) {
                     tag << "_cr" << dt_credit_ring;
@@ -2020,6 +2030,7 @@ void scattergather_kernel_func(
                     << "#define PACE_SG_DT_SCATTER_DIM " << scatter_dim << "\n"
                     << "#define PACE_SG_DT_IN_MODE " << dp.in_mode << "\n"
                     << "#define PACE_SG_DT_THREADS " << dt_worker_threads << "\n"
+                    << "#define PACE_SG_DT_POST_WARP " << dt_post_warp << "\n"
                     << "#define PACE_SG_DT_CREDIT_RING " << dt_credit_ring << "\n"
                     << "#define PACE_SG_DT_OOO_RECV " << ooo_recv << "\n"
                     << "#define PACE_SG_DT_SIGNAL_BATCH " << signal_batch_override << "\n"
@@ -2085,7 +2096,10 @@ void scattergather_kernel_func(
              (num_nodes == 1 && num_local_ranks >= 3) ||
              (num_nodes >= 3 && num_local_ranks == 1));
         const int default_tma_2w =
-            (tma_opt != 0 && tma_2w_topo_ok && num_nodes > 1) ? 1 : 0;
+            (tma_opt != 0 && tma_2w_topo_ok && num_nodes > 1 &&
+             (num_local_ranks >= 2 || total_bytes_call <= (32ULL << 20)))
+                ? 1
+                : 0;
         const int tma_2w_req =
             (parse_env_int("PACE_SG_TMA_2W", default_tma_2w) != 0 && tma_2w_topo_ok) ? 1 : 0;
         const int default_self_warp =
@@ -2344,7 +2358,9 @@ void scattergather_kernel_func(
                 const int rdma_put_kb = parse_env_int("PACE_SG_RDMA_PUT_KB", 0);
                 const int default_subslot_kb = rdma_peer_shard
                     ? 256
-                    : ((num_nodes > 1 && num_local_ranks == 1 && rdma_unsplit == 0 && rdma_put_kb <= 0 && tma_opt != 0) ? 64 : 0);
+                    : ((num_nodes > 1 && num_local_ranks == 1 && rdma_unsplit == 0 && rdma_put_kb <= 0 && tma_opt != 0)
+                           ? ((total_bytes_call <= (32ULL << 20)) ? 32 : 64)
+                           : 0);
                 const int subslot_kb_raw = parse_env_int("PACE_SG_RDMA_SUBSLOT_KB", default_subslot_kb);
                 const int subslot_bytes = (subslot_kb_raw > 0) ? (subslot_kb_raw * 1024) : 0;
                 const bool rdma_lead_explicit = has_env("PACE_SG_RDMA_LEAD_KB");

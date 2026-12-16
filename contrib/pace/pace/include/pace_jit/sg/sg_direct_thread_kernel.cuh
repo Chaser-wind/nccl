@@ -49,6 +49,9 @@
 #ifndef PACE_SG_DT_CREDIT_RING
 #define PACE_SG_DT_CREDIT_RING 0
 #endif
+#ifndef PACE_SG_DT_POST_WARP
+#define PACE_SG_DT_POST_WARP 1
+#endif
 
 namespace pace_sg_dt {
 
@@ -72,9 +75,14 @@ constexpr bool kXorOrder = (PACE_SG_DT_XOR_ORDER != 0);
 constexpr bool kUseXorNlr = kXorOrder && (kNlr > 1) && ((kNlr & (kNlr - 1)) == 0);
 constexpr bool kUseXorNodes = kXorOrder && (kNumNodes > 1) && ((kNumNodes & (kNumNodes - 1)) == 0);
 constexpr bool kMultiNodeHier = (kNumNodes > 1 && kNlr >= 2);
+constexpr bool kPostWarp = (PACE_SG_DT_POST_WARP != 0) && (kNumNodes == 1 && kNlr >= 2);
+constexpr int kPostWarpThreads = kPostWarp ? 32 : 0;
 constexpr int kWorkerThreads = PACE_SG_DT_THREADS;
 constexpr int kWgThreads = kWorkerThreads / 2;
-constexpr int kNumThreads = kMultiNodeHier ? (kWorkerThreads + 64) : kWorkerThreads;
+constexpr int kRecvBaseTid = kWgThreads + kPostWarpThreads;
+constexpr int kNumThreads = kMultiNodeHier
+    ? (kWorkerThreads + 64)
+    : (kWorkerThreads + kPostWarpThreads);
 constexpr int kCreditRingOverride = PACE_SG_DT_CREDIT_RING;
 constexpr int kCordSendWarp = kWorkerThreads >> 5;
 constexpr int kCordAckWarp = kCordSendWarp + 1;
@@ -90,6 +98,10 @@ static_assert((kNumThreads % 32) == 0 && kNumThreads <= 704, "kNumThreads must b
 
 __device__ __forceinline__ void fence_release_sys() {
     asm volatile("fence.release.sys;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_acq_rel_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
 }
 
 __device__ __forceinline__ void st_relaxed_sys_global(uint64_t* ptr, uint64_t val) {
@@ -171,6 +183,9 @@ __device__ __forceinline__ int select_signal_batch(int rem_peers, size_t valid_b
     if constexpr (kSignalBatchOverride > 0) {
         return (kSignalBatchOverride < rem_peers) ? kSignalBatchOverride : rem_peers;
     } else {
+        if constexpr (kPostWarp) {
+            return 1;
+        }
         if (valid_bytes >= static_cast<size_t>(65536)) {
             return 1;
         }
@@ -404,9 +419,10 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
         }
     } else if constexpr (kNumNodes == 1 && kNlr >= 2) {
         // =========================================================================
-        // Regime 1: Single-node / MNNVL (NVL4 / NVL16) — 256T/512T/640T Direct-Thread v8.u32
-        //   WG 0 (threads 0..kWgThreads-1):            P2P Push Send (L2-hot ring, bar 1)
-        //   WG 1 (threads kWgThreads..2*kWgThreads-1): OOO Recv Drain + Opportunistic Self (bar 2)
+        // Regime 1: Single-node / MNNVL (NVL4 / NVL16) — Direct-Thread v8.u32
+        //   WG 0 (threads 0..kWgThreads-1): Send Workers (P2P push, bar 1 credit, bar 3 handoff)
+        //   Post Warp (kPostWarp: kWgThreads..kWgThreads+31): Overlapped fence_acq_rel_sys + signal (bar 3)
+        //   WG 1 (threads kRecvBaseTid..kRecvBaseTid+kWgThreads-1): OOO Recv Drain + Self (bar 2)
         // =========================================================================
         const int credit_R =
             (kCreditRingOverride > 0 && kCreditRingOverride < R) ? kCreditRingOverride : R;
@@ -418,34 +434,46 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                 get_slot_range(slot_idx, u0, nu);
                 const size_t valid_bytes = nu * in_D_bytes;
                 const int batch_sz = select_signal_batch(kNlr - 1, valid_bytes);
-                if (gslot >= static_cast<size_t>(credit_R)) {
-                    if (warp_id == 0) {
-                        const uint64_t want = gslot + 1 - static_cast<size_t>(credit_R);
-                        for (int p = static_cast<int>(lane_id); p < kNlr - 1; p += 32) {
-                            const int dst_peer = pick_nvl_dst(p);
-                            wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), want,
-                                         rank, sm_id, dst_peer, "nvl_picked");
-                        }
-                        __syncwarp();
-                    }
-                    WG_BAR_SYNC(1, kWgThreads);
-                }
                 if (batch_sz == 1) {
                     for (int p = 0; p < kNlr - 1; ++p) {
                         const int dst_peer = pick_nvl_dst(p);
+                        if (gslot >= static_cast<size_t>(credit_R)) {
+                            if (send_tid == 0) {
+                                wait_sig_geq(c1_picked_ld_ptr(0, dst_peer),
+                                             gslot + 1 - static_cast<size_t>(credit_R),
+                                             rank, sm_id, dst_peer, "nvl_picked");
+                            }
+                            WG_BAR_SYNC(1, kWgThreads);
+                        }
                         uint8_t* dst_buf = peer_send_st_ptr(0, gslot, dst_peer, valid_bytes);
                         pace_sg::sg_v8_pack_in<kInMode, kScatterDim, 4, kL2StageKeep, kWgThreads, kL2StageKeep>(
                             send_tid, dst_buf, in_ptr, dst_peer, u0, nu, total_sh,
                             S_chunk, H_chunk, in_D_bytes, in_stride_s, in_stride_h,
                             d_vecs, d_vecs_shift, row_vecs, row_vecs_shift, h_shift);
-                        WG_BAR_SYNC(1, kWgThreads);
-                        if (send_tid == 0) {
-                            st_release_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                        if constexpr (kPostWarp) {
+                            WG_BAR_SYNC(3, kWgThreads + 32);
+                        } else {
+                            WG_BAR_SYNC(1, kWgThreads);
+                            if (send_tid == 0) {
+                                st_release_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                            }
                         }
                     }
                 } else {
                     for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
                         const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+                        if (gslot >= static_cast<size_t>(credit_R)) {
+                            if (warp_id == 0) {
+                                const uint64_t want = gslot + 1 - static_cast<size_t>(credit_R);
+                                for (int p = b_start + static_cast<int>(lane_id); p < b_end; p += 32) {
+                                    const int dst_peer = pick_nvl_dst(p);
+                                    wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), want,
+                                                 rank, sm_id, dst_peer, "nvl_picked");
+                                }
+                                __syncwarp();
+                            }
+                            WG_BAR_SYNC(1, kWgThreads);
+                        }
                         for (int p = b_start; p < b_end; ++p) {
                             const int dst_peer = pick_nvl_dst(p);
                             uint8_t* dst_buf = peer_send_st_ptr(0, gslot, dst_peer, valid_bytes);
@@ -454,10 +482,52 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                 S_chunk, H_chunk, in_D_bytes, in_stride_s, in_stride_h,
                                 d_vecs, d_vecs_shift, row_vecs, row_vecs_shift, h_shift);
                         }
-                        WG_BAR_SYNC(1, kWgThreads);
-                        if (warp_id == 0) {
+                        if constexpr (kPostWarp) {
+                            WG_BAR_SYNC(3, kWgThreads + 32);
+                        } else {
+                            WG_BAR_SYNC(1, kWgThreads);
+                            if (warp_id == 0) {
+                                if (lane_id == 0) {
+                                    fence_release_sys();
+                                }
+                                __syncwarp();
+                                for (int p = b_start + static_cast<int>(lane_id); p < b_end; p += 32) {
+                                    const int dst_peer = pick_nvl_dst(p);
+                                    st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                                }
+                                __syncwarp();
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (kPostWarp) {
+                WG_BAR_SYNC(3, kWgThreads + 32);
+            }
+        } else if (kPostWarp && threadIdx.x < kRecvBaseTid) {
+            if constexpr (kPostWarp) {
+                for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
+                    const size_t gslot = gstart_id + static_cast<size_t>(slot_idx);
+                    size_t u0 = 0, nu = 0;
+                    get_slot_range(slot_idx, u0, nu);
+                    const size_t valid_bytes = nu * in_D_bytes;
+                    const int batch_sz = select_signal_batch(kNlr - 1, valid_bytes);
+                    if (batch_sz == 1) {
+                        for (int p = 0; p < kNlr - 1; ++p) {
+                            const int dst_peer = pick_nvl_dst(p);
+                            WG_BAR_SYNC(3, kWgThreads + 32);
                             if (lane_id == 0) {
-                                fence_release_sys();
+                                fence_acq_rel_sys();
+                                st_relaxed_sys_global(c1_done_st_ptr(0, dst_peer), gslot + 1);
+                            }
+                            __syncwarp();
+                        }
+                    } else {
+                        for (int b_start = 0; b_start < kNlr - 1; b_start += batch_sz) {
+                            const int b_end = (b_start + batch_sz < kNlr - 1) ? (b_start + batch_sz) : (kNlr - 1);
+                            WG_BAR_SYNC(3, kWgThreads + 32);
+                            if (lane_id == 0) {
+                                fence_acq_rel_sys();
                             }
                             __syncwarp();
                             for (int p = b_start + static_cast<int>(lane_id); p < b_end; p += 32) {
@@ -468,9 +538,10 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                         }
                     }
                 }
+                WG_BAR_SYNC(3, kWgThreads + 32);
             }
         } else {
-            const int recv_tid = static_cast<int>(threadIdx.x) - kWgThreads;
+            const int recv_tid = static_cast<int>(threadIdx.x) - kRecvBaseTid;
             size_t self_u_done = 0;
             const size_t self_chunk_u = steady_units;
             int p_cur = (local_rank + 1 + static_cast<int>(sm_id % static_cast<uint32_t>(kRemNlr))) % kNlr;

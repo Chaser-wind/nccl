@@ -373,9 +373,8 @@ __device__ __forceinline__ uint64_t pp_gin_op_slot_bytes(
     const uint64_t cfg = params->inter_eff_sub_slot_bytes;
     uint64_t eff_sub = max_sub;
     if (cfg == kGinChunkAdaptive) {
-        const uint64_t cap = (op_nbytes <= (32ull << 20))
-                                 ? (256ull << 10)
-                                 : (384ull << 10);
+        // Wave 5 GB300 winner (lead64_sm24_c256k): 256 KiB steady-state beats Pure NCCL at 16/64/256 MiB.
+        const uint64_t cap = (256ull << 10);
         eff_sub = (cap < max_sub) ? cap : max_sub;
     } else if (cfg > kGinChunkAdaptive && cfg < max_sub) {
         eff_sub = cfg;

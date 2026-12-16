@@ -178,21 +178,29 @@ struct SmBufferLayout {
 //   [0, ~128 KiB)       : p2p_ptrs[0..Nlr-1] + Ring NVL sigs / ThreadCopy Direct-Push sigs
 //   [1 MiB, 1.5 MiB)    : per-SM persistent uint64_t ring_gstart[sm_id]
 //   [1.5 MiB, 2 MiB)    : Bidirectional Dual-Ring TMA per-SM sigs + gstart (64B/SM)
-//   [2 MiB, 3 MiB)      : AG NVLS Multimem signals (kAgMultimemSigOffset = 2 MiB)
-//   [3 MiB, 4 MiB)      : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
+//   [2 MiB, 2.5 MiB)    : AG NVLS Multimem legacy barrier signals (kAgMultimemSigOffset = 2 MiB)
+//   [2.5 MiB, 3 MiB)    : AG NVLS Multimem lockless per-peer signals (kAgMultimemNoBarSigOffset = 2.5 MiB)
+//   [3 MiB, 3.5 MiB)    : TMA Direct-Push per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
+//   [3.5 MiB, 3.75 MiB) : 1-Hop Direct-Push RDMA per-SM persistent uint64_t gstart[sm_id]
+//   [3.75 MiB, 4 MiB)   : 1-Hop L2-Hot Peer-Pull TMA per-SM peer signals (data_ready[Nlr], ack[Nlr], gstart)
 constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
+constexpr size_t kAgMultimemNoBarSigOffset = 2560ull * 1024ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
 constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
+constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
 static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
               && kAgDualRingSigOffset < 2ull * 1024ull * 1024ull,
               "kAgDualRingSigOffset must lie in (1 MiB, 2 MiB)");
-static_assert(kAgDirectPeerSigOffset > 2ull * 1024ull * 1024ull
-              && kAgDirectPeerSigOffset < kAgRdmaDirectGstartOffset
-              && kAgRdmaDirectGstartOffset < kAgSignalBufferBytes,
-              "kAgDirectPeerSigOffset and kAgRdmaDirectGstartOffset must lie in (2 MiB, 4 MiB)");
+static_assert(2ull * 1024ull * 1024ull < kAgMultimemNoBarSigOffset
+              && kAgMultimemNoBarSigOffset < kAgDirectPeerSigOffset,
+              "kAgMultimemNoBarSigOffset must lie in (2 MiB, 3 MiB)");
+static_assert(kAgDirectPeerSigOffset < kAgRdmaDirectGstartOffset
+              && kAgRdmaDirectGstartOffset < kAgPeerPullSigOffset
+              && kAgPeerPullSigOffset < kAgSignalBufferBytes,
+              "Direct/RDMA-Direct/Peer-Pull signal regions must be strictly ordered within [3 MiB, 4 MiB)");
 
 __device__ __forceinline__ void fence_release_sys() {
     asm volatile("fence.release.sys;" ::: "memory");
@@ -262,6 +270,15 @@ __device__ __forceinline__ uint64_t* ag_direct_peer_sig_block_local(
     constexpr size_t kPerSmBytes = ag_direct_peer_sig_per_sm_bytes<kNumLocalRanks>();
     return reinterpret_cast<uint64_t*>(
         reinterpret_cast<uint8_t*>(signal_buffer) + kAgDirectPeerSigOffset
+        + static_cast<size_t>(sm_id) * kPerSmBytes);
+}
+
+template <int kNumLocalRanks>
+__device__ __forceinline__ uint64_t* ag_peer_pull_sig_block_local(
+    void* signal_buffer, uint32_t sm_id) {
+    constexpr size_t kPerSmBytes = ag_direct_peer_sig_per_sm_bytes<kNumLocalRanks>();
+    return reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uint8_t*>(signal_buffer) + kAgPeerPullSigOffset
         + static_cast<size_t>(sm_id) * kPerSmBytes);
 }
 

@@ -37,6 +37,17 @@ constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
 #ifndef PACE_AG_RDMA_DIRECT_SIG_BASE
 #define PACE_AG_RDMA_DIRECT_SIG_BASE 0
 #endif
+#ifndef PACE_AG_PEER_PULL
+#define PACE_AG_PEER_PULL 0
+#endif
+#ifndef PACE_AG_PEER_PULL_CWG
+#define PACE_AG_PEER_PULL_CWG 1
+#endif
+
+constexpr bool kAgUsePeerPull = (PACE_AG_PEER_PULL != 0) && kSingleNode
+    && (!kUseHypernodeDirect) && (kNumLocalRanks >= 2) && (kNumLocalRanks <= 8);
+constexpr int kAgPeerPullCwg = (kAgUsePeerPull && PACE_AG_PEER_PULL_CWG == 2) ? 2 : 1;
+constexpr int kAgTmaTotalWGs = kAgUsePeerPull ? (1 + kAgPeerPullCwg) : kTmaWG;
 
 // ==========================================================================
 // DeepJIT Multi-WG TMA 1D Ring & Hypernode Direct-Push AllGather Kernel
@@ -61,7 +72,7 @@ constexpr bool kUseHypernodeDirect = (kNumLocalRanks > 8);
 //     boundaries directly in TMA Load/Store with zero inter-tensor bubble.
 // ==========================================================================
 
-extern "C" __global__ void __launch_bounds__(kTmaWG * 64, 1)
+extern "C" __global__ void __launch_bounds__(kAgTmaTotalWGs * 64, 1)
 pace_ag_tma_ring_kernel(
     uint64_t input_ptr,
     uint64_t output_ptr,
@@ -127,7 +138,7 @@ pace_ag_tma_ring_kernel(
     const uint32_t num_sms = gridDim.x;
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
     const int lane_id = static_cast<int>(threadIdx.x & 31u);
-    const int wg = (kTmaWG == 1) ? 0 : (warp_id >> 1);
+    const int wg = (kAgTmaTotalWGs == 1) ? 0 : (warp_id >> 1);
     const bool is_store_warp = (warp_id & 1) != 0;
     const int node_id = rank / kNumLocalRanks;
     const int local_rank = rank % kNumLocalRanks;
@@ -149,10 +160,10 @@ pace_ag_tma_ring_kernel(
     emit_arrival_beacon<kSingleNode, kNumLocalRanks, kNumNodes>(
         dev_comm, rank, sm_id, arrival_sig_base);
 
-    // Dynamic shared memory: kTmaWG independent N-stage TMA ring buffers.
+    // Dynamic shared memory: kAgTmaTotalWGs independent N-stage TMA ring buffers.
     extern __shared__ __align__(128) uint8_t s_ring_buf[];
-    __shared__ pace_jit::TmaRingMeta<kStages> s_meta[kTmaWG];
-    __shared__ volatile int s_recv_peer_ring[kStages];
+    __shared__ pace_jit::TmaRingMeta<kStages> s_meta[kAgTmaTotalWGs];
+    __shared__ volatile int s_recv_peer_ring[kAgPeerPullCwg][kStages];
     __shared__ void* s_p2p[kNumLocalRanks];
     __shared__ int s_gin_lock;
 
@@ -175,7 +186,7 @@ pace_ag_tma_ring_kernel(
     if (threadIdx.x == 0) {
         s_gin_lock = 0;
         #pragma unroll
-        for (int w = 0; w < kTmaWG; ++w) {
+        for (int w = 0; w < kAgTmaTotalWGs; ++w) {
             pace_jit::tma_ring_init<kStages>(s_meta[w]);
         }
     }
@@ -507,7 +518,7 @@ pace_ag_tma_ring_kernel(
                                 const uint32_t phase = (load_iter / static_cast<uint32_t>(kStages)) & 1u;
                                 mbarrier_wait_parity(&s_meta[0].empty[stage], phase);
                                 if (c == 0u) {
-                                    s_recv_peer_ring[stage] = src_rank;
+                                    s_recv_peer_ring[0][stage] = src_rank;
                                 }
                                 uint8_t* smem_slot = s_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
                                 mbarrier_arrive_and_expect_tx(&s_meta[0].full[stage], bytes);
@@ -669,7 +680,7 @@ pace_ag_tma_ring_kernel(
                             const uint32_t phase = (store_iter / static_cast<uint32_t>(kStages)) & 1u;
                             mbarrier_wait_parity(&s_meta[0].full[stage], phase);
                             if (c == 0u) {
-                                src_rank = s_recv_peer_ring[stage];
+                                src_rank = s_recv_peer_ring[0][stage];
                             }
                             const uint8_t* smem_slot = s_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
                             const size_t off = static_cast<size_t>(c) * kChunkBytes;
@@ -715,6 +726,401 @@ pace_ag_tma_ring_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
             st_na_global(my_gstart_ptr, base_wave + sm_waves);
+        }
+        return;
+    }
+
+    // ======================================================================
+    // 1-Hop L2-Hot Peer-Pull AllGather (Single-Node NVLink, 2 <= Nlr <= 8)
+    //
+    // Each rank stages ONLY its OWN input slice ONCE into its OWN local
+    // nvl_recv[slot] (evict_first=false -> 100% L2-hot, e.g. 64 MiB at 256M
+    // on 1x4 << 126 MiB GB300 L2) + simultaneously writes local out_buf[r].
+    // Remote peers (1 or 2 Consumer TMA WGs) poll peer_ready out-of-order and
+    // TMA-PULL directly from peer_nvl_recv[p][slot] (peer's L2 over NVLink)
+    // -> SMEM -> out_buf[p] (evict_first=true).
+    // ======================================================================
+    if constexpr (kAgUsePeerPull) {
+        constexpr size_t kNvlRecvArea = static_cast<size_t>(kNvlRing) * kSlotBytes;
+        constexpr size_t kPullSlotRaw = (kNvlRecvArea >= 524288ull)
+            ? 262144ull
+            : ((kNvlRecvArea / 2ull) & ~size_t(31));
+        constexpr size_t kPullSlotBytes =
+            (kPullSlotRaw < kSlotBytes) ? kPullSlotRaw : kSlotBytes;
+        constexpr int kPullRingRaw = static_cast<int>(kNvlRecvArea / kPullSlotBytes);
+        constexpr int kPullRing = (kPullRingRaw > 8) ? 8 : kPullRingRaw;
+        static_assert(!kAgUsePeerPull || (kPullSlotBytes >= 16ull && (kPullSlotBytes % 16ull) == 0ull),
+                      "kPullSlotBytes must be >= 16 and 16B-aligned");
+        static_assert(!kAgUsePeerPull || (kPullRing >= 1
+                      && static_cast<size_t>(kPullRing) * kPullSlotBytes <= kNvlRecvArea),
+                      "kPullRing * kPullSlotBytes must fit within kNvlRecvArea");
+
+        constexpr uint64_t kPullSlotF4 = kPullSlotBytes / 16ull;
+        const uint64_t pull_slot_f4 =
+            (eff_slot_f4 >= 16ull && eff_slot_f4 <= kPullSlotF4) ? eff_slot_f4 : kPullSlotF4;
+        const uint64_t total_pull_slots = ceil_div<uint64_t>(per_sm_f4_max, pull_slot_f4);
+
+        uint64_t* my_pull_blk =
+            ag_peer_pull_sig_block_local<kNumLocalRanks>(signal_buffer, sm_id);
+        uint64_t* my_data_ready = my_pull_blk;
+        uint64_t* my_ack = my_pull_blk + kNumLocalRanks;
+        uint64_t* my_pull_gstart = my_pull_blk + 2 * kNumLocalRanks;
+        const uint64_t pull_base_slot = __ldg(my_pull_gstart);
+
+        constexpr int kPeerCnt = kNumLocalRanks - 1;
+        constexpr int kNlrWords = (kNumLocalRanks + 63) / 64;
+
+        if (warp_id == 0) {
+            if (lane_id == 0) {
+                pace_jit::TmaRingMeta<kStages>& p_meta = s_meta[0];
+                uint8_t* p_ring_buf = s_ring_buf;
+                uint32_t load_iter = 0u;
+                for (uint64_t s = 0; s < total_pull_slots; ++s) {
+                    const uint64_t f4_off = s * pull_slot_f4;
+                    const uint64_t cnt_f4 = (f4_off < my_work_f4)
+                        ? ag_min<uint64_t>(pull_slot_f4, my_work_f4 - f4_off)
+                        : 0ull;
+                    const size_t bytes_local = static_cast<size_t>(cnt_f4 * 16ull);
+                    if (bytes_local == 0ull) continue;
+                    const uint64_t byte_off_base = (smf4start + f4_off) * 16ull;
+                    const uint32_t num_chunks = static_cast<uint32_t>(
+                        ceil_div<size_t>(bytes_local, kChunkBytes));
+                    for (uint32_t c = 0u; c < num_chunks; ++c) {
+                        const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                        const int bytes = static_cast<int>(
+                            ag_min<size_t>(kChunkBytes, bytes_local - off));
+                        tma_load_input_chunk(
+                            p_meta, p_ring_buf, byte_off_base + off, bytes,
+                            load_iter++, /*evict_first=*/true);
+                    }
+                }
+            }
+        } else if (warp_id == 1) {
+            pace_jit::TmaRingMeta<kStages>& p_meta = s_meta[0];
+            uint8_t* p_ring_buf = s_ring_buf;
+            uint32_t store_iter = 0u;
+            uint64_t min_acked = pull_base_slot;
+            for (uint64_t s = 0; s < total_pull_slots; ++s) {
+                const uint64_t global_step = pull_base_slot + s;
+                const uint64_t f4_off = s * pull_slot_f4;
+                const uint64_t cnt_f4 = (f4_off < my_work_f4)
+                    ? ag_min<uint64_t>(pull_slot_f4, my_work_f4 - f4_off)
+                    : 0ull;
+                const size_t bytes_local = static_cast<size_t>(cnt_f4 * 16ull);
+                const uint32_t m = static_cast<uint32_t>(
+                    global_step % static_cast<uint64_t>(kPullRing));
+                uint8_t* local_stage_base =
+                    buf.nvl_recv + static_cast<size_t>(m) * kPullSlotBytes;
+
+                if (lane_id == 0) {
+                    if (s >= static_cast<uint64_t>(kPullRing)) {
+                        const uint64_t need_ack = global_step + 1ull - static_cast<uint64_t>(kPullRing);
+                        if (need_ack > min_acked) {
+                            uint64_t new_min = ~0ull;
+                            const auto bt = clock64();
+                            for (int k = 1; k < kNumLocalRanks; ++k) {
+                                const int dst_local = (local_rank + k) % kNumLocalRanks;
+                                uint64_t v = ld_acquire_sys_global(my_ack + dst_local);
+                                while (v < need_ack) {
+                                    if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                        printf("[rank %d dev %d sm %u] ag_peer_pull ack timeout peer=%d got=%lu need=%lu\n",
+                                               rank, cuda_device_id, sm_id, dst_local,
+                                               static_cast<unsigned long>(v),
+                                               static_cast<unsigned long>(need_ack));
+                                        __trap();
+                                    }
+                                    v = ld_acquire_sys_global(my_ack + dst_local);
+                                }
+                                if (v < new_min) new_min = v;
+                            }
+                            min_acked = new_min;
+                        }
+                    }
+
+                    if (bytes_local > 0ull) {
+                        const uint64_t byte_off_base = (smf4start + f4_off) * 16ull;
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(bytes_local, kChunkBytes));
+                        for (uint32_t c = 0u; c < num_chunks; ++c) {
+                            const uint32_t stage = store_iter % static_cast<uint32_t>(kStages);
+                            const uint32_t phase =
+                                (store_iter / static_cast<uint32_t>(kStages)) & 1u;
+                            mbarrier_wait_parity(&p_meta.full[stage], phase);
+                            const uint8_t* smem_slot =
+                                p_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+                            const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                            const int bytes = static_cast<int>(
+                                ag_min<size_t>(kChunkBytes, bytes_local - off));
+                            tma_store_1d<false>(smem_slot, local_stage_base + off, bytes,
+                                                /*evict_first=*/false);
+                            tma_store_output_chunk(smem_slot, local_rank,
+                                                   byte_off_base + off, bytes);
+                            tma_commit_group();
+                            if (c >= static_cast<uint32_t>(kStoreDepth)) {
+                                tma_store_wait<kStoreDepth>();
+                                const uint32_t done_stage =
+                                    (store_iter - static_cast<uint32_t>(kStoreDepth))
+                                    % static_cast<uint32_t>(kStages);
+                                mbarrier_arrive(&p_meta.empty[done_stage]);
+                            }
+                            ++store_iter;
+                        }
+                        tma_store_wait_complete<0>();
+                        tma_store_gmem_fence<1>();
+                        const uint32_t tail =
+                            (num_chunks < static_cast<uint32_t>(kStoreDepth))
+                                ? num_chunks
+                                : static_cast<uint32_t>(kStoreDepth);
+                        for (uint32_t t = 0u; t < tail; ++t) {
+                            const uint32_t done_stage =
+                                (store_iter - tail + t) % static_cast<uint32_t>(kStages);
+                            mbarrier_arrive(&p_meta.empty[done_stage]);
+                        }
+                    }
+                    fence_release_sys();
+                }
+                __syncwarp();
+                const uint64_t sig_val = global_step + 1ull;
+                for (int k = lane_id; k < kPeerCnt; k += 32) {
+                    const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                    const int dst_local = (local_rank + d) % kNumLocalRanks;
+                    uint64_t* peer_ready =
+                        nvl_p2p_u64(my_data_ready, buf.gin_base, s_p2p, dst_local) + local_rank;
+                    st_relaxed_sys_global(peer_ready, sig_val);
+                }
+                __syncwarp();
+            }
+        } else {
+            const int c_warp = warp_id - 2;
+            const int cwg = (kAgPeerPullCwg == 1) ? 0 : (c_warp >> 1);
+            const bool is_cstore = (c_warp & 1) != 0;
+            pace_jit::TmaRingMeta<kStages>& c_meta = s_meta[1 + cwg];
+            uint8_t* c_ring_buf =
+                s_ring_buf + static_cast<size_t>(1 + cwg) * static_cast<size_t>(kStages) * kChunkBytes;
+
+            auto compute_cwg_slice = [&](size_t bytes_local, size_t& cwg_off, size_t& cwg_bytes) {
+                if constexpr (kAgPeerPullCwg == 1) {
+                    cwg_off = 0ull;
+                    cwg_bytes = bytes_local;
+                } else {
+                    const uint32_t total_chunks = static_cast<uint32_t>(
+                        ceil_div<size_t>(bytes_local, kChunkBytes));
+                    const size_t split = static_cast<size_t>(total_chunks / 2u) * kChunkBytes;
+                    if (cwg == 0) {
+                        cwg_off = 0ull;
+                        cwg_bytes = ag_min<size_t>(split, bytes_local);
+                    } else {
+                        cwg_off = ag_min<size_t>(split, bytes_local);
+                        cwg_bytes = bytes_local - cwg_off;
+                    }
+                }
+            };
+
+            if (!is_cstore) {
+                if (lane_id == 0) {
+                    uint32_t c_load_iter = 0u;
+                    for (uint64_t s = 0; s < total_pull_slots; ++s) {
+                        const uint64_t global_step = pull_base_slot + s;
+                        const uint64_t want_sig = global_step + 1ull;
+                        const uint64_t f4_off = s * pull_slot_f4;
+                        const uint64_t cnt_f4 = (f4_off < my_work_f4)
+                            ? ag_min<uint64_t>(pull_slot_f4, my_work_f4 - f4_off)
+                            : 0ull;
+                        const size_t bytes_local = static_cast<size_t>(cnt_f4 * 16ull);
+                        size_t cwg_off = 0ull, cwg_bytes = 0ull;
+                        compute_cwg_slice(bytes_local, cwg_off, cwg_bytes);
+                        if (cwg_bytes == 0ull) continue;
+
+                        const uint32_t m = static_cast<uint32_t>(
+                            global_step % static_cast<uint64_t>(kPullRing));
+                        uint8_t* local_equiv_stage =
+                            buf.nvl_recv + static_cast<size_t>(m) * kPullSlotBytes;
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(cwg_bytes, kChunkBytes));
+                        AgBitset<kNlrWords> done_bits;
+                        done_bits.clear();
+                        int done_cnt = 0;
+                        auto bt = clock64();
+                        while (done_cnt < kPeerCnt) {
+                            bool progressed = false;
+                            for (int k = 0; k < kPeerCnt; ++k) {
+                                const int d = hypernode_shift<kNumLocalRanks>(sm_id, cwg, k);
+                                const int src_local = (local_rank + d) % kNumLocalRanks;
+                                if (done_bits.test(src_local)) continue;
+                                if (ld_acquire_sys_global(my_data_ready + src_local) < want_sig) {
+                                    continue;
+                                }
+                                done_bits.set(src_local);
+                                ++done_cnt;
+                                progressed = true;
+                                const uint8_t* remote_stage_base =
+                                    nvl_p2p_ptr(local_equiv_stage, buf.gin_base, s_p2p, src_local);
+                                for (uint32_t c = 0u; c < num_chunks; ++c) {
+                                    const uint32_t stage =
+                                        c_load_iter % static_cast<uint32_t>(kStages);
+                                    const uint32_t phase =
+                                        (c_load_iter / static_cast<uint32_t>(kStages)) & 1u;
+                                    mbarrier_wait_parity(&c_meta.empty[stage], phase);
+                                    if (c == 0u) {
+                                        s_recv_peer_ring[cwg][stage] = src_local;
+                                    }
+                                    uint8_t* smem_slot =
+                                        c_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+                                    const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                    const int bytes = static_cast<int>(
+                                        ag_min<size_t>(kChunkBytes, cwg_bytes - off));
+                                    mbarrier_arrive_and_expect_tx(&c_meta.full[stage], bytes);
+                                    tma_load_1d(smem_slot, remote_stage_base + cwg_off + off,
+                                                &c_meta.full[stage], bytes,
+                                                /*evict_first=*/false);
+                                    ++c_load_iter;
+                                }
+                            }
+                            if (progressed) {
+                                bt = clock64();
+                            } else if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                printf("[rank %d dev %d sm %u] ag_peer_pull data_ready timeout cwg=%d want=%lu done=%d/%d\n",
+                                       rank, cuda_device_id, sm_id, cwg,
+                                       static_cast<unsigned long>(want_sig), done_cnt, kPeerCnt);
+                                __trap();
+                            }
+                        }
+                    }
+                }
+            } else {
+                uint32_t c_store_iter = 0u;
+                for (uint64_t s = 0; s < total_pull_slots; ++s) {
+                    const uint64_t global_step = pull_base_slot + s;
+                    const uint64_t want_sig = global_step + 1ull;
+                    const uint64_t f4_off = s * pull_slot_f4;
+                    const uint64_t cnt_f4 = (f4_off < my_work_f4)
+                        ? ag_min<uint64_t>(pull_slot_f4, my_work_f4 - f4_off)
+                        : 0ull;
+                    const size_t bytes_local = static_cast<size_t>(cnt_f4 * 16ull);
+                    size_t cwg_off = 0ull, cwg_bytes = 0ull;
+                    compute_cwg_slice(bytes_local, cwg_off, cwg_bytes);
+
+                    if (bytes_local == 0ull) {
+                        if (cwg == 0 && lane_id == 0) {
+                            const auto bt = clock64();
+                            for (int k = 1; k < kNumLocalRanks; ++k) {
+                                const int src_local = (local_rank + k) % kNumLocalRanks;
+                                while (ld_acquire_sys_global(my_data_ready + src_local) < want_sig) {
+                                    if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                                        printf("[rank %d dev %d sm %u] ag_peer_pull pad_ready timeout peer=%d want=%lu\n",
+                                               rank, cuda_device_id, sm_id, src_local,
+                                               static_cast<unsigned long>(want_sig));
+                                        __trap();
+                                    }
+                                }
+                            }
+                            fence_release_sys();
+                        }
+                        if constexpr (kAgPeerPullCwg > 1) {
+                            asm volatile("bar.sync 3, %0;" :: "n"(kAgPeerPullCwg * 32) : "memory");
+                        }
+                        if (cwg == 0) {
+                            __syncwarp();
+                            for (int k = lane_id; k < kPeerCnt; k += 32) {
+                                const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                                const int src_local = (local_rank + d) % kNumLocalRanks;
+                                uint64_t* peer_ack =
+                                    nvl_p2p_u64(my_ack, buf.gin_base, s_p2p, src_local) + local_rank;
+                                st_relaxed_sys_global(peer_ack, want_sig);
+                            }
+                            __syncwarp();
+                        }
+                        continue;
+                    }
+
+                    if (cwg_bytes > 0ull && lane_id == 0) {
+                        const uint64_t byte_off_base = (smf4start + f4_off) * 16ull;
+                        const uint32_t num_chunks = static_cast<uint32_t>(
+                            ceil_div<size_t>(cwg_bytes, kChunkBytes));
+                        for (int p_done = 0; p_done < kPeerCnt; ++p_done) {
+                            int src_local = 0;
+                            for (uint32_t c = 0u; c < num_chunks; ++c) {
+                                const uint32_t stage =
+                                    c_store_iter % static_cast<uint32_t>(kStages);
+                                const uint32_t phase =
+                                    (c_store_iter / static_cast<uint32_t>(kStages)) & 1u;
+                                mbarrier_wait_parity(&c_meta.full[stage], phase);
+                                if (c == 0u) {
+                                    src_local = s_recv_peer_ring[cwg][stage];
+                                }
+                                const uint8_t* smem_slot =
+                                    c_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
+                                const size_t off = static_cast<size_t>(c) * kChunkBytes;
+                                const int bytes = static_cast<int>(
+                                    ag_min<size_t>(kChunkBytes, cwg_bytes - off));
+                                tma_store_output_chunk(smem_slot, src_local,
+                                                       byte_off_base + cwg_off + off, bytes);
+                                tma_commit_group();
+                                if (c_store_iter >= static_cast<uint32_t>(kStoreDepth)) {
+                                    tma_store_wait<kStoreDepth>();
+                                    const uint32_t done_stage =
+                                        (c_store_iter - static_cast<uint32_t>(kStoreDepth))
+                                        % static_cast<uint32_t>(kStages);
+                                    mbarrier_arrive(&c_meta.empty[done_stage]);
+                                }
+                                ++c_store_iter;
+                            }
+                            if constexpr (kAgPeerPullCwg == 1) {
+                                uint64_t* peer_ack =
+                                    nvl_p2p_u64(my_ack, buf.gin_base, s_p2p, src_local) + local_rank;
+                                st_release_sys_global(peer_ack, want_sig);
+                            }
+                        }
+                    }
+
+                    if constexpr (kAgPeerPullCwg > 1) {
+                        asm volatile("bar.sync 3, %0;" :: "n"(kAgPeerPullCwg * 32) : "memory");
+                        if (cwg == 0) {
+                            if (lane_id == 0) fence_release_sys();
+                            __syncwarp();
+                            for (int k = lane_id; k < kPeerCnt; k += 32) {
+                                const int d = hypernode_shift<kNumLocalRanks>(sm_id, 0, k);
+                                const int src_local = (local_rank + d) % kNumLocalRanks;
+                                uint64_t* peer_ack =
+                                    nvl_p2p_u64(my_ack, buf.gin_base, s_p2p, src_local) + local_rank;
+                                st_relaxed_sys_global(peer_ack, want_sig);
+                            }
+                            __syncwarp();
+                        }
+                    }
+                }
+                if (lane_id == 0 && c_store_iter > 0u) {
+                    tma_store_wait_complete<0>();
+                    tma_store_gmem_fence<1>();
+                    const uint32_t tail =
+                        (c_store_iter < static_cast<uint32_t>(kStoreDepth))
+                            ? c_store_iter
+                            : static_cast<uint32_t>(kStoreDepth);
+                    for (uint32_t t = 0u; t < tail; ++t) {
+                        const uint32_t done_stage =
+                            (c_store_iter - tail + t) % static_cast<uint32_t>(kStages);
+                        mbarrier_arrive(&c_meta.empty[done_stage]);
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const uint64_t final_ack = pull_base_slot + total_pull_slots;
+            const auto bt = clock64();
+            for (int k = 1; k < kNumLocalRanks; ++k) {
+                const int dst_local = (local_rank + k) % kNumLocalRanks;
+                while (ld_acquire_sys_global(my_ack + dst_local) < final_ack) {
+                    if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
+                        printf("[rank %d dev %d sm %u] ag_peer_pull final_ack timeout peer=%d need=%lu\n",
+                               rank, cuda_device_id, sm_id, dst_local,
+                               static_cast<unsigned long>(final_ack));
+                        __trap();
+                    }
+                }
+            }
+            st_na_global(my_pull_gstart, final_ack);
         }
         return;
     }
@@ -1203,7 +1609,7 @@ pace_ag_tma_ring_kernel(
                                         (recv_load_iter / static_cast<uint32_t>(kStages)) & 1u;
                                     mbarrier_wait_parity(&s_meta[1].empty[stage], phase);
                                     if (c == 0u) {
-                                        s_recv_peer_ring[stage] = src_local;
+                                        s_recv_peer_ring[0][stage] = src_local;
                                     }
                                     uint8_t* smem_slot =
                                         recv_ring_buf + static_cast<size_t>(stage) * kChunkBytes;
@@ -1262,7 +1668,7 @@ pace_ag_tma_ring_kernel(
                                         (recv_store_iter / static_cast<uint32_t>(kStages)) & 1u;
                                     mbarrier_wait_parity(&s_meta[1].full[stage], phase);
                                     if (c == 0u) {
-                                        src_local = s_recv_peer_ring[stage];
+                                        src_local = s_recv_peer_ring[0][stage];
                                     }
                                     const int src_rank = src_node * kNumLocalRanks + src_local;
                                     const uint8_t* smem_slot =

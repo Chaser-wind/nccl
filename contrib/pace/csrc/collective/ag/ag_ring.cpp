@@ -21,19 +21,23 @@ constexpr int kRingMaxTensors = 256;
 constexpr int kTmaChunkBytes = 16384;  // 16 KB TMA chunk (tuned plateau on Hopper/Blackwell)
 constexpr size_t kAgSignalBufferBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kAgRingGstartOffset = 1ull * 1024ull * 1024ull;
-constexpr size_t kAgRdmaDirectGstartOffset = 1280ull * 1024ull;
 constexpr size_t kAgDualRingSigOffset = 1536ull * 1024ull;
 constexpr size_t kAgDualRingSigPerSmBytes = 64ull;
 constexpr size_t kAgMultimemSigOffset = 2ull * 1024ull * 1024ull;
+constexpr size_t kAgMultimemNoBarSigOffset = 2560ull * 1024ull;
 constexpr size_t kAgDirectPeerSigOffset = 3ull * 1024ull * 1024ull;
-static_assert(kAgRingGstartOffset < kAgRdmaDirectGstartOffset
-              && kAgRdmaDirectGstartOffset < kAgDualRingSigOffset,
-              "kAgRdmaDirectGstartOffset must lie in (1 MiB, 1.5 MiB)");
-static_assert(kAgDualRingSigOffset < kAgMultimemSigOffset,
-              "kAgDualRingSigOffset must lie below kAgMultimemSigOffset");
-static_assert(kAgMultimemSigOffset < kAgDirectPeerSigOffset
-              && kAgDirectPeerSigOffset < kAgSignalBufferBytes,
-              "kAgDirectPeerSigOffset must lie in (2 MiB, 4 MiB)");
+constexpr size_t kAgRdmaDirectGstartOffset = 3584ull * 1024ull;
+constexpr size_t kAgPeerPullSigOffset = 3840ull * 1024ull;
+static_assert(kAgRingGstartOffset < kAgDualRingSigOffset
+              && kAgDualRingSigOffset < kAgMultimemSigOffset,
+              "kAgDualRingSigOffset must lie in (1 MiB, 2 MiB)");
+static_assert(kAgMultimemSigOffset < kAgMultimemNoBarSigOffset
+              && kAgMultimemNoBarSigOffset < kAgDirectPeerSigOffset,
+              "kAgMultimemNoBarSigOffset must lie in (2 MiB, 3 MiB)");
+static_assert(kAgDirectPeerSigOffset < kAgRdmaDirectGstartOffset
+              && kAgRdmaDirectGstartOffset < kAgPeerPullSigOffset
+              && kAgPeerPullSigOffset < kAgSignalBufferBytes,
+              "Direct/RDMA-Direct/Peer-Pull signal regions must be strictly ordered within [3 MiB, 4 MiB)");
 
 bool ag_tma_direct_slot_fits(int num_local_ranks, int nvl_ring, size_t slot_bytes) {
     if (num_local_ranks < 2 || nvl_ring < 1) {
@@ -43,6 +47,21 @@ bool ag_tma_direct_slot_fits(int num_local_ranks, int nvl_ring, size_t slot_byte
     const size_t sub1 = (nvl_recv_area / static_cast<size_t>(num_local_ranks)) & ~size_t(31);
     const size_t eff_sub = std::min<size_t>(sub1, slot_bytes);
     return eff_sub >= 16384ull;
+}
+
+bool ag_peer_pull_fits(int num_local_ranks, int nvl_ring, size_t slot_bytes, int num_blocks) {
+    if (num_local_ranks < 2 || num_local_ranks > 8 || nvl_ring < 1 || num_blocks < 1) {
+        return false;
+    }
+    const size_t nvl_recv_area = static_cast<size_t>(nvl_ring) * slot_bytes;
+    if (nvl_recv_area < 65536ull) {
+        return false;
+    }
+    const size_t peer_pull_per_sm = align_up<size_t>(
+        (static_cast<size_t>(num_local_ranks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);
+    const size_t peer_pull_end =
+        kAgPeerPullSigOffset + static_cast<size_t>(num_blocks) * peer_pull_per_sm;
+    return peer_pull_end <= kAgSignalBufferBytes;
 }
 
 bool env_is_auto(const char* env) {
@@ -111,11 +130,19 @@ bool resolve_ag_multimem(
     return env_is_true(env);
 }
 
-int resolve_ag_tma_chunk_bytes(bool single_node, int num_local_ranks, bool use_hypernode_direct) {
+int resolve_ag_tma_chunk_bytes(
+    bool single_node, int num_local_ranks, bool use_hypernode_direct,
+    bool use_peer_pull, int peer_pull_cwg)
+{
     const char* env = std::getenv("PACE_AG_TMA_CHUNK_KB");
     if (env_is_auto(env)) {
         // Wave 2 proved 32 KiB TMA chunks boost 1x4 Direct-Push to 717.9 GB/s at 256M.
+        // Peer-Pull with 1 Consumer WG (2 WGs total) likewise fits 3x32K=96K/WG (192 KiB SMEM);
+        // 2 Consumer WGs (3 WGs total) uses 16 KiB to preserve 4 pipeline stages (192 KiB SMEM).
         if (single_node && use_hypernode_direct && num_local_ranks >= 2 && num_local_ranks <= 8) {
+            return 32768;
+        }
+        if (use_peer_pull && peer_pull_cwg == 1) {
             return 32768;
         }
         return kTmaChunkBytes;
@@ -125,6 +152,47 @@ int resolve_ag_tma_chunk_bytes(bool single_node, int num_local_ranks, bool use_h
         return 32768;
     }
     return 16384;
+}
+
+int resolve_ag_peer_pull_cwg() {
+    const char* env = std::getenv("PACE_AG_PEER_PULL_CWG");
+    if (env_is_auto(env)) {
+        return 1;
+    }
+    return (parse_env_int(env, 1) == 2) ? 2 : 1;
+}
+
+uint64_t compute_ag_peer_pull_eff_slot_f4(
+    int nvl_ring, size_t slot_bytes, size_t total_gathered_bytes)
+{
+    const size_t nvl_recv_area = static_cast<size_t>(nvl_ring) * slot_bytes;
+    const size_t pull_slot_raw = (nvl_recv_area >= 524288ull)
+        ? 262144ull
+        : ((nvl_recv_area / 2ull) & ~size_t(31));
+    const size_t pull_slot_bytes = std::min<size_t>(pull_slot_raw, slot_bytes);
+    const uint64_t max_pull_f4 = static_cast<uint64_t>(pull_slot_bytes / sizeof(int4));
+
+    const char* env = std::getenv("PACE_AG_PEER_PULL_SUB_KB");
+    if (!env_is_auto(env)) {
+        const int kb = parse_env_int(env, 0);
+        if (kb > 0) {
+            const size_t req_b = std::min<size_t>(
+                static_cast<size_t>(kb) * size_t{1024}, pull_slot_bytes);
+            return std::min<uint64_t>(
+                max_pull_f4,
+                std::max<uint64_t>(16ull, (req_b / sizeof(int4)) & ~uint64_t(1)));
+        }
+    }
+    size_t auto_bytes = 131072ull;
+    if (total_gathered_bytes <= (32ull * 1024ull * 1024ull)) {
+        auto_bytes = 65536ull;
+    } else if (total_gathered_bytes > (128ull * 1024ull * 1024ull)) {
+        auto_bytes = 262144ull;
+    }
+    const size_t eff_b = std::min<size_t>(auto_bytes, pull_slot_bytes);
+    return std::min<uint64_t>(
+        max_pull_f4,
+        std::max<uint64_t>(16ull, (eff_b / sizeof(int4)) & ~uint64_t(1)));
 }
 
 int resolve_ag_rdma_wg(bool single_node, int num_local_ranks, bool use_hypernode_direct) {
@@ -168,9 +236,15 @@ int resolve_ag_direct_opt() {
     return env_is_true(env) ? 1 : 0;
 }
 
-int resolve_ag_ring_l2_hot() {
+int resolve_ag_ring_l2_hot(bool use_hypernode_direct, size_t total_gathered_bytes) {
     const char* env = std::getenv("PACE_AG_RING_L2_HOT");
     if (env_is_auto(env)) {
+        // Adaptive L2-hot gating for Ring / Dual-Ring: keep L2-hot for <= 128 MiB
+        // (1x4 Dual-Ring hits 357.9 / 601.1 GB/s at 16M / 64M) and evict_first > 128 MiB
+        // to avoid L2 thrashing at 256M. Direct-Push stays L2-hot to lock in 2x4 IB wins.
+        if (!use_hypernode_direct && total_gathered_bytes > (128ull * 1024ull * 1024ull)) {
+            return 0;
+        }
         return 1;
     }
     return env_is_true(env) ? 1 : 0;
@@ -488,6 +562,7 @@ struct AgMmConfig {
     int prod_out = 1;
     int l2_hot = 1;
     int gin_opt = 0;
+    int no_barrier = 0;
     unsigned int threads = 256;
     int smem_bytes = 0;
     uint64_t eff_sub_bytes = 0;
@@ -558,13 +633,13 @@ AgMmConfig resolve_ag_mm_config(
     }
 
     // TMA chunk size: PACE_AG_MM_CHUNK_KB (fallback: legacy PACE_AG_MM_TMA_CHUNK).
-    // Default 32 KiB when mm_tma=1, ksub_bytes >= 32 KiB, and SMEM fits >= 6 stages (192 KiB <= 228 KiB).
+    // Wave 3 proved 16 KiB gives 2x more TMA pipeline stages and beat 32 KiB at all sizes on NVL16.
     const char* ck_env = std::getenv("PACE_AG_MM_CHUNK_KB");
     if (ck_env == nullptr || ck_env[0] == '\0') {
         ck_env = std::getenv("PACE_AG_MM_TMA_CHUNK");
     }
     if (env_is_auto(ck_env)) {
-        cfg.tma_chunk = (cfg.mm_tma && ksub_bytes >= 32768ull && avail_smem >= 6 * 32768) ? 32768 : 16384;
+        cfg.tma_chunk = 16384;
     } else if (parse_env_int(ck_env, 16) == 32 && avail_smem >= 6 * 32768) {
         cfg.tma_chunk = 32768;
     } else {
@@ -634,6 +709,23 @@ AgMmConfig resolve_ag_mm_config(
         cfg.threads = 512u;
     }
 
+    // Lockless per-peer NVLS multicast (PACE_AG_MM_NO_BARRIER=1, default 1 when single-node mm_tma=1).
+    const size_t nobar_sig_u32 =
+        static_cast<size_t>(num_local_ranks) + static_cast<size_t>(nvl_ring);
+    const size_t nobar_base_off = align_up<size_t>(nobar_sig_u32 * sizeof(uint32_t), 8ull);
+    const size_t nobar_per_sm = align_up<size_t>(nobar_base_off + sizeof(uint64_t), 128ull);
+    const bool nobar_sig_fits =
+        (kAgMultimemNoBarSigOffset + static_cast<size_t>(num_blocks) * nobar_per_sm)
+        <= kAgDirectPeerSigOffset;
+    const char* nb_env = std::getenv("PACE_AG_MM_NO_BARRIER");
+    if (!cfg.mm_tma || !nobar_sig_fits) {
+        cfg.no_barrier = 0;
+    } else if (env_is_auto(nb_env)) {
+        cfg.no_barrier = single_node ? 1 : 0;
+    } else {
+        cfg.no_barrier = env_is_true(nb_env) ? 1 : 0;
+    }
+
     // Dynamic runtime eff_sub_bytes <= kSubBytes (fixed physical slot stride).
     const size_t per_sm_bytes = ceil_div<size_t>(total_f4, static_cast<size_t>(num_blocks)) * sizeof(int4);
     const char* sub_env = std::getenv("PACE_AG_MM_SUB_KB");
@@ -693,6 +785,7 @@ std::string build_multimem_source(
         "#define PACE_AG_MM_PROD_OUT {}\n"
         "#define PACE_AG_MM_L2_HOT {}\n"
         "#define PACE_AG_MM_GIN_OPT {}\n"
+        "#define PACE_AG_MM_NO_BARRIER {}\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = {};\n"
@@ -713,6 +806,7 @@ std::string build_multimem_source(
         mm_cfg.prod_out,
         mm_cfg.l2_hot,
         mm_cfg.gin_opt,
+        mm_cfg.no_barrier,
         num_local_ranks,
         num_ranks,
         num_nodes,
@@ -745,6 +839,20 @@ void select_tma_config(
     int device_smem_bytes, int num_ranks, int req_tma_wg, int chunk_bytes,
     int& out_tma_wg, int& out_stages)
 {
+    if (req_tma_wg == 3) {
+        // Peer-Pull with 2 Consumer WGs (3 TMA WGs = 6 warps = 192 threads).
+        // Keep out_tma_wg = 2 for kTmaWG invariants while sizing stages for 3 WGs.
+        out_tma_wg = 2;
+        const int max_s = std::max(2, device_smem_bytes / std::max(1, 3 * chunk_bytes));
+        if (max_s >= 4) {
+            out_stages = 4;  // 3 * 4 * 16 KB = 192 KB
+        } else if (max_s >= 3) {
+            out_stages = 3;  // 3 * 3 * 16 KB = 144 KB
+        } else {
+            out_stages = 2;  // 3 * 2 * 32 KB = 192 KB
+        }
+        return;
+    }
     if (num_ranks == 1 || req_tma_wg == 1) {
         out_tma_wg = 1;
         const int max_s = std::max(2, device_smem_bytes / std::max(1, chunk_bytes));
@@ -781,7 +889,8 @@ std::string build_tma_source(
     int chunk_bytes, int stages, int tma_wg, bool use_bidirectional,
     bool use_hypernode_direct, size_t direct_slot_cap_bytes, int direct_opt,
     int ring_l2_hot, int ring_bidir_dual, int rdma_gin_opt,
-    int direct_batch, int ring_win, bool use_rdma_direct, int rdma_direct_sig_base)
+    int direct_batch, int ring_win, bool use_rdma_direct, int rdma_direct_sig_base,
+    bool use_peer_pull, int peer_pull_cwg)
 {
     return std::format(
         "#include <cstddef>\n"
@@ -796,6 +905,8 @@ std::string build_tma_source(
         "#define PACE_AG_RING_WIN {}\n"
         "#define PACE_AG_RDMA_DIRECT {}\n"
         "#define PACE_AG_RDMA_DIRECT_SIG_BASE {}\n"
+        "#define PACE_AG_PEER_PULL {}\n"
+        "#define PACE_AG_PEER_PULL_CWG {}\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = {};\n"
@@ -819,6 +930,8 @@ std::string build_tma_source(
         ring_win,
         use_rdma_direct ? 1 : 0,
         rdma_direct_sig_base,
+        use_peer_pull ? 1 : 0,
+        peer_pull_cwg,
         num_local_ranks,
         num_ranks,
         num_nodes,
@@ -928,13 +1041,13 @@ void allgather_ring_func(
     HOST_ASSERT(ring_sig_end <= kAgRingGstartOffset);
     const size_t ring_gstart_end =
         kAgRingGstartOffset + static_cast<size_t>(num_blocks) * sizeof(uint64_t);
-    HOST_ASSERT(ring_gstart_end <= kAgRdmaDirectGstartOffset);
-    const size_t rdma_direct_gstart_end =
-        kAgRdmaDirectGstartOffset + static_cast<size_t>(num_blocks) * sizeof(uint64_t);
-    HOST_ASSERT(rdma_direct_gstart_end <= kAgDualRingSigOffset);
+    HOST_ASSERT(ring_gstart_end <= kAgDualRingSigOffset);
     const size_t dual_ring_sig_end =
         kAgDualRingSigOffset + static_cast<size_t>(num_blocks) * kAgDualRingSigPerSmBytes;
     HOST_ASSERT(dual_ring_sig_end <= kAgMultimemSigOffset);
+    const size_t rdma_direct_gstart_end =
+        kAgRdmaDirectGstartOffset + static_cast<size_t>(num_blocks) * sizeof(uint64_t);
+    HOST_ASSERT(rdma_direct_gstart_end <= kAgPeerPullSigOffset);
 
     const uint64_t single_in_ptr = single_tensor ? args_cpu[0] : 0ull;
     const uint64_t single_tensor_bytes = single_tensor ? args_cpu[1] : 0ull;
@@ -976,10 +1089,11 @@ void allgather_ring_func(
         && (total_gathered_bytes > nvl16_ring_thresh);
 
     const size_t mm_per_sm_sig_bytes = align_up<size_t>(
-        static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint32_t) + sizeof(uint64_t), 128ull);
+        align_up<size_t>(static_cast<size_t>(nvl_ring) * 2ull * sizeof(uint32_t), 8ull)
+        + sizeof(uint64_t), 128ull);
     const bool mm_sig_fits =
         (kAgMultimemSigOffset + static_cast<size_t>(num_blocks) * mm_per_sm_sig_bytes)
-        <= kAgDirectPeerSigOffset;
+        <= kAgMultimemNoBarSigOffset;
 
     const bool use_multimem =
         !nvl16_prefer_ring &&
@@ -1007,12 +1121,12 @@ void allgather_ring_func(
             num_local_ranks, nvl_ring, slot_bytes, avail_smem, total_f4,
             mm_active_sms, dev_comm.ginContextCount);
         const std::string tag = std::format(
-            "pace_ag_multimem_v6_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_tma{}_cm{}_ck{}_ps{}_cs{}_mr{}_gr{}_po{}_l2{}_go{}",
+            "pace_ag_multimem_v7_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_tma{}_cm{}_ck{}_ps{}_cs{}_mr{}_gr{}_po{}_l2{}_go{}_nb{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes,
             mm_cfg.mm_tma, mm_cfg.cons_mode, mm_cfg.tma_chunk,
             mm_cfg.prod_stages, mm_cfg.cons_stages, mm_cfg.mm_ring,
-            mm_cfg.gray, mm_cfg.prod_out, mm_cfg.l2_hot, mm_cfg.gin_opt);
+            mm_cfg.gray, mm_cfg.prod_out, mm_cfg.l2_hot, mm_cfg.gin_opt, mm_cfg.no_barrier);
         const std::string src = build_multimem_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
             input_dtype_mapping, nvl_ring, rdma_ring, slot_bytes, mm_cfg);
@@ -1046,26 +1160,73 @@ void allgather_ring_func(
     }
 
     const char* hd_env = std::getenv("PACE_AG_HYPERNODE_DIRECT");
+    const char* pp_env = std::getenv("PACE_AG_PEER_PULL");
+    const char* nlr4_mode_env = std::getenv("PACE_AG_NLR4_MODE");
     const size_t nlr4_ring_thresh = resolve_ag_nlr4_ring_thresh_bytes(single_node, num_local_ranks);
     const bool nlr4_prefer_ring = use_tma
         && env_is_auto(hd_env)
         && (nlr4_ring_thresh > 0ull)
         && (total_gathered_bytes > nlr4_ring_thresh);
 
-    bool use_hypernode_direct =
-        ((nvl16_prefer_ring || nlr4_prefer_ring) && env_is_auto(hd_env))
-        ? false
-        : resolve_ag_hypernode_direct(num_local_ranks, use_tma);
+    const bool peer_pull_cap_ok = use_tma && single_node
+        && ag_peer_pull_fits(num_local_ranks, nvl_ring, slot_bytes, num_blocks);
+    bool use_peer_pull = false;
+    bool use_hypernode_direct = false;
+
+    if (use_tma && single_node && num_local_ranks >= 2 && num_local_ranks <= 4) {
+        if (!env_is_auto(pp_env) && env_is_true(pp_env) && peer_pull_cap_ok) {
+            use_peer_pull = true;
+            use_hypernode_direct = false;
+        } else if (!env_is_auto(hd_env)) {
+            use_peer_pull = false;
+            use_hypernode_direct = env_is_true(hd_env);
+        } else if (nlr4_prefer_ring) {
+            use_peer_pull = false;
+            use_hypernode_direct = false;
+        } else if (!env_is_auto(nlr4_mode_env)) {
+            if (std::strcmp(nlr4_mode_env, "direct") == 0) {
+                use_peer_pull = false;
+                use_hypernode_direct = true;
+            } else if (std::strcmp(nlr4_mode_env, "bidir") == 0
+                       || std::strcmp(nlr4_mode_env, "ring") == 0) {
+                use_peer_pull = false;
+                use_hypernode_direct = false;
+            } else {
+                use_peer_pull = peer_pull_cap_ok;
+                use_hypernode_direct = false;
+            }
+        } else if (env_is_auto(pp_env) && peer_pull_cap_ok) {
+            // Auto dispatch on single-node 1x4 NVLink: prefer 1-Hop L2-Hot Peer-Pull TMA
+            // (stages own slice once in local L2 << 126 MiB) with clean fallback to Dual-Ring.
+            use_peer_pull = true;
+            use_hypernode_direct = false;
+        } else {
+            // PACE_AG_PEER_PULL=0 with auto direct/mode: use adaptive Dual-Ring TMA.
+            use_peer_pull = false;
+            use_hypernode_direct = false;
+        }
+    } else {
+        if (peer_pull_cap_ok && !env_is_auto(pp_env) && env_is_true(pp_env)) {
+            use_peer_pull = true;
+            use_hypernode_direct = false;
+        } else {
+            use_hypernode_direct =
+                ((nvl16_prefer_ring || nlr4_prefer_ring) && env_is_auto(hd_env))
+                ? false
+                : resolve_ag_hypernode_direct(num_local_ranks, use_tma);
+        }
+    }
+
     if (use_tma && use_hypernode_direct) {
         const size_t direct_peer_per_sm = align_up<size_t>(
             (static_cast<size_t>(num_local_ranks) * 2ull + 1ull) * sizeof(uint64_t), 128ull);
         const size_t direct_peer_end =
             kAgDirectPeerSigOffset + static_cast<size_t>(num_blocks) * direct_peer_per_sm;
         if (!ag_tma_direct_slot_fits(num_local_ranks, nvl_ring, slot_bytes)
-            || direct_peer_end > kAgSignalBufferBytes) {
+            || direct_peer_end > kAgRdmaDirectGstartOffset) {
             use_hypernode_direct = false;
         } else {
-            HOST_ASSERT(direct_peer_end <= kAgSignalBufferBytes);
+            HOST_ASSERT(direct_peer_end <= kAgRdmaDirectGstartOffset);
         }
     } else if (!use_tma && use_hypernode_direct) {
         const size_t direct_sig_bytes =
@@ -1074,7 +1235,8 @@ void allgather_ring_func(
         HOST_ASSERT(direct_sig_bytes <= kAgRingGstartOffset);
     }
 
-    const bool use_bidirectional = (!use_hypernode_direct) && (num_blocks >= 2) && (num_local_ranks >= 2);
+    const bool use_bidirectional =
+        (!use_hypernode_direct) && (!use_peer_pull) && (num_blocks >= 2) && (num_local_ranks >= 2);
     const int rdma_wg = resolve_ag_rdma_wg(single_node, num_local_ranks, use_hypernode_direct);
 
     if (use_tma) {
@@ -1098,26 +1260,32 @@ void allgather_ring_func(
             ? (num_blocks * 2 * AG_RING_MAX_WG)
             : 0;
 
+        const int peer_pull_cwg = use_peer_pull ? resolve_ag_peer_pull_cwg() : 1;
         int tma_wg = 2;
         int stages = 6;
         const int chunk_bytes = resolve_ag_tma_chunk_bytes(
-            single_node, num_local_ranks, use_hypernode_direct);
-        const int req_tma_wg = use_rdma_direct ? 1 : (use_hypernode_direct ? 2 : rdma_wg);
+            single_node, num_local_ranks, use_hypernode_direct, use_peer_pull, peer_pull_cwg);
+        const int req_tma_wg = use_peer_pull
+            ? (1 + peer_pull_cwg)
+            : (use_rdma_direct ? 1 : (use_hypernode_direct ? 2 : rdma_wg));
         const int static_smem_reserve = single_tensor ? 0 : (12 * 1024);
         const int avail_smem = std::max(0, pace::jit::get_device_smem_bytes() - static_smem_reserve);
         select_tma_config(avail_smem, num_ranks, req_tma_wg, chunk_bytes, tma_wg, stages);
-        const int smem_bytes = tma_wg * stages * chunk_bytes;
+        const int tma_total_wgs = use_peer_pull ? (1 + peer_pull_cwg) : tma_wg;
+        const int smem_bytes = tma_total_wgs * stages * chunk_bytes;
 
         const size_t direct_slot_cap_bytes = use_hypernode_direct
             ? resolve_ag_direct_slot_cap(single_node, num_local_ranks)
             : 0ull;
         const int direct_opt = use_hypernode_direct ? resolve_ag_direct_opt() : 1;
         const int direct_batch = use_hypernode_direct ? resolve_ag_direct_batch() : 0;
-        const int ring_l2_hot = resolve_ag_ring_l2_hot();
-        const int ring_bidir_dual = resolve_ag_ring_bidir_dual(
-            single_node, num_local_ranks, use_hypernode_direct, tma_wg);
-        const int ring_win = resolve_ag_ring_win(
-            single_node, num_local_ranks, use_hypernode_direct);
+        const int ring_l2_hot = resolve_ag_ring_l2_hot(use_hypernode_direct, total_gathered_bytes);
+        const int ring_bidir_dual = use_peer_pull
+            ? 0
+            : resolve_ag_ring_bidir_dual(single_node, num_local_ranks, use_hypernode_direct, tma_wg);
+        const int ring_win = use_peer_pull
+            ? 0
+            : resolve_ag_ring_win(single_node, num_local_ranks, use_hypernode_direct);
 
         const int rdma_gin_opt = resolve_ag_rdma_gin_opt(
             single_node, active_sms, dev_comm.ginContextCount, tma_wg, use_hypernode_direct);
@@ -1125,7 +1293,10 @@ void allgather_ring_func(
             ceil_div<size_t>(total_pairs, static_cast<size_t>(active_sms)) * size_t{2};
 
         uint64_t eff_slot_f4 = 0ull;
-        if (use_rdma_direct) {
+        if (use_peer_pull) {
+            eff_slot_f4 = compute_ag_peer_pull_eff_slot_f4(
+                nvl_ring, slot_bytes, total_gathered_bytes);
+        } else if (use_rdma_direct) {
             const uint64_t max_rdma_direct_f4 = static_cast<uint64_t>(rdma_direct_slot_bytes / sizeof(int4));
             const char* rds_env = std::getenv("PACE_AG_RDMA_DIRECT_SUB_KB");
             if (!env_is_auto(rds_env)) {
@@ -1148,17 +1319,19 @@ void allgather_ring_func(
         }
 
         const std::string tag = std::format(
-            "pace_ag_tma_ring_v5_nl{}_nr{}_st{}_r{}_{}_sb{}_cb{}_stg{}_wg{}_bi{}_hd{}_dsc{}_do{}_db{}_l2{}_bd{}_rw{}_go{}_rd{}_rsb{}",
+            "pace_ag_tma_ring_v6_nl{}_nr{}_st{}_r{}_{}_sb{}_cb{}_stg{}_wg{}_bi{}_hd{}_dsc{}_do{}_db{}_l2{}_bd{}_rw{}_go{}_rd{}_rsb{}_pp{}_pcwg{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
             chunk_bytes, stages, tma_wg, use_bidirectional ? 1 : 0, use_hypernode_direct ? 1 : 0,
             direct_slot_cap_bytes, direct_opt, direct_batch, ring_l2_hot, ring_bidir_dual,
-            ring_win, rdma_gin_opt, use_rdma_direct ? 1 : 0, rdma_direct_sig_base);
+            ring_win, rdma_gin_opt, use_rdma_direct ? 1 : 0, rdma_direct_sig_base,
+            use_peer_pull ? 1 : 0, peer_pull_cwg);
         const std::string src = build_tma_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
             nvl_ring, rdma_ring, slot_bytes, chunk_bytes, stages, tma_wg,
             use_bidirectional, use_hypernode_direct, direct_slot_cap_bytes, direct_opt,
             ring_l2_hot, ring_bidir_dual, rdma_gin_opt,
-            direct_batch, ring_win, use_rdma_direct, rdma_direct_sig_base);
+            direct_batch, ring_win, use_rdma_direct, rdma_direct_sig_base,
+            use_peer_pull, peer_pull_cwg);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -1166,7 +1339,7 @@ void allgather_ring_func(
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = smem_bytes,
                 .grid_dim = dim3(static_cast<unsigned int>(active_sms), 1, 1),
-                .block_dim = dim3(static_cast<unsigned int>(tma_wg * 64), 1, 1),
+                .block_dim = dim3(static_cast<unsigned int>(tma_total_wgs * 64), 1, 1),
                 .cooperative = false,
             },
             single_in_ptr,

@@ -85,11 +85,15 @@ std::string build_pp_tma_source(
     bool gin_peer_ring,
     bool gin_exit_flush,
     bool gin_lead_chunk,
+    int gin_lead_kb,
     bool l2_hot_staging,
     bool tma_2w)
 {
+    const uint64_t lead_sub_bytes =
+        (gin_lead_chunk && gin_lead_kb > 0) ? (static_cast<uint64_t>(gin_lead_kb) << 10) : 0ull;
     return std::format(
         "#include <cstddef>\n"
+        "#include <cstdint>\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kIntraRing = {};\n"
         "constexpr int kChunkBytes = {};\n"
@@ -103,6 +107,7 @@ std::string build_pp_tma_source(
         "constexpr bool kGinPeerRing = {};\n"
         "constexpr bool kGinExitFlush = {};\n"
         "constexpr bool kGinLeadChunk = {};\n"
+        "constexpr uint64_t kGinLeadSubBytes = {}ull;\n"
         "constexpr bool kL2HotStaging = {};\n"
         "constexpr bool kTma2W = {};\n"
         "#include <pace_jit/pp/pp_tma_kernel.cuh>\n",
@@ -119,6 +124,7 @@ std::string build_pp_tma_source(
         gin_peer_ring ? "true" : "false",
         gin_exit_flush ? "true" : "false",
         gin_lead_chunk ? "true" : "false",
+        lead_sub_bytes,
         l2_hot_staging ? "true" : "false",
         tma_2w ? "true" : "false");
 }
@@ -126,6 +132,7 @@ std::string build_pp_tma_source(
 std::string build_pp_thread_source(
     int num_local_ranks,
     int intra_ring,
+    int thread_group_size,
     bool has_send,
     bool has_recv,
     bool aligned16,
@@ -136,12 +143,17 @@ std::string build_pp_thread_source(
     bool gin_async_flush,
     bool gin_peer_ring,
     bool gin_exit_flush,
-    bool gin_lead_chunk)
+    bool gin_lead_chunk,
+    int gin_lead_kb)
 {
+    const uint64_t lead_sub_bytes =
+        (gin_lead_chunk && gin_lead_kb > 0) ? (static_cast<uint64_t>(gin_lead_kb) << 10) : 0ull;
     return std::format(
         "#include <cstddef>\n"
+        "#include <cstdint>\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kIntraRing = {};\n"
+        "constexpr int kThreadGroupSize = {};\n"
         "constexpr bool kHasSend = {};\n"
         "constexpr bool kHasRecv = {};\n"
         "constexpr bool kAligned16 = {};\n"
@@ -153,9 +165,11 @@ std::string build_pp_thread_source(
         "constexpr bool kGinPeerRing = {};\n"
         "constexpr bool kGinExitFlush = {};\n"
         "constexpr bool kGinLeadChunk = {};\n"
+        "constexpr uint64_t kGinLeadSubBytes = {}ull;\n"
         "#include <pace_jit/pp/pp_thread_kernel.cuh>\n",
         num_local_ranks,
         intra_ring,
+        thread_group_size,
         has_send ? "true" : "false",
         has_recv ? "true" : "false",
         aligned16 ? "true" : "false",
@@ -166,7 +180,8 @@ std::string build_pp_thread_source(
         gin_async_flush ? "true" : "false",
         gin_peer_ring ? "true" : "false",
         gin_exit_flush ? "true" : "false",
-        gin_lead_chunk ? "true" : "false");
+        gin_lead_chunk ? "true" : "false",
+        lead_sub_bytes);
 }
 
 using PPKernelPtr = decltype(pace::jit::get_runtime().compile(std::string{}, std::string{}));
@@ -358,7 +373,7 @@ void compute_pp_gin_layout(
         return;
     }
     const int cap_sms = (requested_gin_sms > 0)
-        ? std::min(num_sms, std::min(requested_gin_sms, kMaxPPGinSms))
+        ? std::min(requested_gin_sms, kMaxPPGinSms)
         : std::min(num_sms, kMaxPPGinSms);
     const int max_by_slot = std::max(1, static_cast<int>(slot_bytes / kMinSubSlotBytes));
     const int max_by_sig = split_ctx
@@ -951,7 +966,21 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const int cuda_dev = cached_device_id_;
 
     const int num_dirs = (has_send ? 1 : 0) + (has_recv ? 1 : 0);
-    const bool use_tma = (backend == pace::jit::KernelBackend::TMA) &&
+    bool force_gin_thread_stage = false;
+    if (use_gin_inter && in.gin_thread_stage_max_bytes > 0u) {
+        uint64_t max_inter_bytes = 0u;
+        for (const auto& op : *in.inter_sends) {
+            max_inter_bytes = std::max<uint64_t>(max_inter_bytes, static_cast<uint64_t>(op.nbytes));
+        }
+        for (const auto& op : *in.inter_recvs) {
+            max_inter_bytes = std::max<uint64_t>(max_inter_bytes, static_cast<uint64_t>(op.nbytes));
+        }
+        if (max_inter_bytes <= in.gin_thread_stage_max_bytes) {
+            force_gin_thread_stage = true;
+        }
+    }
+    const bool use_tma = !force_gin_thread_stage &&
+                         (backend == pace::jit::KernelBackend::TMA) &&
                          (arch_major >= 9) &&
                          all_aligned16;
     const bool eff_split_ctx = use_gin_inter && in.gin_split_ctx;
@@ -959,7 +988,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     const bool eff_async_flush = use_gin_inter && in.gin_async_flush && (in.gin_req_buf != nullptr);
     const bool eff_peer_ring = use_gin_inter && in.gin_peer_ring && !eff_async_flush;
     const bool eff_exit_flush = eff_peer_ring && in.gin_exit_flush;
-    const bool eff_lead_chunk = use_gin_inter && in.gin_lead_chunk;
+    const int eff_lead_kb = (use_gin_inter && in.gin_lead_chunk && in.gin_lead_kb > 0) ? in.gin_lead_kb : 0;
+    const bool eff_lead_chunk = (eff_lead_kb > 0);
     const bool eff_l2_staging = use_gin_inter && in.tma_l2_staging;
     const bool eff_tma_2w = use_tma && in.tma_2w;
 
@@ -1033,6 +1063,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             chunk_bytes,
             stages,
             eff_sharing_mode,
+            eff_lead_kb,
+            0,
             static_cast<uint16_t>(
                 (1u << 0) |
                 ((has_send ? 1u : 0u) << 1) |
@@ -1049,19 +1081,22 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
         fast_launch_cached(cache_key, smem_bytes, static_cast<unsigned int>(num_dirs) * threads_per_dir,
                            [&](auto& rt) {
             const std::string tag = std::format(
-                "pace_pp_tma_nl{}_ir{}_cb{}_st{}_s{}_r{}_gin{}_sc{}_sm{}_af{}_pr{}_ef{}_lc{}_l2{}_tw{}",
+                "pace_pp_tma_nl{}_ir{}_cb{}_st{}_s{}_r{}_gin{}_sc{}_sm{}_af{}_pr{}_ef{}_lc{}_lkb{}_l2{}_tw{}",
                 nvl, in.intra_ring, chunk_bytes, stages, has_send ? 1 : 0, has_recv ? 1 : 0,
                 use_gin_inter ? 1 : 0, eff_split_ctx ? 1 : 0, eff_sharing_mode,
                 eff_async_flush ? 1 : 0, eff_peer_ring ? 1 : 0, eff_exit_flush ? 1 : 0,
-                eff_lead_chunk ? 1 : 0, eff_l2_staging ? 1 : 0, eff_tma_2w ? 1 : 0);
+                eff_lead_chunk ? 1 : 0, eff_lead_kb, eff_l2_staging ? 1 : 0, eff_tma_2w ? 1 : 0);
             const std::string src = build_pp_tma_source(
                 nvl, in.intra_ring, chunk_bytes, stages, has_send, has_recv,
                 use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush,
-                eff_peer_ring, eff_exit_flush, eff_lead_chunk, eff_l2_staging, eff_tma_2w);
+                eff_peer_ring, eff_exit_flush, eff_lead_chunk, eff_lead_kb,
+                eff_l2_staging, eff_tma_2w);
             return rt.compile(tag, src);
         });
     } else {
         const bool use_f8 = all_aligned32 && (arch_major >= 10);
+        const int thread_group_size =
+            (use_gin_inter && force_gin_thread_stage) ? 128 : kThreadGroupSize;
         const PPKernelCacheKey cache_key{
             cuda_dev,
             nvl,
@@ -1069,6 +1104,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
             0,
             0,
             eff_sharing_mode,
+            eff_lead_kb,
+            thread_group_size,
             static_cast<uint16_t>(
                 ((has_send ? 1u : 0u) << 1) |
                 ((has_recv ? 1u : 0u) << 2) |
@@ -1081,18 +1118,18 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
                 ((eff_exit_flush ? 1u : 0u) << 10) |
                 ((eff_lead_chunk ? 1u : 0u) << 11)),
         };
-        fast_launch_cached(cache_key, 0, static_cast<unsigned int>(num_dirs * kThreadGroupSize),
+        fast_launch_cached(cache_key, 0, static_cast<unsigned int>(num_dirs * thread_group_size),
                            [&](auto& rt) {
             const std::string tag = std::format(
-                "pace_pp_thread_nl{}_ir{}_s{}_r{}_a{}_f8{}_gin{}_sc{}_sm{}_af{}_pr{}_ef{}_lc{}",
-                nvl, in.intra_ring, has_send ? 1 : 0, has_recv ? 1 : 0,
+                "pace_pp_thread_nl{}_ir{}_tg{}_s{}_r{}_a{}_f8{}_gin{}_sc{}_sm{}_af{}_pr{}_ef{}_lc{}_lkb{}",
+                nvl, in.intra_ring, thread_group_size, has_send ? 1 : 0, has_recv ? 1 : 0,
                 all_aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_gin_inter ? 1 : 0,
                 eff_split_ctx ? 1 : 0, eff_sharing_mode, eff_async_flush ? 1 : 0,
-                eff_peer_ring ? 1 : 0, eff_exit_flush ? 1 : 0, eff_lead_chunk ? 1 : 0);
+                eff_peer_ring ? 1 : 0, eff_exit_flush ? 1 : 0, eff_lead_chunk ? 1 : 0, eff_lead_kb);
             const std::string src = build_pp_thread_source(
-                nvl, in.intra_ring, has_send, has_recv, all_aligned16, use_f8,
+                nvl, in.intra_ring, thread_group_size, has_send, has_recv, all_aligned16, use_f8,
                 use_gin_inter, eff_split_ctx, eff_sharing_mode, eff_async_flush,
-                eff_peer_ring, eff_exit_flush, eff_lead_chunk);
+                eff_peer_ring, eff_exit_flush, eff_lead_chunk, eff_lead_kb);
             return rt.compile(tag, src);
         });
     }

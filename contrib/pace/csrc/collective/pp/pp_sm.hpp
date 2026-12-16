@@ -225,6 +225,8 @@ struct PPSmBatchInput {
     bool gin_peer_ring = false;
     bool gin_exit_flush = false;
     bool gin_lead_chunk = false;
+    int gin_lead_kb = 64;
+    uint64_t gin_thread_stage_max_bytes = 0;
     bool tma_l2_staging = false;
     bool tma_2w = false;
     bool use_kernel_cache = false;
@@ -261,6 +263,8 @@ struct PPKernelCacheKey {
     int chunk_bytes = 0;
     int stages = 0;
     int gin_sharing_mode = 0;
+    int gin_lead_kb = 0;
+    int thread_group_size = 0;
     uint16_t flags = 0;
 
     bool operator==(const PPKernelCacheKey&) const = default;

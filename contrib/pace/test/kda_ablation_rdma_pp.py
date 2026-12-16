@@ -50,7 +50,9 @@ TRACK_D_ENV_KEYS = (
     "PACE_PP_GIN_PEER_RING",
     "PACE_PP_GIN_EXIT_FLUSH",
     "PACE_PP_GIN_LEAD_CHUNK",
+    "PACE_PP_GIN_LEAD_KB",
     "PACE_PP_GIN_PIPE_PUT",
+    "PACE_PP_GIN_THREAD_STAGE",
     "PACE_PP_TMA_CHUNK_KB",
     "PACE_PP_TMA_L2_STAGING",
     "PACE_PP_TMA_2W",
@@ -145,53 +147,39 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
             ("0sm_ib_verbs", 0, auto_env),
             ("baseline_sm16", num_sms, baseline_env),
             ("auto_default", num_sms, auto_env),
-            # Wave 4: Combined Wave 3 winners (16K TMA + 256K/384K chunk + 16/20/24 SM split-ctx)
-            ("sm16_tma16k_c384k", max(num_sms, 16), {
-                **auto_env,
-                "PACE_PP_GIN_SMS": "16",
-                "PACE_GIN_CTX_COUNT": "32",
-                "PACE_PP_GIN_SPLIT_CTX": "1",
-                "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_CHUNK_KB": "384",
-                "PACE_PP_GIN_LEAD_CHUNK": "0",
-            }),
-            ("sm20_ctx40_s1_tma16k", max(num_sms, 20), {
-                **auto_env,
-                "PACE_PP_GIN_SMS": "20",
-                "PACE_GIN_CTX_COUNT": "40",
-                "PACE_PP_GIN_SPLIT_CTX": "1",
-                "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_LEAD_CHUNK": "0",
-            }),
-            ("sm24_ctx48_s1_tma16k_c384k", max(num_sms, 24), {
+            # Wave 5: TMA lead-in sweep (32K / 64K lead-in at >=8 MiB, sm24, tma2w=0)
+            ("lead32_sm24", num_sms, {
                 **auto_env,
                 "PACE_PP_GIN_SMS": "24",
                 "PACE_GIN_CTX_COUNT": "48",
                 "PACE_PP_GIN_SPLIT_CTX": "1",
                 "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_CHUNK_KB": "384",
-                "PACE_PP_GIN_LEAD_CHUNK": "0",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "32",
+                "PACE_PP_TMA_2W": "0",
             }),
-            ("sm24_ctx48_s1_tma16k_c256k", max(num_sms, 24), {
+            ("lead64_sm24", num_sms, {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_TMA_CHUNK_KB": "16",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_TMA_2W": "0",
+            }),
+            ("lead64_sm24_c256k", num_sms, {
                 **auto_env,
                 "PACE_PP_GIN_SMS": "24",
                 "PACE_GIN_CTX_COUNT": "48",
                 "PACE_PP_GIN_SPLIT_CTX": "1",
                 "PACE_PP_TMA_CHUNK_KB": "16",
                 "PACE_PP_GIN_CHUNK_KB": "256",
-                "PACE_PP_GIN_LEAD_CHUNK": "0",
-            }),
-            # Wave 4: Lead-in small first chunk (64 KiB slot 0 -> steady 384 KiB)
-            ("lead_chunk_sm16", max(num_sms, 16), {
-                **auto_env,
-                "PACE_PP_GIN_SMS": "16",
-                "PACE_GIN_CTX_COUNT": "32",
-                "PACE_PP_GIN_SPLIT_CTX": "1",
-                "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_CHUNK_KB": "384",
                 "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_TMA_2W": "0",
             }),
-            ("lead_chunk_sm24", max(num_sms, 24), {
+            ("lead64_sm24_c384k", num_sms, {
                 **auto_env,
                 "PACE_PP_GIN_SMS": "24",
                 "PACE_GIN_CTX_COUNT": "48",
@@ -199,42 +187,57 @@ def _build_pp_candidates(topo: str, num_sms: int) -> List[Tuple[str, int, Dict[s
                 "PACE_PP_TMA_CHUNK_KB": "16",
                 "PACE_PP_GIN_CHUNK_KB": "384",
                 "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_TMA_2W": "0",
             }),
-            # Wave 4: Decoupled GIN Post warp + wait_group<1> TMA pipeline (PACE_PP_TMA_2W=1)
-            ("tma2w_sm16", max(num_sms, 16), {
+            # Wave 5: Direct-thread Blackwell v8.u32 staging fast-path (128T/dir, zero SMEM)
+            ("v8thr_sm24_lead32", num_sms, {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "32",
+                "PACE_PP_GIN_THREAD_STAGE": "1",
+            }),
+            ("v8thr_sm24_lead64", num_sms, {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "24",
+                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_GIN_THREAD_STAGE": "1",
+            }),
+            ("v8thr_sm16_lead64", num_sms, {
                 **auto_env,
                 "PACE_PP_GIN_SMS": "16",
                 "PACE_GIN_CTX_COUNT": "32",
                 "PACE_PP_GIN_SPLIT_CTX": "1",
+                "PACE_PP_GIN_LEAD_CHUNK": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_GIN_THREAD_STAGE": "1",
+            }),
+            # Wave 5: Higher SM / GIN context scaling + graceful fallback check
+            ("sm28_ctx56_s1", num_sms, {
+                **auto_env,
+                "PACE_PP_GIN_SMS": "28",
+                "PACE_GIN_CTX_COUNT": "56",
+                "PACE_PP_GIN_SPLIT_CTX": "1",
                 "PACE_PP_TMA_CHUNK_KB": "16",
                 "PACE_PP_GIN_LEAD_CHUNK": "1",
-                "PACE_PP_TMA_2W": "1",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_TMA_2W": "0",
             }),
-            ("tma2w_sm24", max(num_sms, 24), {
+            ("sm32_ctx64_s1", num_sms, {
                 **auto_env,
-                "PACE_PP_GIN_SMS": "24",
-                "PACE_GIN_CTX_COUNT": "48",
+                "PACE_PP_GIN_SMS": "32",
+                "PACE_GIN_CTX_COUNT": "64",
                 "PACE_PP_GIN_SPLIT_CTX": "1",
                 "PACE_PP_TMA_CHUNK_KB": "16",
                 "PACE_PP_GIN_LEAD_CHUNK": "1",
-                "PACE_PP_TMA_2W": "1",
-            }),
-            # Wave 4: Ring depth A/B (ring4 vs ring6 at sm24 + 16K TMA)
-            ("ring4_sm24", max(num_sms, 24), {
-                **auto_env,
-                "PACE_PP_GIN_SMS": "24",
-                "PACE_GIN_CTX_COUNT": "48",
-                "PACE_PP_GIN_SPLIT_CTX": "1",
-                "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_RING": "4",
-            }),
-            ("ring6_sm24", max(num_sms, 24), {
-                **auto_env,
-                "PACE_PP_GIN_SMS": "24",
-                "PACE_GIN_CTX_COUNT": "48",
-                "PACE_PP_GIN_SPLIT_CTX": "1",
-                "PACE_PP_TMA_CHUNK_KB": "16",
-                "PACE_PP_GIN_RING": "6",
+                "PACE_PP_GIN_LEAD_KB": "64",
+                "PACE_PP_TMA_2W": "0",
             }),
             # SM + ib_verbs reference
             ("sm_ib_verbs", num_sms, {**auto_env, "PACE_PP_SM_INTER_BACKEND": "ib_verbs"}),
@@ -351,7 +354,9 @@ def _verify_uneven_sizes(
     uneven_cases = (
         (4096 + 17, torch.uint8),                  # odd byte count -> ThreadCopy + uneven SM slice
         ((3 << 20) + 131072, torch.bfloat16),      # 3.125 MiB aligned -> TMA partial tail
-        ((38 << 20) + 32768, torch.bfloat16),      # >36 MiB aligned -> TMA + lead-in (16/20/24 SM) + uneven tail
+        ((12 << 20) + 32768, torch.bfloat16),      # 12 MiB+ aligned -> >=8 MiB lead-in + uneven tail
+        ((12 << 20) + 17, torch.uint8),            # 12 MiB+ odd bytes -> ThreadCopy + >=8 MiB lead-in + odd tail
+        ((38 << 20) + 32768, torch.bfloat16),      # >36 MiB aligned -> TMA + lead-in (16/24/32 SM) + uneven tail
         ((38 << 20) + 19, torch.uint8),            # >36 MiB odd bytes -> ThreadCopy + lead-in + odd tail
     )
     for nbytes, dtype in uneven_cases:
@@ -534,7 +539,7 @@ def bench_gin_ctx_sweep(
     iters: int,
 ) -> Dict[str, Any]:
     _rank0(rank, f"\n================ PACE_GIN_CTX_COUNT Sweep [{topo}] ================")
-    ctx_counts = (1, 2, 4, 8, 16, 32, 48)
+    ctx_counts = (1, 2, 4, 8, 16, 32, 48, 64)
     p2p_override = 1 if topo == "rdma2x4" else 0
     eff_local = 1 if topo == "rdma2x4" else local_world_size
     nxt, prv = _select_1f1b_peers(topo, rank, world_size, local_world_size)

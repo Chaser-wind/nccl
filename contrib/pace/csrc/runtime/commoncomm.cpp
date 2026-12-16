@@ -767,7 +767,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 const int min_required_ctx = transport.gin_allow_shared_ctx
                     ? 1
                     : std::max<int>(int(transport.gin_qps), GIN_QPS);
-                const int fallback_caps[] = {48, 32, 16, min_required_ctx};
+                const int fallback_caps[] = {48, 32, 24, 16, min_required_ctx};
                 for (int cap : fallback_caps) {
                     if (dev_res == ncclSuccess) {
                         break;
@@ -812,10 +812,17 @@ int Comm::Connect(pybind11::bytearray head_info) {
                         printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
                         HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
                     }
-                    if (transport.dev_comm.ginContextCount < gin_context_count) {
-                        printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
-                            topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
-                        HOST_ASSERT(transport.dev_comm.ginContextCount >= gin_context_count);
+                    if (transport.dev_comm.ginContextCount < static_cast<uint32_t>(gin_context_count)) {
+                        if (transport.gin_allow_shared_ctx && transport.dev_comm.ginContextCount >= 1u) {
+                            if (topo.rank == 0 && comm_debug_enabled()) {
+                                printf("[rank %d]: PACE GIN granted ginContextCount=%u < requested=%d (adapting shared ctx)\n",
+                                       topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
+                            }
+                        } else {
+                            printf("[rank %d]: ginContextCount %u is less than requested %d (per-SM exclusive QP may not be honored)\n",
+                                topo.rank, transport.dev_comm.ginContextCount, gin_context_count);
+                            HOST_ASSERT(transport.dev_comm.ginContextCount >= static_cast<uint32_t>(gin_context_count));
+                        }
                     }
                     first_sync_func(signal_count, static_cast<uint32_t>(transport.dev_comm.ginContextCount), transport.dev_comm, launch.kstream);
                 }

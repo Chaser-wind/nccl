@@ -27,7 +27,28 @@
 
 namespace pace_jit::pp {
 
-constexpr int kThreadGroupSize = 256;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+struct alignas(32) pp_u32x8 {
+    uint32_t a, b, c, d, e, f, g, h;
+};
+
+__device__ __forceinline__ pp_u32x8 pp_ld_nc_u8(const pp_u32x8* ptr) {
+    pp_u32x8 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void pp_st_na_u8(pp_u32x8* ptr, const pp_u32x8& v) {
+    asm volatile(
+        ST_NA_FUNC ".v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
+           "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+}
+#endif
 
 template <bool kAligned16, bool kUseF8>
 __device__ __forceinline__ void pp_group_copy(
@@ -38,6 +59,28 @@ __device__ __forceinline__ void pp_group_copy(
     int gsize)
 {
     if constexpr (kUseF8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        constexpr int kUnroll = 4;
+        const int n_v8 = static_cast<int>(nbytes >> 5);
+        const pp_u32x8* s8 = reinterpret_cast<const pp_u32x8*>(src);
+        pp_u32x8* d8 = reinterpret_cast<pp_u32x8*>(dst);
+        const int stride = gsize * kUnroll;
+        const int main_end = (n_v8 / stride) * stride;
+        pp_u32x8 vals[kUnroll];
+        for (int i = tid; i < main_end; i += stride) {
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                vals[u] = pp_ld_nc_u8(s8 + i + u * gsize);
+            }
+            #pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                pp_st_na_u8(d8 + i + u * gsize, vals[u]);
+            }
+        }
+        for (int i = main_end + tid; i < n_v8; i += gsize) {
+            pp_st_na_u8(d8 + i, pp_ld_nc_u8(s8 + i));
+        }
+#else
         constexpr int kUnroll = 4;
         const int n_f8 = static_cast<int>(nbytes >> 5);
         const float8* s8 = reinterpret_cast<const float8*>(src);
@@ -58,6 +101,7 @@ __device__ __forceinline__ void pp_group_copy(
         for (int i = main_end + tid; i < n_f8; i += gsize) {
             st_na_global(d8 + i, ld_nc_global(s8 + i));
         }
+#endif
     } else if constexpr (kAligned16) {
         constexpr int kUnroll = 8;
         const int n_i4 = static_cast<int>(nbytes >> 4);
@@ -112,22 +156,24 @@ __device__ __forceinline__ void pp_group_copy(
     }
 }
 
-template <int kBarId, bool kSingleGroup>
+template <int kBarId, bool kSingleGroup, int kGroupSize>
 __device__ __forceinline__ void pp_wg_sync() {
     if constexpr (kSingleGroup) {
         __syncthreads();
     } else {
-        asm volatile("bar.sync %0, %1;" :: "n"(kBarId), "n"(kThreadGroupSize) : "memory");
+        asm volatile("bar.sync %0, %1;" :: "n"(kBarId), "n"(kGroupSize) : "memory");
     }
 }
 
 }  // namespace pace_jit::pp
 
-extern "C" __global__ void __launch_bounds__((kHasSend + kHasRecv) * pace_jit::pp::kThreadGroupSize, 1)
+extern "C" __global__ void __launch_bounds__((kHasSend + kHasRecv) * ::kThreadGroupSize, 1)
 pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
 {
     using namespace pace_jit::pp;
 
+    constexpr int kGroupSize = ::kThreadGroupSize;
+    static_assert(kGroupSize == 128 || kGroupSize == 256, "kThreadGroupSize must be 128 or 256");
     static_assert(kNumLocalRanks >= 1, "kNumLocalRanks must be >= 1");
     static_assert(kIntraRing >= 1, "kIntraRing must be >= 1");
     static_assert(kHasSend || kHasRecv, "At least one of kHasSend or kHasRecv must be enabled");
@@ -139,9 +185,9 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
 
     const int sm_id = static_cast<int>(blockIdx.x);
     const int my_local = params.rank % kNumLocalRanks;
-    const int dir = kSingleGroup ? 0 : static_cast<int>(threadIdx.x / kThreadGroupSize);
+    const int dir = kSingleGroup ? 0 : static_cast<int>(threadIdx.x / kGroupSize);
     const int wg_tid = kSingleGroup ? static_cast<int>(threadIdx.x)
-                                    : static_cast<int>(threadIdx.x % kThreadGroupSize);
+                                    : static_cast<int>(threadIdx.x % kGroupSize);
 
     __shared__ void* s_p2p[kNumLocalRanks];
     __shared__ PPBucketState s_send_state[kHasSend ? kNumLocalRanks : 1];
@@ -165,7 +211,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
             const int gin_send_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
                 ? pp_gin_send_ctx<kGinSplitCtx>(params.dev_comm, sm_id)
                 : 0;
-            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing, kGinLeadChunk> sched;
+            PPSendScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinAsyncFlush, kGinPeerRing, kGinLeadChunk, kGinLeadSubBytes> sched;
             uint32_t gin_unflushed = 0u;
             if (wg_tid == 0) {
                 PPBucketState* gin_send_state = s_gin_send_state;
@@ -206,7 +252,7 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                     }
                     s_cur[kSendDir] = item;
                 }
-                pp_wg_sync<1, kSingleGroup>();
+                pp_wg_sync<1, kSingleGroup, kGroupSize>();
                 const PPWorkItem task = s_cur[kSendDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
                     if constexpr (kUseGinInter && kGinPeerRing && !kGinAsyncFlush) {
@@ -228,12 +274,12 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                 pp_group_copy<kAligned16, kUseF8>(
                     reinterpret_cast<uint8_t*>(task.dst_addr),
                     reinterpret_cast<const uint8_t*>(task.src_addr),
-                    task.nbytes, wg_tid, kThreadGroupSize);
+                    task.nbytes, wg_tid, kGroupSize);
                 // Always fence peer/HBM writes at system scope before wg_tid 0
                 // signals data_ready (required for multi-tray MNNVL NVSwitch
                 // ordering, GIN RDMA puts, and mapped-host IB flags).
                 __threadfence_system();
-                pp_wg_sync<1, kSingleGroup>();
+                pp_wg_sync<1, kSingleGroup, kGroupSize>();
                 if (wg_tid == 0) {
                     if constexpr (kUseGinInter) {
                         if ((task.flags & kTaskGinSend) != 0u) {
@@ -269,7 +315,10 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
     if constexpr (kHasRecv) {
         if (dir == kRecvDir) {
             constexpr bool kNeedGinLock = kHasSend && !kGinSplitCtx && (kGinSharingMode != 1);
-            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinLeadChunk> sched;
+            const int gin_ack_ctx = (kUseGinInter && sm_id < params.inter_gin_sms)
+                ? pp_gin_ack_ctx<kGinSplitCtx>(params.dev_comm, sm_id, params.inter_gin_sms)
+                : 0;
+            PPRecvScheduler<kNumLocalRanks, kIntraRing, kUseGinInter, kGinSplitCtx, kGinLeadChunk, kGinLeadSubBytes> sched;
             if (wg_tid == 0) {
                 PPBucketState* gin_recv_state = s_gin_recv_state;
                 if constexpr (kUseGinInter) {
@@ -288,24 +337,24 @@ pace_pp_thread_kernel(pace_jit::pp::PPBatchParams params)
                     }
                     s_cur[kRecvDir] = item;
                 }
-                pp_wg_sync<2, kSingleGroup>();
+                pp_wg_sync<2, kSingleGroup, kGroupSize>();
                 const PPWorkItem task = s_cur[kRecvDir];
                 if ((task.flags & kTaskSentinel) != 0u) {
+                    (void)gin_ack_ctx;
                     break;
                 }
                 pp_group_copy<kAligned16, kUseF8>(
                     reinterpret_cast<uint8_t*>(task.dst_addr),
                     reinterpret_cast<const uint8_t*>(task.src_addr),
-                    task.nbytes, wg_tid, kThreadGroupSize);
-                if ((task.flags & kTaskSysScope) != 0u) {
+                    task.nbytes, wg_tid, kGroupSize);
+                if ((task.flags & kTaskSysScope) != 0u && (task.flags & kTaskGinRecv) == 0u) {
                     __threadfence_system();
                 }
-                pp_wg_sync<2, kSingleGroup>();
+                pp_wg_sync<2, kSingleGroup, kGroupSize>();
                 if (wg_tid == 0) {
                     if constexpr (kUseGinInter) {
                         if ((task.flags & kTaskGinRecv) != 0u) {
-                            ncclGin gin{params.dev_comm,
-                                        pp_gin_ack_ctx<kGinSplitCtx>(params.dev_comm, sm_id, params.inter_gin_sms),
+                            ncclGin gin{params.dev_comm, gin_ack_ctx,
                                         pp_gin_sharing_mode_enum<kGinSharingMode>()};
                             ncclTeam world = ncclTeamWorld(params.dev_comm);
                             if constexpr (kNeedGinLock) pp_gin_lock(&s_gin_lock);

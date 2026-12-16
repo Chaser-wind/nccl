@@ -137,7 +137,9 @@ private:
     bool direct_sync_stream_ = false;
     bool use_kernel_cache_ = false;
     int gin_sharing_mode_ = 0;
+    int gin_lead_kb_ = 64;
     int tma_chunk_kb_ = 16;
+    uint64_t gin_thread_stage_max_bytes_ = 0;
     uint64_t* gin_seq_buf_ = nullptr;
     uint64_t* gin_req_buf_ = nullptr;
 

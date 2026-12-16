@@ -408,4 +408,397 @@ __device__ __forceinline__ void sg_direct_st(
     }
 }
 
+struct alignas(32) sg_u32x8 {
+    uint32_t a, b, c, d, e, f, g, h;
+};
+
+__device__ __forceinline__ sg_u32x8 sg_ld_nc_u8(const sg_u32x8* ptr) {
+    sg_u32x8 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        LD_NC_FUNC ".v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d),
+          "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(ptr));
+#else
+    const uint4* p4 = reinterpret_cast<const uint4*>(ptr);
+    asm volatile(
+        LD_NC_FUNC ".v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.a), "=r"(v.b), "=r"(v.c), "=r"(v.d)
+        : "l"(p4));
+    asm volatile(
+        LD_NC_FUNC ".v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.e), "=r"(v.f), "=r"(v.g), "=r"(v.h)
+        : "l"(p4 + 1));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void sg_st_cs_u8(sg_u32x8* ptr, const sg_u32x8& v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "st.global.cs.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
+           "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#else
+    uint4* p4 = reinterpret_cast<uint4*>(ptr);
+    asm volatile(
+        "st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+        :: "l"(p4), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d));
+    asm volatile(
+        "st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+        :: "l"(p4 + 1), "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#endif
+}
+
+__device__ __forceinline__ void sg_st_l2_u8(sg_u32x8* ptr, const sg_u32x8& v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        ST_NA_FUNC ".v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d),
+           "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#else
+    uint4* p4 = reinterpret_cast<uint4*>(ptr);
+    asm volatile(
+        ST_NA_FUNC ".v4.u32 [%0], {%1, %2, %3, %4};"
+        :: "l"(p4), "r"(v.a), "r"(v.b), "r"(v.c), "r"(v.d));
+    asm volatile(
+        ST_NA_FUNC ".v4.u32 [%0], {%1, %2, %3, %4};"
+        :: "l"(p4 + 1), "r"(v.e), "r"(v.f), "r"(v.g), "r"(v.h));
+#endif
+}
+
+template <bool kL2Hot>
+__device__ __forceinline__ void sg_st_stage_u8(sg_u32x8* ptr, const sg_u32x8& v) {
+    if constexpr (kL2Hot) {
+        sg_st_l2_u8(ptr, v);
+    } else {
+        sg_st_cs_u8(ptr, v);
+    }
+}
+
+__device__ __forceinline__ int sg_pow2_shift(size_t val) {
+    if (val == 0 || (val & (val - 1)) != 0) {
+        return -1;
+    }
+    return __ffsll(static_cast<long long>(val)) - 1;
+}
+
+template <int kUF, bool kL2Hot, int kGroupSize>
+__device__ __forceinline__ void sg_v8_copy_1d(
+    int tid, sg_u32x8* dst, const sg_u32x8* src, size_t n_vecs) {
+    constexpr size_t kStep = static_cast<size_t>(kGroupSize) * static_cast<size_t>(kUF);
+    const size_t main_end = (n_vecs / kStep) * kStep;
+    sg_u32x8 vals[kUF];
+    for (size_t i = static_cast<size_t>(tid); i < main_end; i += kStep) {
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            vals[j] = sg_ld_nc_u8(src + i + static_cast<size_t>(j) * kGroupSize);
+        }
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            sg_st_stage_u8<kL2Hot>(dst + i + static_cast<size_t>(j) * kGroupSize, vals[j]);
+        }
+    }
+    const size_t tail_base = main_end + static_cast<size_t>(tid);
+    #pragma unroll
+    for (int j = 0; j < kUF; ++j) {
+        const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+        if (idx < n_vecs) {
+            vals[j] = sg_ld_nc_u8(src + idx);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < kUF; ++j) {
+        const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+        if (idx < n_vecs) {
+            sg_st_stage_u8<kL2Hot>(dst + idx, vals[j]);
+        }
+    }
+}
+
+template <int kInMode, int kScatterDim, int kUF, bool kL2Hot, int kGroupSize>
+__device__ __forceinline__ void sg_v8_pack_in(
+    int tid,
+    uint8_t* dst_bytes,
+    const uint8_t* in_ptr,
+    int dst_rank,
+    size_t u0,
+    size_t nu,
+    size_t total_sh,
+    size_t S_chunk,
+    size_t H_chunk,
+    size_t in_D_bytes,
+    size_t in_stride_s,
+    size_t in_stride_h,
+    size_t d_vecs,
+    int d_vecs_shift,
+    size_t row_vecs,
+    int row_vecs_shift,
+    int h_shift) {
+    sg_u32x8* dst = reinterpret_cast<sg_u32x8*>(dst_bytes);
+    const size_t n_vecs = nu * d_vecs;
+    if constexpr (kInMode == 0) {
+        (void)S_chunk; (void)H_chunk; (void)in_stride_s; (void)in_stride_h;
+        (void)d_vecs_shift; (void)row_vecs; (void)row_vecs_shift; (void)h_shift;
+        const sg_u32x8* src = reinterpret_cast<const sg_u32x8*>(
+            in_ptr + (static_cast<size_t>(dst_rank) * total_sh + u0) * in_D_bytes);
+        sg_v8_copy_1d<kUF, kL2Hot, kGroupSize>(tid, dst, src, n_vecs);
+    } else if constexpr (kInMode == 1) {
+        (void)total_sh; (void)in_stride_h; (void)d_vecs_shift; (void)h_shift;
+        const size_t row_bytes = H_chunk * in_D_bytes;
+        const uint8_t* peer_base = (kScatterDim == 0)
+            ? (in_ptr + static_cast<size_t>(dst_rank) * S_chunk * in_stride_s)
+            : (in_ptr + static_cast<size_t>(dst_rank) * row_bytes);
+        const size_t base_v = u0 * d_vecs;
+        const size_t rv_mask = (row_vecs_shift >= 0) ? ((static_cast<size_t>(1) << row_vecs_shift) - 1) : 0;
+        auto load_at = [&](size_t idx) -> sg_u32x8 {
+            const size_t v_abs = base_v + idx;
+            const size_t s = (row_vecs_shift >= 0) ? (v_abs >> row_vecs_shift) : (v_abs / row_vecs);
+            const size_t col_v = (row_vecs_shift >= 0) ? (v_abs & rv_mask) : (v_abs - s * row_vecs);
+            return sg_ld_nc_u8(reinterpret_cast<const sg_u32x8*>(peer_base + s * in_stride_s) + col_v);
+        };
+        constexpr size_t kStep = static_cast<size_t>(kGroupSize) * static_cast<size_t>(kUF);
+        const size_t main_end = (n_vecs / kStep) * kStep;
+        sg_u32x8 vals[kUF];
+        for (size_t i = static_cast<size_t>(tid); i < main_end; i += kStep) {
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                vals[j] = load_at(i + static_cast<size_t>(j) * kGroupSize);
+            }
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                sg_st_stage_u8<kL2Hot>(dst + i + static_cast<size_t>(j) * kGroupSize, vals[j]);
+            }
+        }
+        const size_t tail_base = main_end + static_cast<size_t>(tid);
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) vals[j] = load_at(idx);
+        }
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) sg_st_stage_u8<kL2Hot>(dst + idx, vals[j]);
+        }
+    } else {
+        (void)total_sh; (void)in_D_bytes; (void)row_vecs; (void)row_vecs_shift;
+        const uint8_t* peer_base = (kScatterDim == 0)
+            ? (in_ptr + static_cast<size_t>(dst_rank) * S_chunk * in_stride_s)
+            : (in_ptr + static_cast<size_t>(dst_rank) * H_chunk * in_stride_h);
+        const size_t dv_mask = (d_vecs_shift >= 0) ? ((static_cast<size_t>(1) << d_vecs_shift) - 1) : 0;
+        const size_t h_mask = (h_shift >= 0) ? ((static_cast<size_t>(1) << h_shift) - 1) : 0;
+        auto load_at = [&](size_t idx) -> sg_u32x8 {
+            const size_t u_off = (d_vecs_shift >= 0) ? (idx >> d_vecs_shift) : (idx / d_vecs);
+            const size_t d_v = (d_vecs_shift >= 0) ? (idx & dv_mask) : (idx - u_off * d_vecs);
+            const size_t u = u0 + u_off;
+            size_t s, h;
+            if (H_chunk == 1) {
+                s = u;
+                h = 0;
+            } else if (h_shift >= 0) {
+                s = u >> h_shift;
+                h = u & h_mask;
+            } else {
+                s = u / H_chunk;
+                h = u - s * H_chunk;
+            }
+            return sg_ld_nc_u8(
+                reinterpret_cast<const sg_u32x8*>(peer_base + s * in_stride_s + h * in_stride_h) + d_v);
+        };
+        constexpr size_t kStep = static_cast<size_t>(kGroupSize) * static_cast<size_t>(kUF);
+        const size_t main_end = (n_vecs / kStep) * kStep;
+        sg_u32x8 vals[kUF];
+        for (size_t i = static_cast<size_t>(tid); i < main_end; i += kStep) {
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                vals[j] = load_at(i + static_cast<size_t>(j) * kGroupSize);
+            }
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                sg_st_stage_u8<kL2Hot>(dst + i + static_cast<size_t>(j) * kGroupSize, vals[j]);
+            }
+        }
+        const size_t tail_base = main_end + static_cast<size_t>(tid);
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) vals[j] = load_at(idx);
+        }
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) sg_st_stage_u8<kL2Hot>(dst + idx, vals[j]);
+        }
+    }
+}
+
+template <int kScatterDim, int kNumRanks, int kUF, int kGroupSize>
+__device__ __forceinline__ void sg_v8_unpack_out(
+    int tid,
+    uint8_t* out_ptr,
+    const uint8_t* src_bytes,
+    int src_rank,
+    size_t u0,
+    size_t nu,
+    size_t total_sh,
+    size_t H_chunk,
+    size_t in_D_bytes,
+    size_t d_vecs,
+    size_t row_vecs,
+    int row_vecs_shift) {
+    const sg_u32x8* src = reinterpret_cast<const sg_u32x8*>(src_bytes);
+    const size_t n_vecs = nu * d_vecs;
+    if constexpr (kScatterDim == 1) {
+        (void)H_chunk; (void)row_vecs; (void)row_vecs_shift;
+        sg_u32x8* dst = reinterpret_cast<sg_u32x8*>(
+            out_ptr + (static_cast<size_t>(src_rank) * total_sh + u0) * in_D_bytes);
+        sg_v8_copy_1d<kUF, false, kGroupSize>(tid, dst, src, n_vecs);
+    } else {
+        (void)total_sh;
+        const size_t row_bytes = H_chunk * in_D_bytes;
+        const size_t out_stride_s = static_cast<size_t>(kNumRanks) * row_bytes;
+        uint8_t* peer_out_base = out_ptr + static_cast<size_t>(src_rank) * row_bytes;
+        const size_t base_v = u0 * d_vecs;
+        const size_t rv_mask = (row_vecs_shift >= 0) ? ((static_cast<size_t>(1) << row_vecs_shift) - 1) : 0;
+        auto store_at = [&](size_t idx, const sg_u32x8& v) {
+            const size_t v_abs = base_v + idx;
+            const size_t s = (row_vecs_shift >= 0) ? (v_abs >> row_vecs_shift) : (v_abs / row_vecs);
+            const size_t col_v = (row_vecs_shift >= 0) ? (v_abs & rv_mask) : (v_abs - s * row_vecs);
+            sg_st_cs_u8(reinterpret_cast<sg_u32x8*>(peer_out_base + s * out_stride_s) + col_v, v);
+        };
+        constexpr size_t kStep = static_cast<size_t>(kGroupSize) * static_cast<size_t>(kUF);
+        const size_t main_end = (n_vecs / kStep) * kStep;
+        sg_u32x8 vals[kUF];
+        for (size_t i = static_cast<size_t>(tid); i < main_end; i += kStep) {
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                vals[j] = sg_ld_nc_u8(src + i + static_cast<size_t>(j) * kGroupSize);
+            }
+            #pragma unroll
+            for (int j = 0; j < kUF; ++j) {
+                store_at(i + static_cast<size_t>(j) * kGroupSize, vals[j]);
+            }
+        }
+        const size_t tail_base = main_end + static_cast<size_t>(tid);
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) vals[j] = sg_ld_nc_u8(src + idx);
+        }
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+            if (idx < n_vecs) store_at(idx, vals[j]);
+        }
+    }
+}
+
+template <int kInMode, int kScatterDim, int kNumRanks, int kUF, int kGroupSize>
+__device__ __forceinline__ void sg_v8_self_copy(
+    int tid,
+    uint8_t* out_ptr,
+    const uint8_t* in_ptr,
+    int my_rank,
+    size_t u0,
+    size_t nu,
+    size_t total_sh,
+    size_t S_chunk,
+    size_t H_chunk,
+    size_t in_D_bytes,
+    size_t in_stride_s,
+    size_t in_stride_h,
+    size_t d_vecs,
+    int d_vecs_shift,
+    size_t row_vecs,
+    int row_vecs_shift,
+    int h_shift) {
+    const size_t n_vecs = nu * d_vecs;
+    const size_t row_bytes = H_chunk * in_D_bytes;
+    const size_t out_stride_s = static_cast<size_t>(kNumRanks) * row_bytes;
+    const size_t base_v = u0 * d_vecs;
+    const size_t rv_mask = (row_vecs_shift >= 0) ? ((static_cast<size_t>(1) << row_vecs_shift) - 1) : 0;
+    const size_t dv_mask = (d_vecs_shift >= 0) ? ((static_cast<size_t>(1) << d_vecs_shift) - 1) : 0;
+    const size_t h_mask = (h_shift >= 0) ? ((static_cast<size_t>(1) << h_shift) - 1) : 0;
+
+    const uint8_t* peer_in_base = nullptr;
+    if constexpr (kInMode == 0) {
+        peer_in_base = in_ptr + (static_cast<size_t>(my_rank) * total_sh + u0) * in_D_bytes;
+    } else if constexpr (kInMode == 1) {
+        peer_in_base = (kScatterDim == 0)
+            ? (in_ptr + static_cast<size_t>(my_rank) * S_chunk * in_stride_s)
+            : (in_ptr + static_cast<size_t>(my_rank) * row_bytes);
+    } else {
+        peer_in_base = (kScatterDim == 0)
+            ? (in_ptr + static_cast<size_t>(my_rank) * S_chunk * in_stride_s)
+            : (in_ptr + static_cast<size_t>(my_rank) * H_chunk * in_stride_h);
+    }
+    uint8_t* peer_out_base = (kScatterDim == 1)
+        ? (out_ptr + (static_cast<size_t>(my_rank) * total_sh + u0) * in_D_bytes)
+        : (out_ptr + static_cast<size_t>(my_rank) * row_bytes);
+
+    auto load_at = [&](size_t idx) -> sg_u32x8 {
+        if constexpr (kInMode == 0) {
+            return sg_ld_nc_u8(reinterpret_cast<const sg_u32x8*>(peer_in_base) + idx);
+        } else if constexpr (kInMode == 1) {
+            const size_t v_abs = base_v + idx;
+            const size_t s = (row_vecs_shift >= 0) ? (v_abs >> row_vecs_shift) : (v_abs / row_vecs);
+            const size_t col_v = (row_vecs_shift >= 0) ? (v_abs & rv_mask) : (v_abs - s * row_vecs);
+            return sg_ld_nc_u8(reinterpret_cast<const sg_u32x8*>(peer_in_base + s * in_stride_s) + col_v);
+        } else {
+            const size_t u_off = (d_vecs_shift >= 0) ? (idx >> d_vecs_shift) : (idx / d_vecs);
+            const size_t d_v = (d_vecs_shift >= 0) ? (idx & dv_mask) : (idx - u_off * d_vecs);
+            const size_t u = u0 + u_off;
+            size_t s, h;
+            if (H_chunk == 1) {
+                s = u;
+                h = 0;
+            } else if (h_shift >= 0) {
+                s = u >> h_shift;
+                h = u & h_mask;
+            } else {
+                s = u / H_chunk;
+                h = u - s * H_chunk;
+            }
+            return sg_ld_nc_u8(
+                reinterpret_cast<const sg_u32x8*>(peer_in_base + s * in_stride_s + h * in_stride_h) + d_v);
+        }
+    };
+    auto store_at = [&](size_t idx, const sg_u32x8& v) {
+        if constexpr (kScatterDim == 1) {
+            sg_st_cs_u8(reinterpret_cast<sg_u32x8*>(peer_out_base) + idx, v);
+        } else {
+            const size_t v_abs = base_v + idx;
+            const size_t s = (row_vecs_shift >= 0) ? (v_abs >> row_vecs_shift) : (v_abs / row_vecs);
+            const size_t col_v = (row_vecs_shift >= 0) ? (v_abs & rv_mask) : (v_abs - s * row_vecs);
+            sg_st_cs_u8(reinterpret_cast<sg_u32x8*>(peer_out_base + s * out_stride_s) + col_v, v);
+        }
+    };
+    constexpr size_t kStep = static_cast<size_t>(kGroupSize) * static_cast<size_t>(kUF);
+    const size_t main_end = (n_vecs / kStep) * kStep;
+    sg_u32x8 vals[kUF];
+    for (size_t i = static_cast<size_t>(tid); i < main_end; i += kStep) {
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            vals[j] = load_at(i + static_cast<size_t>(j) * kGroupSize);
+        }
+        #pragma unroll
+        for (int j = 0; j < kUF; ++j) {
+            store_at(i + static_cast<size_t>(j) * kGroupSize, vals[j]);
+        }
+    }
+    const size_t tail_base = main_end + static_cast<size_t>(tid);
+    #pragma unroll
+    for (int j = 0; j < kUF; ++j) {
+        const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+        if (idx < n_vecs) vals[j] = load_at(idx);
+    }
+    #pragma unroll
+    for (int j = 0; j < kUF; ++j) {
+        const size_t idx = tail_base + static_cast<size_t>(j) * kGroupSize;
+        if (idx < n_vecs) store_at(idx, vals[j]);
+    }
+}
+
 }  // namespace pace_sg

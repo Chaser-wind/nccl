@@ -51,6 +51,12 @@ constexpr int kMmShardGroup = 1;
 #ifndef PACE_RS_HAS_GIN_SPLIT_CTX
 constexpr bool kGinSplitCtx = false;
 #endif
+#ifndef PACE_RS_HAS_MM_RING
+constexpr int kMmRing = 0;
+#endif
+#ifndef PACE_RS_HAS_MM_L2_HOT
+constexpr bool kMmL2Hot = true;
+#endif
 }  // namespace pace_rs_cfg
 
 namespace pace_rs {
@@ -74,6 +80,8 @@ constexpr int kRsMultimemWgThreads = 256;
 constexpr int kRsMultimemProdThreads =
     !kRsMmUsePc ? 256 :
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
+    (pace_rs_cfg::kMmOpt == 7) ? 384 :
+    (pace_rs_cfg::kMmOpt >= 5) ? 256 :
     kRsMmUseTmaV3 ? 32 :
     kRsMmUseTmaStage ? 64 :
     (pace_rs_cfg::kNumNodes == 1)
@@ -84,6 +92,8 @@ constexpr int kRsMultimemProdThreads =
 constexpr int kRsMultimemConsThreads =
     !kRsMmUsePc ? 256 :
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
+    (pace_rs_cfg::kMmOpt == 6) ? 512 :
+    (pace_rs_cfg::kMmOpt >= 5) ? 384 :
     kRsMmUseTmaV3 ? ((pace_rs_cfg::kNumNodes == 1) ? 480 : 384) :
     kRsMmUseTmaStage ? ((pace_rs_cfg::kNumLocalRanks > 4) ? 384 : 256) :
     (pace_rs_cfg::kNumNodes == 1)
@@ -276,130 +286,10 @@ __device__ __forceinline__ void rs_mm_stage_contiguous(
     size_t n_units,
     float extra_mul,
     size_t wg_tid) {
-    constexpr bool kL2Hot = (pace_rs_cfg::kMmOpt >= 1);
-    constexpr int kUnroll = 8;
-    constexpr size_t kWarp = 32;
-    constexpr size_t kWarpChunk = kWarp * static_cast<size_t>(kUnroll);
-    constexpr size_t kGroupChunk = (static_cast<size_t>(kGroupThreads) / kWarp) * kWarpChunk;
-    const size_t warp_id = wg_tid >> 5;
-    const size_t lane_id = wg_tid & 31u;
-    if constexpr (kWireBF16) {
-        // BF16 -> BF16 wire (1 int4 = 8 BF16 per unit), Blackwell 256-bit v8 fast path when !kMul
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        if constexpr (!kMul) {
-            if ((((reinterpret_cast<uintptr_t>(src_in) | reinterpret_cast<uintptr_t>(dst_wire)) & 31u) == 0u) &&
-                ((n_units & 1u) == 0u)) {
-                const size_t n_v8 = n_units >> 1;
-                const auto* s8 = reinterpret_cast<const rs_mm_u32x8*>(src_in);
-                auto* d8 = reinterpret_cast<rs_mm_u32x8*>(dst_wire);
-                const size_t main_n = (n_v8 / kGroupChunk) * kGroupChunk;
-                for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
-                    rs_mm_u32x8 v[kUnroll];
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        v[u] = rs_mm_ld_nc_u8(s8 + base + static_cast<size_t>(u) * kWarp);
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < kUnroll; ++u) {
-                        rs_mm_st_stage_u8<kL2Hot>(d8 + base + static_cast<size_t>(u) * kWarp, v[u]);
-                    }
-                }
-                #pragma unroll 4
-                for (size_t idx = main_n + wg_tid; idx < n_v8; idx += static_cast<size_t>(kGroupThreads)) {
-                    rs_mm_st_stage_u8<kL2Hot>(d8 + idx, rs_mm_ld_nc_u8(s8 + idx));
-                }
-                return;
-            }
-        }
-#endif
-        const auto* src = reinterpret_cast<const int4*>(src_in);
-        auto* dst = reinterpret_cast<int4*>(dst_wire);
-        const size_t main_n = (n_units / kGroupChunk) * kGroupChunk;
-        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
-            int4 v[kUnroll];
-            #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
-            }
-            #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                if constexpr (kMul) {
-                    v[u] = rs_bf16x8_scale(v[u], extra_mul);
-                }
-                rs_mm_st_stage_i4<kL2Hot>(dst + base + static_cast<size_t>(u) * kWarp, v[u]);
-            }
-        }
-        #pragma unroll 4
-        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
-            int4 v = ld_nc_global(src + idx);
-            if constexpr (kMul) {
-                v = rs_bf16x8_scale(v, extra_mul);
-            }
-            rs_mm_st_stage_i4<kL2Hot>(dst + idx, v);
-        }
-    } else if constexpr (kInIsBF16) {
-        // BF16 -> FP32 wire (1 int4 = 8 BF16 in -> 2 float4 = 8 FP32 wire per unit)
-        constexpr int kU4 = 4;
-        constexpr size_t kWc4 = kWarp * static_cast<size_t>(kU4);
-        constexpr size_t kGc4 = (static_cast<size_t>(kGroupThreads) / kWarp) * kWc4;
-        const auto* src = reinterpret_cast<const int4*>(src_in);
-        auto* dst = reinterpret_cast<float4*>(dst_wire);
-        const size_t main_n = (n_units / kGc4) * kGc4;
-        for (size_t base = warp_id * kWc4 + lane_id; base < main_n; base += kGc4) {
-            int4 v[kU4];
-            #pragma unroll
-            for (int u = 0; u < kU4; ++u) {
-                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
-            }
-            #pragma unroll
-            for (int u = 0; u < kU4; ++u) {
-                float8 f = rs_bf16x8_to_f8(v[u]);
-                if constexpr (kMul) {
-                    f = rs_f8_scale(f, extra_mul);
-                }
-                const size_t idx = base + static_cast<size_t>(u) * kWarp;
-                rs_mm_st_stage_f4<kL2Hot>(dst + idx * 2ULL + 0ULL, f.low);
-                rs_mm_st_stage_f4<kL2Hot>(dst + idx * 2ULL + 1ULL, f.high);
-            }
-        }
-        #pragma unroll 4
-        for (size_t idx = main_n + wg_tid; idx < n_units; idx += static_cast<size_t>(kGroupThreads)) {
-            float8 f = rs_bf16x8_to_f8(ld_nc_global(src + idx));
-            if constexpr (kMul) {
-                f = rs_f8_scale(f, extra_mul);
-            }
-            rs_mm_st_stage_f4<kL2Hot>(dst + idx * 2ULL + 0ULL, f.low);
-            rs_mm_st_stage_f4<kL2Hot>(dst + idx * 2ULL + 1ULL, f.high);
-        }
-    } else {
-        // FP32 -> FP32 wire (1 float4 per unit if !kOutIsBF16, else 2 float4 per unit)
-        const size_t n_f4 = kOutIsBF16 ? (n_units * 2ULL) : n_units;
-        const auto* src = reinterpret_cast<const float4*>(src_in);
-        auto* dst = reinterpret_cast<float4*>(dst_wire);
-        const size_t main_n = (n_f4 / kGroupChunk) * kGroupChunk;
-        for (size_t base = warp_id * kWarpChunk + lane_id; base < main_n; base += kGroupChunk) {
-            float4 v[kUnroll];
-            #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                v[u] = ld_nc_global(src + base + static_cast<size_t>(u) * kWarp);
-            }
-            #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                if constexpr (kMul) {
-                    v[u] = rs_f4_scale(v[u], extra_mul);
-                }
-                rs_mm_st_stage_f4<kL2Hot>(dst + base + static_cast<size_t>(u) * kWarp, v[u]);
-            }
-        }
-        #pragma unroll 4
-        for (size_t idx = main_n + wg_tid; idx < n_f4; idx += static_cast<size_t>(kGroupThreads)) {
-            float4 v = ld_nc_global(src + idx);
-            if constexpr (kMul) {
-                v = rs_f4_scale(v, extra_mul);
-            }
-            rs_mm_st_stage_f4<kL2Hot>(dst + idx, v);
-        }
-    }
+    constexpr bool kL2Hot = (pace_rs_cfg::kMmOpt >= 1) && pace_rs_cfg::kMmL2Hot;
+    constexpr int kUnroll = (pace_rs_cfg::kMmOpt >= 5) ? 4 : 8;
+    rs_dir_copy_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kL2Hot, kGroupThreads, kUnroll>(
+        src_in, dst_wire, n_units, extra_mul, wg_tid);
 }
 
 template <bool kNeedFinalScale, bool kHasRdmaIn, bool kIsFinalOut, int kGroupThreads, int kU, bool kGrayStagger>
@@ -692,6 +582,7 @@ pace_reduce_scatter_multimem(
 
     constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
     constexpr size_t kBaseFullSlotBytes = kWgStride * kSlotBytes;
+    constexpr size_t kSmNvlTotalBytes = static_cast<size_t>(kNvlRing) * kBaseFullSlotBytes;
     constexpr size_t kUnfoldedSubBytes = (kBaseFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kNeedFoldForSub =
         (kMmSubKb > 0) && (static_cast<size_t>(kMmSubKb) * 1024ULL > kUnfoldedSubBytes);
@@ -700,8 +591,14 @@ pace_reduce_scatter_multimem(
         ((kMmOpt >= 1) && (kNumNodes == 1) && (kNumLocalRanks > 8)) ||
         ((kMmOpt == 4) && (kNumNodes == 1)) ||
         kNeedFoldForSub);
-    constexpr int kMmNvlRing = kFoldSlot ? (kNvlRing / 2) : kNvlRing;
-    constexpr size_t kFullSlotBytes = kFoldSlot ? (kBaseFullSlotBytes * 2ULL) : kBaseFullSlotBytes;
+    constexpr bool kUseCustomRing = (kMmRing >= 2) && (kMmRing <= kNvlRing);
+    constexpr int kMmNvlRing = kUseCustomRing ? kMmRing : (kFoldSlot ? (kNvlRing / 2) : kNvlRing);
+    constexpr size_t kFullSlotBytes =
+        (kMmNvlRing == kNvlRing)
+            ? kBaseFullSlotBytes
+            : ((kMmNvlRing * 2 == kNvlRing)
+                   ? (kBaseFullSlotBytes * 2ULL)
+                   : ((kSmNvlTotalBytes / static_cast<size_t>(kMmNvlRing)) & ~size_t(31)));
     constexpr size_t kRawSubBytes = (kFullSlotBytes / static_cast<size_t>(kNumLocalRanks)) & ~size_t(15);
     constexpr bool kUseProducerConsumer = kRsMmUsePc;
     // Adaptive P/C sub-chunk cap:
@@ -716,8 +613,8 @@ pace_reduce_scatter_multimem(
     constexpr size_t kSubUnits = kSubBytes / kWireUnitBytes;
     static_assert(kSubBytes >= 256 && (kSubBytes % 16) == 0 && kSubUnits >= 1,
                   "RS multimem kSubBytes must be >= 256 and hold at least 1 work unit");
-    static_assert(static_cast<size_t>(kMmNvlRing) * kFullSlotBytes == static_cast<size_t>(kNvlRing) * kBaseFullSlotBytes,
-                  "RS multimem folded ring must preserve exact per-SM NVL buffer footprint");
+    static_assert(static_cast<size_t>(kMmNvlRing) * kFullSlotBytes <= kSmNvlTotalBytes,
+                  "RS multimem ring must fit within per-SM NVL buffer footprint");
 
     constexpr bool kMmPerShardActive =
         pace_rs_cfg::kMmPerShard && kRsMmUseTmaV3 && (kNumNodes == 1);
@@ -732,10 +629,12 @@ pace_reduce_scatter_multimem(
         kSigSlots * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t), 128ULL);
     constexpr size_t kStateFieldOff = align_up<size_t>(
         kSigSlots * 2ULL * sizeof(uint32_t), 8ULL);
+    constexpr bool kIsFoldedRing = (kMmNvlRing * 2 == kNvlRing);
+    constexpr bool kIsCustomRing = (kMmNvlRing != kNvlRing) && (!kIsFoldedRing);
     constexpr size_t kSigRegionBase = kRsMultimemSigOffset +
         (kMmPerShardActive
-             ? (kFoldSlot ? 786432ULL : 524288ULL)
-             : (kFoldSlot ? 262144ULL : 0ULL));
+             ? (kIsFoldedRing ? 786432ULL : 524288ULL)
+             : (kIsFoldedRing ? 262144ULL : (kIsCustomRing ? 131072ULL : 0ULL)));
 
     const int node_id = rank / kNumLocalRanks;
     const int local_rank = rank % kNumLocalRanks;
@@ -798,14 +697,16 @@ pace_reduce_scatter_multimem(
         size_t cap_bytes = kSubBytes;
         if constexpr (kNumNodes == 1) {
             if constexpr (kNumLocalRanks > 8) {
-                if constexpr (kMmOpt == 4) {
+                if constexpr (kMmOpt >= 4) {
                     // NVL16 adaptive sub_kb:
                     //   <=96 MiB: 64K (2 segs P/C overlap at 64M -> 472 GB/s)
+                    //   >96 MiB @ kMmNvlRing>=3: 80K (32*16*80K*3 = 120 MiB < 126M L2)
                     //   >96 MiB @ 32 SM: 112K (32*16*112K*2 = 112 MiB < 126M L2, 5 segs at 256M)
                     //   >96 MiB @ <=24 SM: 128K (24*16*128K*2 = 96 MiB < 126M L2)
                     cap_bytes = (total_in_bytes <= 96ULL * 1024ULL * 1024ULL)
                                     ? 65536ULL
-                                    : ((num_sms <= 24) ? 131072ULL : 114688ULL);
+                                    : ((kMmNvlRing >= 3) ? 81920ULL
+                                                         : ((num_sms <= 24) ? 131072ULL : 114688ULL));
                 } else {
                     cap_bytes = (sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
                 }
@@ -858,7 +759,7 @@ pace_reduce_scatter_multimem(
     const uint64_t init_nvl_step = __ldg(local_state_ptr + 0);
     const uint64_t init_rdma_gstart = __ldg(local_state_ptr + 1);
 
-    const size_t sm_nvl_base_off = static_cast<size_t>(sm_id) * static_cast<size_t>(kMmNvlRing) * kFullSlotBytes;
+    const size_t sm_nvl_base_off = static_cast<size_t>(sm_id) * kSmNvlTotalBytes;
     const size_t all_nvl_bytes = static_cast<size_t>(alloc_sms) * static_cast<size_t>(kNvlRing) * kBaseFullSlotBytes;
     const size_t sm_rdma_send_base_off =
         all_nvl_bytes + static_cast<size_t>(sm_id) * static_cast<size_t>(kRdmaRing) * kBaseFullSlotBytes;
@@ -1353,11 +1254,11 @@ pace_reduce_scatter_multimem(
                     static_cast<uint64_t>(sm_segs) * static_cast<uint64_t>(kNumNodes);
                 wait_all_final_acks(total_steps);
                 if constexpr (kNumNodes > 1) {
-                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+                    ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
                     const uint64_t final_rdma_ack =
                         (init_rdma_gstart + static_cast<uint64_t>(sm_segs)) * static_cast<uint64_t>(kNumNodes - 1);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
+                        gin_rx, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                     st_na_global(local_state_ptr + 1, init_rdma_gstart + static_cast<uint64_t>(sm_segs));
                 }
@@ -1738,11 +1639,11 @@ pace_reduce_scatter_multimem(
                 const uint64_t total_steps = static_cast<uint64_t>(sm_segs) * static_cast<uint64_t>(kNumNodes);
                 wait_all_final_acks(total_steps);
                 {
-                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+                    ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
                     const uint64_t final_rdma_ack =
                         (init_rdma_gstart + static_cast<uint64_t>(sm_segs)) * static_cast<uint64_t>(kNumNodes - 1);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
+                        gin_rx, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
                 st_na_global(local_state_ptr + 0, init_nvl_step + total_steps);
@@ -1785,9 +1686,9 @@ pace_reduce_scatter_multimem(
             }
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_out && rdma_push_seq >= static_cast<uint64_t>(kRdmaRing)) {
-                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+                    ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
+                        gin_rx, rdma_ack_sig_idx, rdma_push_seq - static_cast<uint64_t>(kRdmaRing) + 1ULL,
                         rank, rdma_next_peer, cuda_device_id, "mm_rdma_ack", _n,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
@@ -1816,9 +1717,9 @@ pace_reduce_scatter_multimem(
                 devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_in) {
-                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+                    ncclGin gin_tx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, false);
                     rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
+                        gin_tx, rdma_data_sig_idx, rdma_recv_sig, rank, rdma_prev_peer,
                         cuda_device_id, "mm_rdma_data", _n,
                         devComm, local_rank, node_id, arrival_sig_base, round_n);
                 }
@@ -1862,16 +1763,17 @@ pace_reduce_scatter_multimem(
             rs_mm_red_release_sys_add_u32(mm_ack_sig + m);
             if constexpr (kNumNodes > 1) {
                 if (has_rdma_in || has_rdma_out) {
-                    ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
                     ncclTeam world = ncclTeamWorld(devComm);
                     if (has_rdma_in) {
-                        gin.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
+                        ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
+                        gin_rx.signal(world, rdma_prev_peer, ncclGin_SignalInc{rdma_ack_sig_idx});
                     }
                     if (has_rdma_out) {
+                        ncclGin gin_tx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, false);
                         const size_t dst_off = sm_rdma_recv_base_off + static_cast<size_t>(rdma_write_slot) * kBaseFullSlotBytes;
                         const size_t src_off = sm_rdma_send_base_off + static_cast<size_t>(rdma_write_slot) * kBaseFullSlotBytes;
-                        gin.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
-                                seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
+                        gin_tx.put(world, rdma_next_peer, gin_win, dst_off, gin_win, src_off,
+                                   seg_wire_bytes, ncclGin_SignalInc{rdma_data_sig_idx});
                     }
                 }
             }
@@ -1891,11 +1793,11 @@ pace_reduce_scatter_multimem(
         wait_all_final_acks(nvl_step - init_nvl_step);
         st_na_global(local_state_ptr + 0, nvl_step);
         if constexpr (kNumNodes > 1) {
-            ncclGin gin = rs_make_gin<kGinOpt>(devComm, sm_id);
+            ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
             const uint64_t final_rdma_ack =
                 (init_rdma_gstart + static_cast<uint64_t>(sm_segs)) * static_cast<uint64_t>(kNumNodes - 1);
             rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                gin, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
+                gin_rx, rdma_ack_sig_idx, final_rdma_ack, rank, rdma_next_peer, cuda_device_id, "mm_rdma_fin", 0,
                 devComm, local_rank, node_id, arrival_sig_base, round_n);
             st_na_global(local_state_ptr + 1, init_rdma_gstart + static_cast<uint64_t>(sm_segs));
         }

@@ -1807,10 +1807,19 @@ void SgEnvCache::reload() {
     v8_self_env = (parse_env_int("PACE_SG_V8_SELF", 0) != 0) ? 1 : 0;
     has_v8_self_delay = has_env("PACE_SG_V8_SELF_DELAY");
     v8_self_delay_env = (parse_env_int("PACE_SG_V8_SELF_DELAY", 1) != 0) ? 1 : 0;
+    has_ib_v8_self_delay = has_env("PACE_SG_IB_V8_SELF_DELAY");
+    ib_v8_self_delay_env = (parse_env_int("PACE_SG_IB_V8_SELF_DELAY", 0) != 0) ? 1 : 0;
     has_ib_v8_local = has_env("PACE_SG_IB_V8_LOCAL");
     ib_v8_local_env = (parse_env_int("PACE_SG_IB_V8_LOCAL", 0) != 0) ? 1 : 0;
     self_warp_env = (parse_env_int("PACE_SG_SELF_WARP", 0) != 0) ? 1 : 0;
     stages_override = parse_env_int("PACE_SG_TMA_STAGES", 0);
+    in_1d_env = -1;
+    if (const char* v = std::getenv("PACE_SG_IN_1D"); v != nullptr && v[0] != '\0') {
+        if (std::strcmp(v, "auto") != 0 && std::strcmp(v, "AUTO") != 0 && std::strcmp(v, "-1") != 0) {
+            in_1d_env = (std::atoi(v) != 0) ? 1 : 0;
+        }
+    }
+    send_chunk_kb_req = parse_env_int("PACE_SG_SEND_CHUNK_KB", 0);
     has_pipe_sig = has_env("PACE_SG_TMA_PIPE_SIG");
     pipe_sig_env = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
     has_defer_self = has_env("PACE_SG_DEFER_SELF");
@@ -1819,7 +1828,7 @@ void SgEnvCache::reload() {
     rdma_shard_slot_kb_raw = parse_env_int("PACE_SG_RDMA_SHARD_SLOT_KB", 512);
     rdma_unsplit = (parse_env_int("PACE_SG_RDMA_UNSPLIT", 0) != 0) ? 1 : 0;
     has_ib_unroll = has_env("PACE_SG_IB_UNROLL");
-    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 12);
+    ib_large_unroll = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 8);
     has_rdma_unroll = has_env("PACE_SG_RDMA_UNROLL");
     rdma_adaptive_unroll = parse_env_int("PACE_SG_RDMA_ADAPTIVE_UNROLL", 1);
     rdma_large_unroll = parse_env_int("PACE_SG_RDMA_LARGE_UNROLL", 32);
@@ -2451,30 +2460,43 @@ void scattergather_kernel_func(
              !want_thread_recv && !(num_nodes == 1 && num_local_ranks == 1) && rdma_peer_shard == 0)
                 ? 1
                 : 0;
-        const int self_smem_chunks = (self_warp != 0) ? 2 : 0;
         const int device_smem = pace::jit::get_device_smem_bytes();
         const int stages_override = env.stages_override;
 
-        auto compute_tma3d_smem = [&](int n_pipes, int cand_stages) -> int {
-            const bool use_gpw = (n_pipes == 1 && gin_post_warp_req != 0);
-            const size_t meta_stride = align_up(
-                static_cast<size_t>(2 * cand_stages) * sizeof(uint64_t), static_cast<size_t>(64));
-            const size_t peer_ring_off = static_cast<size_t>(2 * n_pipes) * meta_stride;
+        auto compute_tma3d_smem_asym = [&](int n_pipes, int cand_recv_stages,
+                                           size_t cand_send_chunk, int cand_send_stages,
+                                           int use_self_warp, int use_gpw_flag) -> int {
+            const size_t send_meta_stride = align_up(
+                static_cast<size_t>(2 * cand_send_stages) * sizeof(uint64_t), static_cast<size_t>(64));
+            const size_t recv_meta_stride = align_up(
+                static_cast<size_t>(2 * cand_recv_stages) * sizeof(uint64_t), static_cast<size_t>(64));
+            const size_t recv_meta_off = static_cast<size_t>(n_pipes) * send_meta_stride;
+            const size_t peer_ring_off = recv_meta_off + static_cast<size_t>(n_pipes) * recv_meta_stride;
             const size_t self_mbar_off = align_up(
-                peer_ring_off + static_cast<size_t>(n_pipes * cand_stages) * sizeof(int), static_cast<size_t>(16));
-            const size_t self_mbar_bytes = (self_warp != 0) ? (2 * sizeof(uint64_t)) : 0;
+                peer_ring_off + static_cast<size_t>(n_pipes * cand_recv_stages) * sizeof(int),
+                static_cast<size_t>(16));
+            const size_t self_mbar_bytes = (use_self_warp != 0) ? (2 * sizeof(uint64_t)) : 0;
             const size_t ack_prog_off = align_up(self_mbar_off + self_mbar_bytes, static_cast<size_t>(16));
             const size_t ack_prog_bytes_u = (num_nodes > 1) ? (static_cast<size_t>(num_nodes) * sizeof(uint64_t)) : 0;
             const size_t recv_ack_off = align_up(ack_prog_off + ack_prog_bytes_u, static_cast<size_t>(16));
             const size_t recv_ack_bytes_u = (num_nodes > 1) ? (static_cast<size_t>(num_nodes) * sizeof(uint32_t)) : 0;
             const size_t gin_tx_q_off = align_up(recv_ack_off + recv_ack_bytes_u, static_cast<size_t>(16));
-            const size_t gin_tx_q_bytes_u = use_gpw ? static_cast<size_t>(144) : 0;
+            const size_t gin_tx_q_bytes_u = (use_gpw_flag != 0) ? static_cast<size_t>(144) : 0;
             const size_t gin_rx_q_off = align_up(gin_tx_q_off + gin_tx_q_bytes_u, static_cast<size_t>(16));
-            const size_t gin_rx_q_bytes_u = use_gpw ? static_cast<size_t>(80) : 0;
+            const size_t gin_rx_q_bytes_u = (use_gpw_flag != 0) ? static_cast<size_t>(80) : 0;
             const size_t meta_pad = align_up(gin_rx_q_off + gin_rx_q_bytes_u, static_cast<size_t>(1024));
-            return static_cast<int>(
-                meta_pad +
-                static_cast<size_t>(2 * n_pipes * cand_stages + self_smem_chunks) * kTma3dChunkBytes);
+            const size_t total_send =
+                static_cast<size_t>(n_pipes) * static_cast<size_t>(cand_send_stages) * cand_send_chunk;
+            const size_t total_recv =
+                static_cast<size_t>(n_pipes) * static_cast<size_t>(cand_recv_stages) * kTma3dChunkBytes;
+            const size_t self_bytes = (use_self_warp != 0) ? (static_cast<size_t>(2) * kTma3dChunkBytes) : 0;
+            return static_cast<int>(meta_pad + total_send + total_recv + self_bytes);
+        };
+
+        auto compute_tma3d_smem = [&](int n_pipes, int cand_stages) -> int {
+            const int use_gpw_flag = (n_pipes == 1 && gin_post_warp_req != 0) ? 1 : 0;
+            return compute_tma3d_smem_asym(
+                n_pipes, cand_stages, kTma3dChunkBytes, cand_stages, self_warp, use_gpw_flag);
         };
 
         auto pick_stages = [&](int n_pipes, int& out_stages, int& out_smem) {
@@ -2823,7 +2845,7 @@ void scattergather_kernel_func(
                     if (l2_req >= 0) {
                         l2_stage_keep = l2_req;
                     } else if (tma_opt != 0 && num_nodes == 1 && num_local_ranks > 4) {
-                        l2_stage_keep = (total_bytes_i <= (96ULL << 20)) ? 1 : 0;
+                        l2_stage_keep = 1;
                     } else if (tma_opt != 0 && num_nodes > 1) {
                         const size_t per_sm_peer_bytes = std::min<size_t>(
                             work_slot_bytes, ceil_div(chunk_bytes_i, static_cast<size_t>(num_sms)));
@@ -2858,14 +2880,77 @@ void scattergather_kernel_func(
                             ? 1
                             : 0;
                     const int eff_v8_self_delay_i =
-                        (eff_v8_self_i != 0 && num_nodes > 1 && num_local_ranks == 1 &&
-                         (env.has_v8_self_delay ? env.v8_self_delay_env : 1) != 0)
+                        (eff_v8_self_i != 0 && eff_tma_2w_i == 0 && num_nodes > 1 &&
+                         ((num_local_ranks == 1 && (env.has_v8_self_delay ? env.v8_self_delay_env : 1) != 0) ||
+                          (num_local_ranks >= 2 && env.has_ib_v8_self_delay && env.ib_v8_self_delay_env != 0)))
                             ? 1
                             : 0;
                     const int eff_self_warp_i =
                         (!use_thr_recv_i && eff_ib_v8_local_i == 0 && eff_v8_self_i == 0 && self_warp != 0)
                             ? 1
                             : 0;
+                    const int in_1d_default =
+                        (tma_opt != 0 && ((num_nodes == 1 && num_local_ranks > 4) || num_nodes > 1)) ? 1 : 0;
+                    const int in_1d_want = (env.in_1d_env >= 0) ? env.in_1d_env : in_1d_default;
+                    const bool in_1d_eligible =
+                        (in_1d_want != 0) &&
+                        (scatter_dim == 0) &&
+                        (plan.in_mode == 0) &&
+                        (plan.box_H == plan.H_chunk) &&
+                        ((reinterpret_cast<uintptr_t>(plan.in_ptr) & 15u) == 0) &&
+                        ((plan.tile_row_bytes & 15u) == 0) &&
+                        (kTma3dChunkBytes == 16384) &&
+                        (eff_tma_2w_i == 0) &&
+                        (rdma_peer_shard == 0) &&
+                        !(num_nodes == 1 && num_local_ranks == 1);
+                    const int in_use_1d_i = in_1d_eligible ? 1 : 0;
+                    size_t send_chunk_bytes_i = kTma3dChunkBytes;
+                    int recv_stages_i = tma3d_stages;
+                    int send_stages_i = tma3d_stages;
+                    int smem_bytes_i = compute_tma3d_smem_asym(
+                        eff_tma_2w_i ? 2 : 1, recv_stages_i, send_chunk_bytes_i, send_stages_i,
+                        eff_self_warp_i, eff_gin_post_warp_i);
+                    if (in_use_1d_i != 0) {
+                        const size_t eff_slot_hint =
+                            (num_nodes > 1 && num_local_ranks == 1 && subslot_bytes > 0)
+                                ? std::min<size_t>(work_slot_bytes, static_cast<size_t>(subslot_bytes))
+                                : work_slot_bytes;
+                        size_t desired_send_chunk = kTma3dChunkBytes;
+                        if (env.send_chunk_kb_req == 16 || env.send_chunk_kb_req == 32 || env.send_chunk_kb_req == 64) {
+                            desired_send_chunk = static_cast<size_t>(env.send_chunk_kb_req) * static_cast<size_t>(1024);
+                        } else if (num_nodes > 1 && num_local_ranks == 1) {
+                            desired_send_chunk = (eff_slot_hint >= 65536) ? 65536 : ((eff_slot_hint >= 32768) ? 32768 : 16384);
+                        } else {
+                            desired_send_chunk = (eff_slot_hint >= 32768) ? 32768 : 16384;
+                        }
+                        if (desired_send_chunk != kTma3dChunkBytes) {
+                            bool picked_asym = false;
+                            const int recv_cands[6] = {7, 6, 5, 4, 3, 2};
+                            const int send_cands_32[3] = {4, 3, 2};
+                            const int send_cands_64[2] = {3, 2};
+                            const int* s_cands = (desired_send_chunk == 65536) ? send_cands_64 : send_cands_32;
+                            const int n_s_cands = (desired_send_chunk == 65536) ? 2 : 3;
+                            for (int ri = 0; ri < 6 && !picked_asym; ++ri) {
+                                const int r_st = (stages_override >= 2 && stages_override <= 7)
+                                    ? stages_override
+                                    : recv_cands[ri];
+                                if (ri > 0 && stages_override >= 2 && stages_override <= 7) break;
+                                for (int si = 0; si < n_s_cands; ++si) {
+                                    const int s_st = s_cands[si];
+                                    const int need = compute_tma3d_smem_asym(
+                                        1, r_st, desired_send_chunk, s_st, eff_self_warp_i, eff_gin_post_warp_i);
+                                    if (need <= device_smem) {
+                                        recv_stages_i = r_st;
+                                        send_stages_i = s_st;
+                                        send_chunk_bytes_i = desired_send_chunk;
+                                        smem_bytes_i = need;
+                                        picked_asym = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const unsigned gin_post_threads_i = (eff_gin_post_warp_i != 0) ? 64u : 0u;
                     const unsigned base_threads_i = use_thr_recv_i
                         ? 320u
@@ -2901,20 +2986,24 @@ void scattergather_kernel_func(
                         (static_cast<uint32_t>(xor_order != 0) << 13) |
                         (static_cast<uint32_t>(interleave_peers != 0) << 14) |
                         (static_cast<uint32_t>(gin_skip_credit != 0) << 15) |
-                        (static_cast<uint32_t>(eff_v8_self_delay_i != 0) << 16);
+                        (static_cast<uint32_t>(eff_v8_self_delay_i != 0) << 16) |
+                        (static_cast<uint32_t>(in_use_1d_i != 0) << 17);
 
                     std::ostringstream tag;
-                    tag << "pace_sg_tma_v10_l" << num_local_ranks
+                    tag << "pace_sg_tma_v11_l" << num_local_ranks
                         << "n" << num_nodes
                         << "d" << scatter_dim
                         << "o" << (plan.out_use_3d ? 1 : 0)
-                        << "s" << tma3d_stages
+                        << "s" << recv_stages_i
                         << "_f" << std::hex << tma_flags << std::dec;
                     if (use_thr_recv_i != 0 || eff_v8_self_i != 0 || eff_ib_v8_local_i != 0) {
                         tag << "_i" << plan.in_mode;
                     }
                     if (kTma3dChunkBytes != 16384) {
                         tag << "_c" << (kTma3dChunkBytes / 1024);
+                    }
+                    if (in_use_1d_i != 0 && (send_chunk_bytes_i != kTma3dChunkBytes || send_stages_i != recv_stages_i)) {
+                        tag << "_sc" << (send_chunk_bytes_i / 1024) << "x" << send_stages_i;
                     }
                     if (signal_batch_i > 0) {
                         tag << "_b" << signal_batch_i;
@@ -2947,8 +3036,11 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_NUM_NODES " << num_nodes << "\n"
                         << "#define PACE_SG_TMA3D_SCATTER_DIM " << scatter_dim << "\n"
                         << "#define PACE_SG_TMA3D_OUT_USE_3D " << (plan.out_use_3d ? 1 : 0) << "\n"
-                        << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
+                        << "#define PACE_SG_TMA3D_STAGES " << recv_stages_i << "\n"
                         << "#define PACE_SG_TMA3D_CHUNK_BYTES " << kTma3dChunkBytes << "\n"
+                        << "#define PACE_SG_TMA3D_IN_USE_1D " << in_use_1d_i << "\n"
+                        << "#define PACE_SG_TMA3D_SEND_CHUNK_BYTES " << send_chunk_bytes_i << "\n"
+                        << "#define PACE_SG_TMA3D_SEND_STAGES " << send_stages_i << "\n"
                         << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_i << "\n"
                         << "#define PACE_SG_TMA3D_PIPE_SIG " << pipe_sig_i << "\n"
                         << "#define PACE_SG_TMA3D_GIN_OPT " << gin_opt << "\n"
@@ -2982,7 +3074,7 @@ void scattergather_kernel_func(
                         kernel,
                         deep_jit::cuda::LaunchOptions{
                             .stream = static_cast<CUstream>(stream),
-                            .num_smem_bytes = smem_bytes,
+                            .num_smem_bytes = smem_bytes_i,
                             .grid_dim = dim3(static_cast<unsigned>(num_sms), 1, 1),
                             .block_dim = dim3(block_threads_i, 1, 1),
                         },

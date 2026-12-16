@@ -1282,6 +1282,12 @@ __device__ __forceinline__ SgGinTxTask sg_gin_tx_pop(SgGinTxQueue* q, uint32_t& 
     return t;
 }
 
+__device__ __forceinline__ uint32_t sg_gin_tx_wait_avail(SgGinTxQueue* q, uint32_t local_tail) {
+    uint32_t head;
+    while ((head = sg_ld_acquire_cta_u32(&q->head)) == local_tail) {}
+    return head;
+}
+
 __device__ __forceinline__ bool sg_gin_tx_try_pop(
     SgGinTxQueue* q, uint32_t& local_tail, SgGinTxTask& out) {
     if (sg_ld_acquire_cta_u32(&q->head) == local_tail) return false;

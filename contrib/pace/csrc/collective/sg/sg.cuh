@@ -126,6 +126,8 @@ struct SgEnvCache {
     int mnnvl_adaptive_unroll = 1;
     int mnnvl_work_unroll = 0;
     int chunk_kb_req = 16;
+    int in_1d_env = -1;
+    int send_chunk_kb_req = 0;
     int tma_2w_env = 0;
     bool has_gin_post_warp = false;
     int gin_post_warp_env = 1;
@@ -133,6 +135,8 @@ struct SgEnvCache {
     int v8_self_env = 0;
     bool has_v8_self_delay = false;
     int v8_self_delay_env = 0;
+    bool has_ib_v8_self_delay = false;
+    int ib_v8_self_delay_env = 0;
     bool has_ib_v8_local = false;
     int ib_v8_local_env = 0;
     int self_warp_env = 0;
@@ -145,7 +149,7 @@ struct SgEnvCache {
     int rdma_shard_slot_kb_raw = 512;
     int rdma_unsplit = 0;
     bool has_ib_unroll = false;
-    int ib_large_unroll = 16;
+    int ib_large_unroll = 8;
     bool has_rdma_unroll = false;
     int rdma_adaptive_unroll = 1;
     int rdma_large_unroll = 32;

@@ -158,19 +158,21 @@ SGComm::SGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
                     eff_rdma_ring = dt_ring;
                 }
             } else if (num_nodes > 1 && comm.topo.nvl_local_ranks >= 2) {
-                // Hierarchical NVLink + IB (e.g. 2x4 IB): allocate ring R=8 and enough slot capacity
-                // for adaptive per-size unroll (u=8 for <=64M, u=16/24 via PACE_SG_IB_LARGE_UNROLL for >64M).
+                // Hierarchical NVLink + IB (e.g. 2x4 IB): default ring R=4 and unroll=8 (128 KiB slot,
+                // 134 MiB total comm buffer -> L2-hot), with env overrides for ring & unroll.
                 const int ib_ring = parse_env_int("PACE_SG_IB_RING", -1);
                 if (ib_ring > 0) {
+                    eff_nvl_ring = ib_ring;
                     eff_rdma_ring = ib_ring;
                 } else if (ib_ring < 0 && tma_opt != 0 && eff_rdma_ring == 4 && comm.topo.num_ranks <= 32) {
-                    eff_rdma_ring = 8;
+                    eff_nvl_ring = 4;
+                    eff_rdma_ring = 4;
                 }
                 const int ib_u = parse_env_int("PACE_SG_IB_UNROLL", -1);
                 if (ib_u > 0) {
                     eff_unroll = ib_u;
                 } else if (ib_u < 0 && tma_opt != 0 && comm.topo.num_ranks <= 32) {
-                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 12);
+                    const int ib_large_u = parse_env_int("PACE_SG_IB_LARGE_UNROLL", 8);
                     const int target_alloc_u = (ib_large_u > 0) ? std::max<int>(8, ib_large_u) : 8;
                     if (eff_unroll == 16 || eff_unroll == 32) {
                         eff_unroll = target_alloc_u;

@@ -1786,17 +1786,27 @@ void scattergather_kernel_func(
         return 1;
     };
 
+    auto parse_direct_thread_env = [&]() -> int {
+        const char* v = std::getenv("PACE_SG_DIRECT_THREAD");
+        if (v == nullptr || v[0] == '\0') {
+            return -1;
+        }
+        if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0 || std::strcmp(v, "-1") == 0) {
+            return -1;
+        }
+        return (std::atoi(v) != 0) ? 1 : 0;
+    };
+
     const int tma_opt = parse_env_int("PACE_SG_TMA_OPT", 1);
     const size_t slot_bytes_common = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
+    const size_t total_bytes_call = total_f4_host * sizeof(float4);
     const int rdma_peer_shard_req_common = (parse_env_int("PACE_SG_RDMA_PEER_SHARD", 0) != 0) ? 1 : 0;
     const int rdma_peer_shard_common =
         (num_nodes > 1 && num_local_ranks == 1 && rdma_peer_shard_req_common != 0 &&
          num_sms >= num_nodes && (num_sms % num_nodes) == 0)
             ? 1
             : 0;
-    const int direct_thr_env = has_env("PACE_SG_DIRECT_THREAD")
-        ? ((parse_env_int("PACE_SG_DIRECT_THREAD", 0) != 0) ? 1 : 0)
-        : 0;
+    const int direct_thr_env = parse_direct_thread_env();
     const int hybrid_nvl_env = has_env("PACE_SG_HYBRID_NVL")
         ? ((parse_env_int("PACE_SG_HYBRID_NVL", 0) != 0) ? 1 : 0)
         : 0;
@@ -1808,8 +1818,9 @@ void scattergather_kernel_func(
         : 0;
 
     // ------------------------------------------------------------------------
-    // Path 0A: Blackwell 512T/576T v8.u32 Direct-Thread SG Kernel
-    //          (Opt-in only: default PACE_SG_DIRECT_THREAD=0 -> Pure 3D-TMA)
+    // Path 0A: Blackwell 256T/512T/640T v8.u32 Direct-Thread SG Kernel
+    //          (Auto-dispatched on MNNVL nvl16 for > 128 MiB when TMA_OPT=1,
+    //           or explicit PACE_SG_DIRECT_THREAD=1/0/auto)
     // ------------------------------------------------------------------------
     bool want_direct_thread = false;
     if (backend == pace::jit::KernelBackend::TMA &&
@@ -1820,7 +1831,10 @@ void scattergather_kernel_func(
         (in_D_bytes % 32) == 0 &&
         in_D_bytes <= slot_bytes_common) {
         if (num_nodes == 1) {
-            want_direct_thread = (direct_thr_env == 1 && thr_recv_env == 0);
+            const bool dt_auto_hit =
+                (direct_thr_env < 0 && tma_opt != 0 && num_local_ranks > 4 &&
+                 total_bytes_call > (128ULL << 20));
+            want_direct_thread = ((direct_thr_env == 1 || dt_auto_hit) && thr_recv_env == 0);
         } else {
             want_direct_thread = ((direct_thr_env == 1 || rdma_thr_stage_env == 1) && rdma_peer_shard_common == 0);
         }
@@ -1875,7 +1889,17 @@ void scattergather_kernel_func(
         }
 
         if (all_dt_ok) {
-            const unsigned dt_threads = (num_nodes > 1 && num_local_ranks >= 2) ? 576u : 512u;
+            const int dt_threads_raw = parse_env_int("PACE_SG_DT_THREADS", 512);
+            const int dt_worker_threads =
+                (dt_threads_raw == 256 || dt_threads_raw == 640) ? dt_threads_raw : 512;
+            const unsigned dt_threads = (num_nodes > 1 && num_local_ranks >= 2)
+                ? static_cast<unsigned>(dt_worker_threads + 64)
+                : static_cast<unsigned>(dt_worker_threads);
+            const int dt_slot_kb = parse_env_int("PACE_SG_DT_SLOT_KB", 0);
+            const int dt_ring_req = parse_env_int("PACE_SG_DT_RING", 0);
+            const int alloc_ring = std::max<int>(nvl_ring, rdma_ring);
+            const int dt_credit_ring =
+                (num_nodes == 1 && dt_ring_req > 0 && dt_ring_req < alloc_ring) ? dt_ring_req : 0;
             int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
             const int signal_batch_override = std::max<int>(0, parse_env_int("PACE_SG_SIGNAL_BATCH", 0));
             const int ooo_recv = (parse_env_int("PACE_SG_OOO_RECV", 1) != 0) ? 1 : 0;
@@ -1909,15 +1933,17 @@ void scattergather_kernel_func(
                 size_t lead_slot_bytes = 0;
 
                 if (num_nodes == 1 && num_local_ranks >= 2) {
-                    size_t work_unroll = rdma_unroll;
-                    if (mnnvl_work_unroll > 0) {
-                        work_unroll = std::min<size_t>(rdma_unroll, static_cast<size_t>(mnnvl_work_unroll));
+                    if (dt_slot_kb > 0) {
+                        raw_work_slot_bytes = static_cast<size_t>(dt_slot_kb) * static_cast<size_t>(1024);
+                    } else if (mnnvl_work_unroll > 0) {
+                        const size_t work_unroll = std::min<size_t>(rdma_unroll, static_cast<size_t>(mnnvl_work_unroll));
+                        raw_work_slot_bytes = work_unroll * GIN_CTA_THREADS * sizeof(float4);
                     } else if (num_local_ranks > 4 && !mnnvl_unroll_explicit && mnnvl_adaptive_unroll != 0) {
-                        work_unroll = (total_bytes_i <= (96ULL << 20))
-                            ? std::min<size_t>(rdma_unroll, static_cast<size_t>(16))
-                            : std::min<size_t>(rdma_unroll, static_cast<size_t>(32));
+                        // L2-hot pipelined P2P ring on MNNVL (e.g. 4x4 NVL16): 128 KiB slot -> 60 MiB wave << 126 MiB L2
+                        raw_work_slot_bytes = static_cast<size_t>(131072);
+                    } else {
+                        raw_work_slot_bytes = rdma_unroll * GIN_CTA_THREADS * sizeof(float4);
                     }
-                    raw_work_slot_bytes = work_unroll * GIN_CTA_THREADS * sizeof(float4);
                 } else if (num_nodes > 1) {
                     if (rdma_put_kb > 0) {
                         raw_work_slot_bytes = static_cast<size_t>(rdma_put_kb) * static_cast<size_t>(1024);
@@ -1941,10 +1967,12 @@ void scattergather_kernel_func(
                 } else if (tma_opt != 0) {
                     const size_t per_sm_peer_bytes = std::min<size_t>(
                         work_slot_bytes, ceil_div(chunk_bytes_i, static_cast<size_t>(num_sms)));
-                    if (num_nodes == 1 && num_local_ranks <= 4) {
-                        l2_stage_keep = (total_bytes_i <= (64ULL << 20)) ? 1 : 0;
-                    } else if (num_nodes == 1) {
-                        l2_stage_keep = (total_bytes_i <= (96ULL << 20)) ? 1 : 0;
+                    if (num_nodes == 1) {
+                        const size_t active_wave_bytes =
+                            static_cast<size_t>(num_sms) *
+                            static_cast<size_t>(std::max<int>(1, num_local_ranks - 1)) *
+                            per_sm_peer_bytes;
+                        l2_stage_keep = (active_wave_bytes <= (124ULL << 20)) ? 1 : 0;
                     } else if (num_local_ranks == 1) {
                         l2_stage_keep = 1;
                     } else {
@@ -1955,11 +1983,15 @@ void scattergather_kernel_func(
                 }
 
                 std::ostringstream tag;
-                tag << "pace_sg_tma_v8_dt_nlr" << num_local_ranks
+                tag << "pace_sg_dt_v3_nlr" << num_local_ranks
                     << "_nn" << num_nodes
                     << "_sd" << scatter_dim
                     << "_im" << dp.in_mode
+                    << "_th" << dt_worker_threads
                     << "_ooo" << ooo_recv;
+                if (dt_credit_ring > 0) {
+                    tag << "_cr" << dt_credit_ring;
+                }
                 if (signal_batch_override > 0) {
                     tag << "_sb" << signal_batch_override;
                 }
@@ -1987,6 +2019,8 @@ void scattergather_kernel_func(
                     << "#define PACE_SG_DT_NUM_NODES " << num_nodes << "\n"
                     << "#define PACE_SG_DT_SCATTER_DIM " << scatter_dim << "\n"
                     << "#define PACE_SG_DT_IN_MODE " << dp.in_mode << "\n"
+                    << "#define PACE_SG_DT_THREADS " << dt_worker_threads << "\n"
+                    << "#define PACE_SG_DT_CREDIT_RING " << dt_credit_ring << "\n"
                     << "#define PACE_SG_DT_OOO_RECV " << ooo_recv << "\n"
                     << "#define PACE_SG_DT_SIGNAL_BATCH " << signal_batch_override << "\n"
                     << "#define PACE_SG_DT_GIN_OPT " << gin_opt << "\n"
@@ -2051,12 +2085,12 @@ void scattergather_kernel_func(
              (num_nodes == 1 && num_local_ranks >= 3) ||
              (num_nodes >= 3 && num_local_ranks == 1));
         const int default_tma_2w =
-            (tma_opt != 0 && tma_2w_topo_ok && !(num_nodes == 1 && num_local_ranks <= 4)) ? 1 : 0;
+            (tma_opt != 0 && tma_2w_topo_ok && num_nodes > 1) ? 1 : 0;
         const int tma_2w_req =
             (parse_env_int("PACE_SG_TMA_2W", default_tma_2w) != 0 && tma_2w_topo_ok) ? 1 : 0;
         const int default_self_warp =
-            (tma_opt != 0 && !want_thread_recv && !(num_nodes == 1 && num_local_ranks == 1) &&
-             rdma_peer_shard == 0 && ((num_nodes == 1 && num_local_ranks >= 2) || tma_2w_req != 0))
+            (tma_opt != 0 && !want_thread_recv && num_nodes > 1 &&
+             rdma_peer_shard == 0 && tma_2w_req != 0)
                 ? 1
                 : 0;
         const int self_warp_req = (parse_env_int("PACE_SG_SELF_WARP", default_self_warp) != 0) ? 1 : 0;
@@ -2285,10 +2319,12 @@ void scattergather_kernel_func(
             if (all_tma3d_ok) {
                 int* gmem_barrier = reinterpret_cast<int*>(signal_buffer);
                 const int signal_batch_override = std::max<int>(0, parse_env_int("PACE_SG_SIGNAL_BATCH", 0));
-                const int pipe_sig = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
+                const bool pipe_sig_explicit = has_env("PACE_SG_TMA_PIPE_SIG");
+                const int pipe_sig_env = (parse_env_int("PACE_SG_TMA_PIPE_SIG", tma_opt ? 1 : 0) != 0) ? 1 : 0;
                 const int gin_opt_raw = parse_env_int("PACE_SG_GIN_OPT", tma_opt ? 2 : 0);
                 const int gin_opt = (gin_opt_raw == 1 || gin_opt_raw == 2) ? gin_opt_raw : 0;
-                const int defer_self_raw = parse_env_int("PACE_SG_DEFER_SELF", tma_opt ? 1 : 0);
+                const int default_defer_self = (tma_opt != 0 && num_nodes > 1) ? 1 : 0;
+                const int defer_self_raw = parse_env_int("PACE_SG_DEFER_SELF", default_defer_self);
                 const int defer_self = (defer_self_raw == 2) ? 2 : ((defer_self_raw != 0) ? 1 : 0);
                 const int ooo_recv = (parse_env_int("PACE_SG_OOO_RECV", 1) != 0) ? 1 : 0;
                 const int rdma_pipe_stage =
@@ -2382,16 +2418,10 @@ void scattergather_kernel_func(
                     int l2_stage_keep = 0;
                     if (l2_req >= 0) {
                         l2_stage_keep = l2_req;
-                    } else if (tma_opt != 0) {
+                    } else if (tma_opt != 0 && num_nodes > 1) {
                         const size_t per_sm_peer_bytes = std::min<size_t>(
                             work_slot_bytes, ceil_div(chunk_bytes_i, static_cast<size_t>(num_sms)));
-                        if (num_nodes == 1 && num_local_ranks <= 4) {
-                            // 1x4 NVLink: keep evict_first=true (L2_HOT=0) for > 64 MiB so 256M stays 707+ GB/s.
-                            l2_stage_keep = (total_bytes_i <= (64ULL << 20)) ? 1 : 0;
-                        } else if (num_nodes == 1) {
-                            // MNNVL (e.g. 4x4 NVL16): L2_HOT=1 for <= 96 MiB (fits 126 MiB L2), 0 for > 96 MiB.
-                            l2_stage_keep = (total_bytes_i <= (96ULL << 20)) ? 1 : 0;
-                        } else if (num_local_ranks == 1) {
+                        if (num_local_ranks == 1) {
                             l2_stage_keep = 1;
                         } else {
                             const size_t active_ib_bytes =
@@ -2399,6 +2429,11 @@ void scattergather_kernel_func(
                             l2_stage_keep = (active_ib_bytes <= (112ULL << 20)) ? 1 : 0;
                         }
                     }
+
+                    const int pipe_sig_i = pipe_sig_explicit
+                        ? pipe_sig_env
+                        : ((num_nodes == 1) ? ((tma_opt != 0 && total_bytes_i > (64ULL << 20)) ? 1 : 0)
+                                            : ((tma_opt != 0) ? 1 : 0));
 
                     const int use_thr_recv_i = plan.thr_recv_ok ? 1 : 0;
                     const int eff_tma_2w_i = use_thr_recv_i ? 0 : tma_2w;
@@ -2420,7 +2455,7 @@ void scattergather_kernel_func(
                     const int rdma_lead_bytes_i = rdma_lead_kb_i * 1024;
 
                     std::ostringstream tag;
-                    tag << "pace_sg_tma_v8_nlr" << num_local_ranks
+                    tag << "pace_sg_tma_v9_nlr" << num_local_ranks
                         << "_nn" << num_nodes
                         << "_sd" << scatter_dim
                         << "_o3d" << (plan.out_use_3d ? 1 : 0)
@@ -2438,8 +2473,8 @@ void scattergather_kernel_func(
                     if (signal_batch_override > 0) {
                         tag << "_sb" << signal_batch_override;
                     }
-                    if (pipe_sig != 0) {
-                        tag << "_ps" << pipe_sig;
+                    if (pipe_sig_i != 0) {
+                        tag << "_ps" << pipe_sig_i;
                     }
                     if (gin_opt != 0) {
                         tag << "_go" << gin_opt;
@@ -2482,7 +2517,7 @@ void scattergather_kernel_func(
                         << "#define PACE_SG_TMA3D_STAGES " << tma3d_stages << "\n"
                         << "#define PACE_SG_TMA3D_CHUNK_BYTES " << kTma3dChunkBytes << "\n"
                         << "#define PACE_SG_TMA3D_SIGNAL_BATCH " << signal_batch_override << "\n"
-                        << "#define PACE_SG_TMA3D_PIPE_SIG " << pipe_sig << "\n"
+                        << "#define PACE_SG_TMA3D_PIPE_SIG " << pipe_sig_i << "\n"
                         << "#define PACE_SG_TMA3D_GIN_OPT " << gin_opt << "\n"
                         << "#define PACE_SG_TMA3D_GIN_SPLIT_CTX " << gin_split_ctx << "\n"
                         << "#define PACE_SG_TMA3D_DEFER_SELF " << defer_self << "\n"

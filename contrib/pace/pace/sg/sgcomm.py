@@ -214,5 +214,11 @@ class SGComm(BaseComm):
         slot_bytes = align * 1024 * self.config.slot_unroll
         return (total_size + slot_bytes - 1) // slot_bytes
 
+    def destroy(self):
+        if self.runtime is not None:
+            self.runtime.scatter_gather([], -1, -1, None, False, None)
+            self.runtime.destroy()
+            self.runtime = None
+
     def is_ring_mode(self):
         return self.runtime.is_ring_mode()

@@ -52,6 +52,9 @@
 #ifndef PACE_SG_DT_POST_WARP
 #define PACE_SG_DT_POST_WARP 1
 #endif
+#ifndef PACE_SG_DT_NO_EXIT_ACK
+#define PACE_SG_DT_NO_EXIT_ACK 1
+#endif
 
 namespace pace_sg_dt {
 
@@ -70,6 +73,7 @@ constexpr int kGinOpt = PACE_SG_DT_GIN_OPT;
 constexpr bool kGinSplitCtx = (PACE_SG_DT_GIN_SPLIT_CTX != 0);
 constexpr int kRdmaAckCoalesce = (PACE_SG_DT_RDMA_ACK_COALESCE < 1) ? 1 : PACE_SG_DT_RDMA_ACK_COALESCE;
 constexpr bool kRdmaFastFlush = (PACE_SG_DT_RDMA_FAST_FLUSH != 0);
+constexpr bool kNoExitAck = (PACE_SG_DT_NO_EXIT_ACK != 0);
 constexpr bool kL2StageKeep = (PACE_SG_DT_L2_STAGE_KEEP != 0);
 constexpr bool kXorOrder = (PACE_SG_DT_XOR_ORDER != 0);
 constexpr bool kUseXorNlr = kXorOrder && (kNlr > 1) && ((kNlr & (kNlr - 1)) == 0);
@@ -512,6 +516,17 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
             if constexpr (kPostWarp) {
                 WG_BAR_SYNC(3, kWgThreads + 32);
             }
+            if constexpr (!kNoExitAck) {
+                if (seg_batch > 0 && warp_id == 0) {
+                    const uint64_t end_slot = gstart_id + static_cast<uint64_t>(seg_batch);
+                    for (int p = static_cast<int>(lane_id); p < kNlr - 1; p += 32) {
+                        const int dst_peer = pick_nvl_dst(p);
+                        wait_sig_geq(c1_picked_ld_ptr(0, dst_peer), end_slot,
+                                     rank, sm_id, dst_peer, "nvl_picked_exit");
+                    }
+                    __syncwarp();
+                }
+            }
         } else if (kPostWarp && threadIdx.x < kRecvBaseTid) {
             if constexpr (kPostWarp) {
                 for (int slot_idx = 0; slot_idx < seg_batch; ++slot_idx) {
@@ -776,11 +791,25 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
             if (send_tid == 0) {
                 if constexpr (kPostWarp) {
                     pace_sg::sg_gin_tx_push(&s_dt_tx_q, tx_q_head, 0ULL, -1, 0u);
-                } else if constexpr (!kRdmaFastFlush) {
-                    if (seg_batch > 0) {
-                        gin_lock_opt(&s_gin_lock);
-                        gin_tx.flush(ncclCoopThread{});
-                        gin_unlock_opt(&s_gin_lock);
+                } else {
+                    if constexpr (!kRdmaFastFlush || !kNoExitAck) {
+                        if (seg_batch > 0) {
+                            gin_lock_opt(&s_gin_lock);
+                            gin_tx.flush(ncclCoopThread{});
+                            gin_unlock_opt(&s_gin_lock);
+                        }
+                    }
+                    if constexpr (!kNoExitAck) {
+                        if (seg_batch > 0) {
+                            const uint64_t end_slot = gstart_id + static_cast<uint64_t>(seg_batch);
+                            for (int n = 0; n < kNumNodes - 1; ++n) {
+                                const int dst_node = pick_rdma_dst(n);
+                                LOOP_READ_GIN_SIGNAL_64GE(
+                                    end_slot,
+                                    gin_rx.readSignal(rdma_picked_sig_r_index(dst_node)),
+                                    dst_node, sm_id);
+                            }
+                        }
                     }
                 }
             }
@@ -796,7 +825,7 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                         if (!tx_done && pace_sg::sg_gin_tx_try_pop(&s_dt_tx_q, tx_q_tail, tx_task)) {
                             if (tx_task.dst_node < 0) {
                                 tx_done = true;
-                                if constexpr (!kRdmaFastFlush) {
+                                if constexpr (!kRdmaFastFlush || !kNoExitAck) {
                                     if (seg_batch > 0) {
                                         gin_tx.flush(ncclCoopThread{});
                                     }
@@ -830,6 +859,18 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                                     gin_rx.signal(world, rx_task.src_node,
                                                   ncclGin_SignalAdd{rdma_picked_sig_w_index(), static_cast<uint64_t>(rx_task.cnt)});
                                 }
+                            }
+                        }
+                    }
+                    if constexpr (!kNoExitAck) {
+                        if (seg_batch > 0) {
+                            const uint64_t end_slot = gstart_id + static_cast<uint64_t>(seg_batch);
+                            for (int n = 0; n < kNumNodes - 1; ++n) {
+                                const int dst_node = pick_rdma_dst(n);
+                                LOOP_READ_GIN_SIGNAL_64GE(
+                                    end_slot,
+                                    gin_rx.readSignal(rdma_picked_sig_r_index(dst_node)),
+                                    dst_node, sm_id);
                             }
                         }
                     }
@@ -1072,6 +1113,19 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                     __syncwarp();
                 }
             }
+            if constexpr (!kNoExitAck) {
+                if (seg_batch > 0 && warp_id == 0) {
+                    const uint64_t end_slot = gstart_id + static_cast<uint64_t>(seg_batch);
+                    for (int n = 0; n < kNumNodes; ++n) {
+                        for (int dl = static_cast<int>(lane_id); dl < kNlr; dl += 32) {
+                            if (n == node_id && dl == local_rank) continue;
+                            wait_sig_geq(c1_picked_ld_ptr(n, dl), end_slot,
+                                         rank, sm_id, n * kNlr + dl, "hier_picked_exit");
+                        }
+                        __syncwarp();
+                    }
+                }
+            }
         } else if (threadIdx.x < kWorkerThreads) {
             const int recv_tid = static_cast<int>(threadIdx.x) - kWgThreads;
             size_t self_u_done = 0;
@@ -1247,7 +1301,7 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
                 }
             }
             if (lane_id == 0 && seg_batch > 0) {
-                if constexpr (!kRdmaFastFlush) {
+                if constexpr (!kRdmaFastFlush || !kNoExitAck) {
                     gin_lock_opt(&s_gin_lock);
                     gin_tx.flush(ncclCoopThread{});
                     gin_unlock_opt(&s_gin_lock);
@@ -1257,40 +1311,54 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
             // Warp 17: GIN RDMA ACK Coordinator (broadcasts remote rdma_picked to local c2_ack)
             uint64_t last_ack[kNumNodes];
             for (int i = 0; i < kNumNodes; ++i) {
-                last_ack[i] = gstart_id;
+                last_ack[i] = 0ULL;
+            }
+            for (int n = 0; n < kNumNodes - 1; ++n) {
+                const int dst_node = pick_rdma_dst(n);
+                uint64_t cur = 0ULL;
+                if (lane_id == 0) {
+                    cur = ld_acquire_sys_global(c1_picked_ld_ptr(dst_node, local_rank));
+                }
+                last_ack[dst_node] = __shfl_sync(0xffffffffu, cur, 0);
             }
             const uint64_t target_end = gstart_id + static_cast<uint64_t>(seg_batch);
-            int acks_done = 0;
-            const int acks_total = (kNumNodes - 1) * seg_batch;
+            const uint64_t min_target = kNoExitAck
+                ? ((target_end > static_cast<uint64_t>(R)) ? (target_end - static_cast<uint64_t>(R)) : 0ULL)
+                : target_end;
             auto bt = clock64();
-            while (acks_done < acks_total) {
+            while (seg_batch > 0) {
+                bool all_reached = true;
                 bool progressed = false;
                 for (int n = 0; n < kNumNodes - 1; ++n) {
                     const int dst_node = pick_rdma_dst(n);
-                    if (last_ack[dst_node] >= target_end) continue;
-                    uint64_t sig_val = 0;
-                    if (lane_id == 0) {
-                        sig_val = gin_rx.readSignal(rdma_picked_sig_r_index(dst_node));
+                    uint64_t sig_val = last_ack[dst_node];
+                    if (sig_val < target_end) {
+                        if (lane_id == 0) {
+                            sig_val = gin_rx.readSignal(rdma_picked_sig_r_index(dst_node));
+                        }
+                        sig_val = __shfl_sync(0xffffffffu, sig_val, 0);
+                        if (sig_val > target_end) sig_val = target_end;
                     }
-                    sig_val = __shfl_sync(0xffffffffu, sig_val, 0);
                     if (sig_val > last_ack[dst_node]) {
-                        const uint64_t clamped = (sig_val < target_end) ? sig_val : target_end;
-                        const uint64_t delta = clamped - last_ack[dst_node];
-                        last_ack[dst_node] = clamped;
+                        last_ack[dst_node] = sig_val;
                         for (int sl = static_cast<int>(lane_id); sl < kNlr; sl += 32) {
-                            st_release_sys_global(c2_ack_st_ptr(dst_node, sl), clamped);
+                            st_release_sys_global(c2_ack_st_ptr(dst_node, sl), sig_val);
                         }
                         __syncwarp();
-                        acks_done += static_cast<int>(delta);
                         progressed = true;
                     }
+                    if (last_ack[dst_node] < min_target) {
+                        all_reached = false;
+                    }
                 }
+                if (all_reached) break;
                 if (progressed) {
                     bt = clock64();
                 } else if (clock64() - bt > NUM_TIMEOUT_CYCLES) {
                     if (lane_id == 0) {
-                        printf("[rank %d sm %u] sg_dt hier ack_cord stuck done=%d total=%d\n",
-                               rank, sm_id, acks_done, acks_total);
+                        printf("[rank %d sm %u] sg_dt hier ack_cord stuck min_target=%lu target_end=%lu\n",
+                               rank, sm_id, static_cast<unsigned long>(min_target),
+                               static_cast<unsigned long>(target_end));
                         __trap();
                     }
                 }

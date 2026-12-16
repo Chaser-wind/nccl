@@ -14,7 +14,32 @@ namespace pace {
 
 class ZeroSmHostCord;
 
+enum class SgKernelMode : int {
+    kNone = 0,
+    kDirectThread = 1,
+    kTma3d = 2,
+    kTma1d = 3,
+    kThreadP2p = 4,
+    kThreadMultiNode = 5,
+};
+
+struct SgNoExitAckState {
+    bool dirty = false;
+    SgKernelMode last_mode = SgKernelMode::kNone;
+};
+
 void clear_sg_zero_sm_graph_cache();
+
+void scattergather_drain_ack_func(
+    void* gin_buffer,
+    void* signal_buffer,
+    int rank,
+    int num_local_ranks,
+    int num_ranks,
+    ncclDevComm dev_comm,
+    int num_sms,
+    cudaStream_t stream,
+    int gin_split_ctx_override = -1);
 
 void scattergatherfunc(
     std::vector<TensorLayout> layouts,
@@ -67,7 +92,8 @@ void scattergather_kernel_func(
     int scatter_dim,
     int kernel_backend = 0,
     uint64_t in_D_bytes = 0,
-    int gin_split_ctx_override = -1);
+    int gin_split_ctx_override = -1,
+    SgNoExitAckState* no_exit_ack_state = nullptr);
 
 }  // namespace pace
 

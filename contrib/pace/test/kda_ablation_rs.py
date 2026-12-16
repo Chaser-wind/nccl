@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track B (Reduce-Scatter) Wave 5 KDA A/B Ablation & Correctness Suite.
+"""Track B (Reduce-Scatter) Wave 6 KDA A/B Ablation & Correctness Suite.
 
 Usage:
     torchrun ... contrib/pace/test/kda_ablation_rs.py <topo>
@@ -28,6 +28,10 @@ MANAGED_ENV_VARS = (
     "PACE_RS_DIRECT_NVL16",
     "PACE_RS_TMA_OPT",
     "PACE_RS_MM_OPT",
+    "PACE_RS_MM_PER_SM_MB",
+    "PACE_RS_MM_TMA_PRODS",
+    "PACE_RS_MM_CONS_THREADS",
+    "PACE_RS_MM_MIN_POLL",
     "PACE_RS_MM_SUB_KB",
     "PACE_RS_MM_RING",
     "PACE_RS_MM_L2_HOT",
@@ -38,18 +42,23 @@ MANAGED_ENV_VARS = (
     "PACE_RS_IB_RING_THRESH_MB",
     "PACE_RS_NVL16_RING_THRESH_MB",
     "PACE_RS_NVL4_MM_THRESH_MB",
+    "PACE_RS_NLR4_MM_AUTO",
     "PACE_RS_PEER_PULL",
     "PACE_RS_PEER_PULL_SUB_KB",
     "PACE_RS_NLR4_THREAD_RING",
+    "PACE_RS_RING_THREAD",
     "PACE_RS_NLR4_BIDIR",
     "PACE_RS_NLR4_SUB_KB",
     "PACE_RS_RDMA_OPT",
     "PACE_RS_RDMA_DIRECT_MAX_MB",
     "PACE_RS_RDMA_SUB_KB",
+    "PACE_RS_RDMA_LEAD_KB",
     "PACE_RS_RDMA_OOO",
     "PACE_RS_RDMA_DIRECT_OOO",
     "PACE_RS_RDMA_DIRECT_THR",
     "PACE_RS_RDMA_DIRECT_THREADS",
+    "PACE_RS_RDMA_DIRECT_PIPE",
+    "PACE_RS_RDMA_DIRECT_SUB_KB",
     "PACE_RS_RDMA_RING_THR",
     "PACE_RS_RDMA_RING_LEAD64",
     "PACE_RS_RDMA_COMP_WARPS",
@@ -79,147 +88,192 @@ def pace_env(overrides: Dict[str, str]):
                 os.environ[k] = v
 
 
-def needs_multimem_comm(topo: str, env_cfg: Dict[str, str]) -> bool:
+def get_comm_key(topo: str, env_cfg: Dict[str, str]) -> Tuple[str, str, str, str]:
+    mm_env = str(env_cfg.get("PACE_RS_MULTIMEM", "auto")).lower()
+    nlr4_auto = str(env_cfg.get("PACE_RS_NLR4_MM_AUTO", "auto")).lower()
+    mm_per_sm_mb = str(env_cfg.get("PACE_RS_MM_PER_SM_MB", "auto")).lower()
+    split_ctx = str(env_cfg.get("PACE_RS_GIN_SPLIT_CTX", "auto")).lower()
     if topo != "nvl4":
-        return False
-    val = str(env_cfg.get("PACE_RS_MULTIMEM", "")).lower()
-    return val in ("1", "true", "on")
+        nlr4_auto = "auto"
+    return (mm_env, nlr4_auto, mm_per_sm_mb, split_ctx)
 
 
 def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
     if topo == "nvl4":
         return 32, [
             (
-                "W4_ring_tma_ref",
+                "W3_ring_ref",
                 {
                     "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_NLR4_MM_AUTO": "0",
                     "PACE_RS_NLR4_THREAD_RING": "0",
+                    "PACE_RS_RING_THREAD": "0",
                     "PACE_RS_PEER_PULL": "0",
                     "PACE_RS_TMA_OPT": "1",
                     "PACE_RS_RING_WIN": "0",
                 },
             ),
             (
-                "W5_auto",
+                "W6_auto",
                 {},
             ),
             (
-                "W5_thr_ring_unidir_64k",
+                "W6_nvls_256m_r8_2p_448c_minpoll",
                 {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "1",
-                    "PACE_RS_NLR4_BIDIR": "0",
-                    "PACE_RS_NLR4_SUB_KB": "64",
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "8",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_thr_ring_unidir_128k",
+                "W6_nvls_256m_r8_4p_512c_minpoll",
                 {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "1",
-                    "PACE_RS_NLR4_BIDIR": "0",
-                    "PACE_RS_NLR4_SUB_KB": "128",
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "8",
+                    "PACE_RS_MM_TMA_PRODS": "4",
+                    "PACE_RS_MM_CONS_THREADS": "512",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_thr_ring_bidir_64k",
+                "W6_nvls_256m_r4_2p_448c_minpoll",
                 {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "1",
-                    "PACE_RS_NLR4_BIDIR": "1",
-                    "PACE_RS_NLR4_SUB_KB": "64",
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_thr_ring_bidir_128k",
+                "W6_nvls_128m_r4_2p_448c_minpoll",
                 {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "1",
-                    "PACE_RS_NLR4_BIDIR": "1",
-                    "PACE_RS_NLR4_SUB_KB": "128",
+                    "PACE_RS_MM_PER_SM_MB": "4",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_thr_ring_bidir_256k",
+                "W6_nvls_256m_r8_1p_480c_minpoll",
                 {
-                    "PACE_RS_MULTIMEM": "0",
-                    "PACE_RS_NLR4_THREAD_RING": "1",
-                    "PACE_RS_NLR4_BIDIR": "1",
-                    "PACE_RS_NLR4_SUB_KB": "256",
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "8",
+                    "PACE_RS_MM_TMA_PRODS": "1",
+                    "PACE_RS_MM_CONS_THREADS": "480",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
         ]
     if topo == "nvl16":
         return 32, [
             (
-                "W3-2D_32p_tma_ref",
+                "W3-2D_ref_128m",
                 {
+                    "PACE_RS_MM_PER_SM_MB": "4",
                     "PACE_RS_MULTIMEM": "1",
                     "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_TMA_PRODS": "1",
+                    "PACE_RS_MM_CONS_THREADS": "480",
+                    "PACE_RS_MM_MIN_POLL": "0",
                     "PACE_RS_MM_PER_SHARD": "0",
+                    "PACE_RS_MM_RING": "2",
                     "PACE_RS_MM_SUB_KB": "112",
                 },
             ),
             (
-                "W5_auto",
+                "W6_auto",
                 {},
             ),
             (
-                "W5_mm5_256p384c_112k",
+                "W6_256m_r4_128k_2p_448c_minpoll",
                 {
+                    "PACE_RS_MM_PER_SM_MB": "8",
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "5",
-                    "PACE_RS_MM_SUB_KB": "112",
-                },
-            ),
-            (
-                "W5_mm5_256p384c_128k",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "5",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
                     "PACE_RS_MM_SUB_KB": "128",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_mm5_256p384c_96k",
+                "W6_256m_r4_128k_4p_512c_minpoll",
                 {
+                    "PACE_RS_MM_PER_SM_MB": "8",
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "5",
-                    "PACE_RS_MM_SUB_KB": "96",
-                },
-            ),
-            (
-                "W5_mm5_256p384c_r3_80k",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "5",
-                    "PACE_RS_MM_RING": "3",
-                    "PACE_RS_MM_SUB_KB": "80",
-                },
-            ),
-            (
-                "W5_mm5_256p384c_cs",
-                {
-                    "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "5",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
                     "PACE_RS_MM_SUB_KB": "128",
-                    "PACE_RS_MM_L2_HOT": "0",
+                    "PACE_RS_MM_TMA_PRODS": "4",
+                    "PACE_RS_MM_CONS_THREADS": "512",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_mm6_256p512c_112k",
+                "W6_256m_r8_64k_2p_448c_minpoll",
                 {
+                    "PACE_RS_MM_PER_SM_MB": "8",
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "6",
-                    "PACE_RS_MM_SUB_KB": "112",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "8",
+                    "PACE_RS_MM_SUB_KB": "64",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
             (
-                "W5_mm7_384p384c_112k",
+                "W6_256m_r4_112k_2p_512c_minpoll",
                 {
+                    "PACE_RS_MM_PER_SM_MB": "8",
                     "PACE_RS_MULTIMEM": "1",
-                    "PACE_RS_MM_OPT": "7",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
                     "PACE_RS_MM_SUB_KB": "112",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "512",
+                    "PACE_RS_MM_MIN_POLL": "1",
+                },
+            ),
+            (
+                "W6_256m_r4_128k_2p_448c_redadd",
+                {
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
+                    "PACE_RS_MM_SUB_KB": "128",
+                    "PACE_RS_MM_TMA_PRODS": "2",
+                    "PACE_RS_MM_CONS_THREADS": "448",
+                    "PACE_RS_MM_MIN_POLL": "0",
+                },
+            ),
+            (
+                "W6_256m_r4_128k_1p_480c_minpoll",
+                {
+                    "PACE_RS_MM_PER_SM_MB": "8",
+                    "PACE_RS_MULTIMEM": "1",
+                    "PACE_RS_MM_OPT": "4",
+                    "PACE_RS_MM_RING": "4",
+                    "PACE_RS_MM_SUB_KB": "128",
+                    "PACE_RS_MM_TMA_PRODS": "1",
+                    "PACE_RS_MM_CONS_THREADS": "480",
+                    "PACE_RS_MM_MIN_POLL": "1",
                 },
             ),
         ]
@@ -230,93 +284,86 @@ def get_topo_config(topo: str) -> Tuple[int, List[Tuple[str, Dict[str, str]]]]:
                 {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "0", "PACE_RS_GIN_OPT": "0"},
             ),
             (
-                "W5_auto (W3-3E Locked + split_ctx=1 mm_rdma_fin fixed)",
+                "W6_auto (split0 locked)",
                 {},
             ),
             (
-                "W5_ib_mm1_split1",
-                {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
-            ),
-            (
-                "W5_ib_mm1_split0",
+                "W6_ib_mm1_split0",
                 {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "0"},
             ),
             (
-                "W5_ib_mm5_split1",
-                {"PACE_RS_MM_OPT": "5", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
+                "W6_ib_mm1_split1",
+                {"PACE_RS_MM_OPT": "1", "PACE_RS_GIN_OPT": "2", "PACE_RS_GIN_SPLIT_CTX": "1"},
             ),
             (
-                "W5_ib_ring_only",
-                {"PACE_RS_MULTIMEM": "0", "PACE_RS_TMA_OPT": "1", "PACE_RS_GIN_OPT": "2"},
+                "W6_ib_ring_only",
+                {
+                    "PACE_RS_MULTIMEM": "0",
+                    "PACE_RS_TMA_OPT": "1",
+                    "PACE_RS_GIN_OPT": "2",
+                    "PACE_RS_GIN_SPLIT_CTX": "0",
+                },
             ),
         ]
     if topo == "rdma2x4":
         return 16, [
             (
-                "W3-4B_ref",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_DIRECT_THR": "0",
-                    "PACE_RS_RDMA_OPT": "2",
-                    "PACE_RS_RDMA_DIRECT_OOO": "0",
-                    "PACE_RS_GIN_OPT": "2",
-                    "PACE_RS_GIN_SPLIT_CTX": "0",
-                    "PACE_RS_RDMA_SUB_KB": "512",
-                },
-            ),
-            (
-                "W5_auto",
-                {},
-            ),
-            (
-                "W5_dir_thr_256",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
-                    "PACE_RS_RDMA_DIRECT_THR": "1",
-                    "PACE_RS_RDMA_DIRECT_THREADS": "256",
-                    "PACE_RS_RDMA_DIRECT_OOO": "0",
-                },
-            ),
-            (
-                "W5_dir_thr_512",
+                "W5_ref",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
                     "PACE_RS_RDMA_DIRECT_THR": "1",
                     "PACE_RS_RDMA_DIRECT_THREADS": "512",
+                    "PACE_RS_RDMA_DIRECT_PIPE": "0",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "0",
                     "PACE_RS_RDMA_DIRECT_OOO": "0",
+                    "PACE_RS_RDMA_LEAD_KB": "0",
+                    "PACE_RS_RDMA_OPT": "1",
+                    "PACE_RS_GIN_OPT": "2",
+                    "PACE_RS_GIN_SPLIT_CTX": "1",
                 },
             ),
             (
-                "W5_ring_thr_128k",
+                "W6_auto",
+                {},
+            ),
+            (
+                "W6_dir_pipe_local_overlap",
                 {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_RING_THR": "1",
-                    "PACE_RS_RDMA_SUB_KB": "128",
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_THREADS": "512",
+                    "PACE_RS_RDMA_DIRECT_PIPE": "1",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "0",
+                    "PACE_RS_RDMA_DIRECT_OOO": "0",
+                    "PACE_RS_RDMA_LEAD_KB": "0",
                 },
             ),
             (
-                "W5_ring_thr_256k",
+                "W6_dir_sub64",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "32",
+                    "PACE_RS_RDMA_DIRECT_THR": "1",
+                    "PACE_RS_RDMA_DIRECT_THREADS": "512",
+                    "PACE_RS_RDMA_DIRECT_PIPE": "1",
+                    "PACE_RS_RDMA_DIRECT_SUB_KB": "64",
+                    "PACE_RS_RDMA_DIRECT_OOO": "0",
+                    "PACE_RS_RDMA_LEAD_KB": "0",
+                },
+            ),
+            (
+                "W6_ring_lead64",
                 {
                     "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_RING_THR": "1",
+                    "PACE_RS_RDMA_LEAD_KB": "64",
+                    "PACE_RS_RDMA_SUB_KB": "512",
+                },
+            ),
+            (
+                "W6_ring_sub256",
+                {
+                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
+                    "PACE_RS_RDMA_LEAD_KB": "64",
                     "PACE_RS_RDMA_SUB_KB": "256",
-                },
-            ),
-            (
-                "W5_ring_thr_512k",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_RING_THR": "1",
-                    "PACE_RS_RDMA_SUB_KB": "512",
-                },
-            ),
-            (
-                "W5_ring_thr_lead64",
-                {
-                    "PACE_RS_RDMA_DIRECT_MAX_MB": "0",
-                    "PACE_RS_RDMA_RING_THR": "1",
-                    "PACE_RS_RDMA_RING_LEAD64": "1",
-                    "PACE_RS_RDMA_SUB_KB": "512",
                 },
             ),
         ]
@@ -488,7 +535,7 @@ def main() -> None:
     num_sms, candidates = get_topo_config(topo)
     with pace_env({}):
         comm = build_comm(topo, group, local_world_size, world_size, num_sms)
-    comm_is_mm = False
+    comm_key = get_comm_key(topo, {})
     align = comm.out_numel_alignment()
 
     # Pre-allocate benchmark buffers per size (BF16)
@@ -509,35 +556,34 @@ def main() -> None:
 
     # 2. Correctness + Benchmark all PACE A/B candidates
     results: List[Tuple[str, Dict[int, float]]] = []
-    comm_split_key = None
     for label, env_cfg in candidates:
-        want_mm_comm = needs_multimem_comm(topo, env_cfg)
-        want_split_key = env_cfg.get("PACE_RS_GIN_SPLIT_CTX", "auto")
-        if want_mm_comm != comm_is_mm or want_split_key != comm_split_key:
+        want_comm_key = get_comm_key(topo, env_cfg)
+        if want_comm_key != comm_key:
             del comm
             torch.cuda.synchronize()
             dist.barrier()
             comm_env: Dict[str, str] = {}
-            if want_mm_comm:
-                comm_env["PACE_RS_MULTIMEM"] = "1"
-            if want_split_key != "auto":
-                comm_env["PACE_RS_GIN_SPLIT_CTX"] = want_split_key
+            mm_env, nlr4_auto, mm_per_sm_mb, split_ctx = want_comm_key
+            if mm_env != "auto":
+                comm_env["PACE_RS_MULTIMEM"] = mm_env
+            if nlr4_auto != "auto":
+                comm_env["PACE_RS_NLR4_MM_AUTO"] = nlr4_auto
+            if mm_per_sm_mb != "auto":
+                comm_env["PACE_RS_MM_PER_SM_MB"] = mm_per_sm_mb
+            if split_ctx != "auto":
+                comm_env["PACE_RS_GIN_SPLIT_CTX"] = split_ctx
             with pace_env(comm_env):
                 comm = build_comm(topo, group, local_world_size, world_size, num_sms)
-            comm_is_mm = want_mm_comm
-            comm_split_key = want_split_key
+            comm_key = want_comm_key
 
         with pace_env(env_cfg):
             check_all = (
-                ("W5_auto" in label)
-                or ("W5_mm5_256p384c_r3_80k" in label)
-                or ("W5_mm6_" in label)
-                or ("W5_mm7_" in label)
-                or ("W5_thr_ring_unidir_64k" in label)
-                or ("W5_thr_ring_bidir_128k" in label)
-                or ("W5_dir_thr_256" in label)
-                or ("W5_ring_thr_256k" in label)
-                or ("W5_ring_thr_lead64" in label)
+                ("W6_auto" in label)
+                or ("4p_512c" in label)
+                or ("1p_480c" in label)
+                or ("redadd" in label)
+                or ("W6_dir_sub64" in label)
+                or ("W6_ring_lead64" in label)
             )
             verify_fsdp2_and_bf16(
                 comm, group, rank, world_size, label, check_all_dtypes=check_all
@@ -556,7 +602,7 @@ def main() -> None:
             dist.barrier()
 
     if rank == 0:
-        print(f"\n=== Track B Wave 5 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
+        print(f"\n=== Track B Wave 6 RS Ablation: {topo} (world_size={world_size}, num_sms={num_sms}) ===")
         print("| Candidate | 16 MiB (GB/s) | vs NCCL | 64 MiB (GB/s) | vs NCCL | 256 MiB (GB/s) | vs NCCL |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         print(

@@ -57,11 +57,21 @@ constexpr int kMmRing = 0;
 #ifndef PACE_RS_HAS_MM_L2_HOT
 constexpr bool kMmL2Hot = true;
 #endif
+#ifndef PACE_RS_HAS_MM_TMA_PRODS
+constexpr int kMmTmaProds = 1;
+#endif
+#ifndef PACE_RS_HAS_MM_CONS_THREADS
+constexpr int kMmConsThreads = 0;
+#endif
+#ifndef PACE_RS_HAS_MM_MIN_POLL
+constexpr bool kMmMinPoll = false;
+#endif
 }  // namespace pace_rs_cfg
 
 namespace pace_rs {
 
 constexpr size_t kRsMultimemSigOffset = 2ULL * 1024ULL * 1024ULL;
+constexpr size_t kRsMmMinPollSigOffset = kRsMultimemSigOffset + 384ULL * 1024ULL;
 constexpr bool kRsMmCompactPc =
     (pace_rs_cfg::kNumNodes == 1) && (pace_rs_cfg::kNvlRing >= 2) && (pace_rs_cfg::kNumLocalRanks <= 4);
 constexpr bool kRsMmUsePc =
@@ -69,8 +79,18 @@ constexpr bool kRsMmUsePc =
         ? ((pace_rs_cfg::kNumNodes == 1) && (pace_rs_cfg::kNvlRing >= 2))
         : (pace_rs_cfg::kNvlRing >= 2);
 constexpr bool kRsMmUseTmaV3 =
-    (pace_rs_cfg::kMmOpt == 4) && kRsMmUsePc && (pace_rs_cfg::kStages >= 4) &&
+    (pace_rs_cfg::kMmOpt == 4) && kRsMmUsePc && (pace_rs_cfg::kStages >= 3) &&
     (pace_rs_cfg::kChunkBytes == 16384 || pace_rs_cfg::kChunkBytes == 32768);
+constexpr int kRsMmTmaProds =
+    (pace_rs_cfg::kMmTmaProds == 4) ? 4 : ((pace_rs_cfg::kMmTmaProds == 2) ? 2 : 1);
+constexpr int kRsMmTmaV3AutoCons =
+    (pace_rs_cfg::kNumNodes == 1)
+        ? ((kRsMmTmaProds == 4) ? 512 : ((kRsMmTmaProds == 2) ? 448 : 480))
+        : 384;
+constexpr int kRsMmTmaV3ConsThreads =
+    (pace_rs_cfg::kMmConsThreads >= 128 && (pace_rs_cfg::kMmConsThreads % 32) == 0)
+        ? pace_rs_cfg::kMmConsThreads
+        : kRsMmTmaV3AutoCons;
 constexpr bool kRsMmUseTmaStage =
     (pace_rs_cfg::kMmOpt == 2) && (pace_rs_cfg::kNumNodes == 1) &&
     (pace_rs_cfg::kNvlRing >= 2) && pace_rs_cfg::kWireBF16 && (!pace_rs_cfg::kMul);
@@ -82,7 +102,7 @@ constexpr int kRsMultimemProdThreads =
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
     (pace_rs_cfg::kMmOpt == 7) ? 384 :
     (pace_rs_cfg::kMmOpt >= 5) ? 256 :
-    kRsMmUseTmaV3 ? 32 :
+    kRsMmUseTmaV3 ? (kRsMmTmaProds * 32) :
     kRsMmUseTmaStage ? 64 :
     (pace_rs_cfg::kNumNodes == 1)
         ? ((pace_rs_cfg::kNumLocalRanks > 4)
@@ -94,7 +114,7 @@ constexpr int kRsMultimemConsThreads =
     (pace_rs_cfg::kMmOpt == 0) ? (kRsMmCompactPc ? 128 : 256) :
     (pace_rs_cfg::kMmOpt == 6) ? 512 :
     (pace_rs_cfg::kMmOpt >= 5) ? 384 :
-    kRsMmUseTmaV3 ? ((pace_rs_cfg::kNumNodes == 1) ? 480 : 384) :
+    kRsMmUseTmaV3 ? kRsMmTmaV3ConsThreads :
     kRsMmUseTmaStage ? ((pace_rs_cfg::kNumLocalRanks > 4) ? 384 : 256) :
     (pace_rs_cfg::kNumNodes == 1)
         ? ((pace_rs_cfg::kNumLocalRanks > 4)
@@ -112,11 +132,11 @@ struct alignas(128) RsMmTmaMeta {
 };
 static_assert(sizeof(RsMmTmaMeta) <= 256, "RsMmTmaMeta must fit within 256B header");
 
-template <int kTmaStages>
+template <int kTmaBars>
 struct alignas(128) RsMmTmaV3Meta {
-    uint64_t full[kTmaStages > 0 ? kTmaStages : 1];
+    uint64_t full[kTmaBars > 0 ? kTmaBars : 1];
 };
-static_assert(sizeof(RsMmTmaV3Meta<8>) <= 256, "RsMmTmaV3Meta must fit within 256B header");
+static_assert(sizeof(RsMmTmaV3Meta<16>) <= 256, "RsMmTmaV3Meta must fit within 256B header");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 
@@ -240,6 +260,70 @@ __device__ __forceinline__ uint32_t rs_mm_ld_acquire_sys_u32(const uint32_t* ptr
         : "l"(ptr)
         : "memory");
     return ret;
+}
+
+__device__ __forceinline__ uint64_t rs_mm_ld_reduce_min_acq_sys_u64(const uint64_t* mm_ptr) {
+    uint64_t ret = 0;
+    asm volatile(
+        "multimem.ld_reduce.acquire.sys.global.min.u64 %0, [%1];"
+        : "=l"(ret)
+        : "l"(mm_ptr)
+        : "memory");
+    return ret;
+}
+
+__device__ __forceinline__ void rs_mm_st_relaxed_sys_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile(
+        "st.relaxed.sys.global.u64 [%0], %1;"
+        :: "l"(ptr), "l"(val)
+        : "memory");
+}
+
+__device__ __forceinline__ void rs_mm_st_release_sys_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile(
+        "st.release.sys.global.u64 [%0], %1;"
+        :: "l"(ptr), "l"(val)
+        : "memory");
+}
+
+template <int kNumLocalRanks, int kNumNodes>
+__device__ __forceinline__ uint64_t rs_mm_wait_min_u64_ge(
+    const uint64_t* mm_sig_ptr,
+    uint64_t target,
+    const char* tag,
+    ncclDevComm devComm,
+    int local_rank,
+    int node_id,
+    int arrival_sig_base,
+    int round_n,
+    int rank,
+    int sm_id,
+    int cuda_device_id) {
+    const auto start_t = clock64();
+    uint64_t value = 0;
+    while ((value = rs_mm_ld_reduce_min_acq_sys_u64(mm_sig_ptr)) < target) {
+        if (clock64() - start_t > NUM_TIMEOUT_CYCLES) {
+            printf("[rank %d dev %d sm %d] rs_multimem %s min.u64 wait timeout: %llu < %llu\n",
+                   rank, cuda_device_id, sm_id, tag,
+                   static_cast<unsigned long long>(value),
+                   static_cast<unsigned long long>(target));
+#ifdef PACE_ARRIVAL_DEBUG
+            if constexpr (kNumNodes > 1) {
+                ::dump_arrival_status(devComm, kNumLocalRanks, kNumNodes,
+                                      local_rank, node_id, arrival_sig_base, round_n,
+                                      rank, sm_id, cuda_device_id);
+            }
+#else
+            (void)devComm;
+            (void)local_rank;
+            (void)node_id;
+            (void)arrival_sig_base;
+            (void)round_n;
+#endif
+            __trap();
+        }
+    }
+    return value;
 }
 
 template <int kNumLocalRanks, int kNumNodes>
@@ -587,12 +671,20 @@ pace_reduce_scatter_multimem(
     constexpr bool kNeedFoldForSub =
         (kMmSubKb > 0) && (static_cast<size_t>(kMmSubKb) * 1024ULL > kUnfoldedSubBytes);
     constexpr bool kCanFold = (kNvlRing >= 4) && ((kNvlRing & 1) == 0);
+    constexpr bool kAutoRing8Nlr4 =
+        (kNumNodes == 1) && (kNumLocalRanks <= 4) && (kMmOpt == 4) &&
+        (kSmNvlTotalBytes >= static_cast<size_t>(kNumLocalRanks) * 262144ULL * 8ULL);
     constexpr bool kFoldSlot = kCanFold && (
-        ((kMmOpt >= 1) && (kNumNodes == 1) && (kNumLocalRanks > 8)) ||
-        ((kMmOpt == 4) && (kNumNodes == 1)) ||
+        ((kMmOpt >= 1) && (kNumNodes == 1) && (kNumLocalRanks > 8) && (kUnfoldedSubBytes < 131072ULL)) ||
+        ((kMmOpt == 4) && (kNumNodes == 1) && (kNumLocalRanks > 4) && (kUnfoldedSubBytes < 131072ULL)) ||
         kNeedFoldForSub);
-    constexpr bool kUseCustomRing = (kMmRing >= 2) && (kMmRing <= kNvlRing);
-    constexpr int kMmNvlRing = kUseCustomRing ? kMmRing : (kFoldSlot ? (kNvlRing / 2) : kNvlRing);
+    constexpr bool kUseCustomRing =
+        (kMmRing >= 2) && (kMmRing <= 16) &&
+        (((kSmNvlTotalBytes / static_cast<size_t>(kMmRing)) & ~size_t(31)) >=
+         static_cast<size_t>(kNumLocalRanks) * 256ULL);
+    constexpr int kMmNvlRing = kUseCustomRing
+        ? kMmRing
+        : (kAutoRing8Nlr4 ? 8 : (kFoldSlot ? (kNvlRing / 2) : kNvlRing));
     constexpr size_t kFullSlotBytes =
         (kMmNvlRing == kNvlRing)
             ? kBaseFullSlotBytes
@@ -617,24 +709,31 @@ pace_reduce_scatter_multimem(
                   "RS multimem ring must fit within per-SM NVL buffer footprint");
 
     constexpr bool kMmPerShardActive =
-        pace_rs_cfg::kMmPerShard && kRsMmUseTmaV3 && (kNumNodes == 1);
+        pace_rs_cfg::kMmPerShard && kRsMmUseTmaV3 && (kNumNodes == 1) && (kRsMmTmaProds == 1);
+    constexpr bool kMmMinPollActive =
+        pace_rs_cfg::kMmMinPoll && (kNumNodes == 1) && kUseProducerConsumer &&
+        (!kMmPerShardActive) && (!kRsMmUseTmaStage);
     constexpr int kMmShardGroupEff =
         (pace_rs_cfg::kMmShardGroup < 1)
             ? 1
             : ((pace_rs_cfg::kMmShardGroup > kNumLocalRanks) ? kNumLocalRanks : pace_rs_cfg::kMmShardGroup);
     constexpr size_t kSigSlots = kMmPerShardActive
         ? (static_cast<size_t>(kMmNvlRing) * static_cast<size_t>(kNumLocalRanks))
-        : static_cast<size_t>(kNvlRing);
-    constexpr size_t kPerSmSigBytes = align_up<size_t>(
-        kSigSlots * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t), 128ULL);
-    constexpr size_t kStateFieldOff = align_up<size_t>(
-        kSigSlots * 2ULL * sizeof(uint32_t), 8ULL);
+        : static_cast<size_t>(kMmNvlRing);
+    constexpr size_t kPerSmSigBytes = kMmMinPollActive
+        ? 128ULL
+        : align_up<size_t>(kSigSlots * 2ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t), 128ULL);
+    constexpr size_t kStateFieldOff = kMmMinPollActive
+        ? 80ULL
+        : align_up<size_t>(kSigSlots * 2ULL * sizeof(uint32_t), 8ULL);
     constexpr bool kIsFoldedRing = (kMmNvlRing * 2 == kNvlRing);
     constexpr bool kIsCustomRing = (kMmNvlRing != kNvlRing) && (!kIsFoldedRing);
-    constexpr size_t kSigRegionBase = kRsMultimemSigOffset +
-        (kMmPerShardActive
-             ? (kIsFoldedRing ? 786432ULL : 524288ULL)
-             : (kIsFoldedRing ? 262144ULL : (kIsCustomRing ? 131072ULL : 0ULL)));
+    constexpr size_t kSigRegionBase = kMmMinPollActive
+        ? kRsMmMinPollSigOffset
+        : (kRsMultimemSigOffset +
+           (kMmPerShardActive
+                ? (kIsFoldedRing ? 786432ULL : 524288ULL)
+                : (kIsFoldedRing ? 262144ULL : (kIsCustomRing ? 131072ULL : 0ULL))));
 
     const int node_id = rank / kNumLocalRanks;
     const int local_rank = rank % kNumLocalRanks;
@@ -700,13 +799,16 @@ pace_reduce_scatter_multimem(
                 if constexpr (kMmOpt >= 4) {
                     // NVL16 adaptive sub_kb:
                     //   <=96 MiB: 64K (2 segs P/C overlap at 64M -> 472 GB/s)
-                    //   >96 MiB @ kMmNvlRing>=3: 80K (32*16*80K*3 = 120 MiB < 126M L2)
-                    //   >96 MiB @ 32 SM: 112K (32*16*112K*2 = 112 MiB < 126M L2, 5 segs at 256M)
-                    //   >96 MiB @ <=24 SM: 128K (24*16*128K*2 = 96 MiB < 126M L2)
+                    //   >96 MiB @ 8 MiB/SM (kRawSubBytes>=128K, ring>=4): 128K (ep==1 for all 4 steps, zero ack stalls)
+                    //   >96 MiB @ 4 MiB/SM ring>=3: 80K
+                    //   >96 MiB @ 32 SM ring==2: 112K; <=24 SM: 128K
                     cap_bytes = (total_in_bytes <= 96ULL * 1024ULL * 1024ULL)
                                     ? 65536ULL
-                                    : ((kMmNvlRing >= 3) ? 81920ULL
-                                                         : ((num_sms <= 24) ? 131072ULL : 114688ULL));
+                                    : ((kRawSubBytes >= 131072ULL && kMmNvlRing >= 4)
+                                           ? 131072ULL
+                                           : ((kMmNvlRing >= 3)
+                                                  ? 81920ULL
+                                                  : ((num_sms <= 24) ? 131072ULL : 114688ULL)));
                 } else {
                     cap_bytes = (sm_wire_bytes <= 262144ULL) ? 65536ULL : 131072ULL;
                 }
@@ -754,6 +856,10 @@ pace_reduce_scatter_multimem(
     const uint32_t* local_ack_sig = local_data_sig + kSigSlots;
     uint32_t* mm_data_sig = reinterpret_cast<uint32_t*>(mm_sig_block);
     uint32_t* mm_ack_sig = mm_data_sig + kSigSlots;
+    uint64_t* local_prod_step = reinterpret_cast<uint64_t*>(local_sig_block);
+    uint64_t* local_cons_step = reinterpret_cast<uint64_t*>(local_sig_block + 64ULL);
+    const uint64_t* mm_prod_step = reinterpret_cast<const uint64_t*>(mm_sig_block);
+    const uint64_t* mm_cons_step = reinterpret_cast<const uint64_t*>(mm_sig_block + 64ULL);
     uint64_t* local_state_ptr = reinterpret_cast<uint64_t*>(local_sig_block + kStateFieldOff);
 
     const uint64_t init_nvl_step = __ldg(local_state_ptr + 0);
@@ -862,15 +968,20 @@ pace_reduce_scatter_multimem(
     if constexpr (kUseProducerConsumer) {
         if constexpr (kRsMmUseTmaV3) {
             extern __shared__ uint8_t smem_mm_dyn[];
-            auto* mbar_v3 = reinterpret_cast<RsMmTmaV3Meta<kStages>*>(smem_mm_dyn);
+            constexpr int kTmaTotalBars = kRsMmTmaProds * kStages;
+            static_assert(kStages >= 3, "TMA V3 requires kStages >= 3 per producer warp");
+            static_assert(sizeof(RsMmTmaV3Meta<kTmaTotalBars>) <= 256,
+                          "RsMmTmaV3Meta must fit within 256B header");
+            auto* mbar_v3 = reinterpret_cast<RsMmTmaV3Meta<kTmaTotalBars>*>(smem_mm_dyn);
             uint8_t* tma_smem = smem_mm_dyn + 256;
             constexpr size_t kTmaChunkUnits = static_cast<size_t>(kChunkBytes) / kWireUnitBytes;
-            constexpr uint32_t kLead = static_cast<uint32_t>(kStages - 2);
+            constexpr uint32_t kLoadLead = 2u;
+            constexpr uint32_t kStoreLead = static_cast<uint32_t>(kStages - 2);
             constexpr bool kPureTmaCopy = (!kMul) && (kInIsBF16 == kWireBF16);
 
             if (threadIdx.x == 0) {
                 #pragma unroll
-                for (int st = 0; st < kStages; ++st) {
+                for (int st = 0; st < kTmaTotalBars; ++st) {
                     mbarrier_init(&mbar_v3->full[st], 1);
                 }
                 fence_barrier_init();
@@ -909,65 +1020,95 @@ pace_reduce_scatter_multimem(
             };
 
             if (is_prod) {
-                const int p_lane = static_cast<int>(prod_tid);
+                const int pw = static_cast<int>(prod_tid) >> 5;
+                const int p_lane = static_cast<int>(prod_tid) & 31;
+                uint64_t* my_mbar = &mbar_v3->full[pw * kStages];
+                uint8_t* my_smem = tma_smem
+                    + static_cast<size_t>(pw) * static_cast<size_t>(kStages) * static_cast<size_t>(kChunkBytes);
+                const int my_shards =
+                    (pw < kNumLocalRanks) ? ((kNumLocalRanks - 1 - pw) / kRsMmTmaProds + 1) : 0;
                 uint32_t g_chunk = 0;
+                uint64_t cached_cons_step = init_nvl_step;
 
                 auto tma_v3_stage_seg = [&](uint64_t cur_step, int wnode, size_t seg_u_off, size_t seg_units) {
                     const uint32_t m = static_cast<uint32_t>(cur_step % static_cast<uint64_t>(kMmNvlRing));
                     const uint64_t ep = cur_step / static_cast<uint64_t>(kMmNvlRing) + 1ULL;
 
-                    if constexpr (!kMmPerShardActive) {
-                        if (p_lane == 0 && ep > 1ULL) {
-                            const uint32_t ack_target =
-                                static_cast<uint32_t>((ep - 1ULL) * static_cast<uint64_t>(kNumLocalRanks));
-                            rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
-                                local_ack_sig + m, ack_target, "mm_ack",
-                                devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                    if constexpr (kMmMinPollActive) {
+                        if (cur_step >= static_cast<uint64_t>(kMmNvlRing)) {
+                            if (prod_tid == 0) {
+                                const uint64_t need_cons = cur_step + 1ULL - static_cast<uint64_t>(kMmNvlRing);
+                                if (cached_cons_step < need_cons) {
+                                    cached_cons_step = rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                                        mm_cons_step, need_cons, "mm_cons_min",
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                        cuda_device_id);
+                                }
+                            }
+                            if constexpr (kRsMmTmaProds > 1) {
+                                rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+                            }
+                        }
+                    } else if constexpr (!kMmPerShardActive) {
+                        if (ep > 1ULL) {
+                            if (prod_tid == 0) {
+                                const uint32_t ack_target =
+                                    static_cast<uint32_t>((ep - 1ULL) * static_cast<uint64_t>(kNumLocalRanks));
+                                rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                                    local_ack_sig + m, ack_target, "mm_ack",
+                                    devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                    cuda_device_id);
+                            }
+                            if constexpr (kRsMmTmaProds > 1) {
+                                rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+                            }
                         }
                     }
 
                     const uint32_t num_chunks = static_cast<uint32_t>(ceil_div<size_t>(seg_units, kTmaChunkUnits));
-                    const uint32_t num_total = static_cast<uint32_t>(kNumLocalRanks) * num_chunks;
+                    const uint32_t my_total = static_cast<uint32_t>(my_shards) * num_chunks;
                     const size_t slot_off = sm_nvl_base_off + static_cast<size_t>(m) * kFullSlotBytes;
                     uint8_t* local_slot_base = local_data_base + slot_off;
 
-                    auto issue_load = [&](int lr, uint32_t lc, uint32_t lidx) {
+                    auto issue_load = [&](int ls, uint32_t lc, uint32_t lidx) {
+                        const int off_r = pw + ls * kRsMmTmaProds;
                         const int r = kMmPerShardActive
-                                          ? ((lr + sm_id) % kNumLocalRanks)
-                                          : ((local_rank + lr) % kNumLocalRanks);
+                                          ? ((off_r + sm_id) % kNumLocalRanks)
+                                          : ((local_rank + off_r) % kNumLocalRanks);
                         const int target_rank = wnode * kNumLocalRanks + r;
                         const size_t c_u_off = static_cast<size_t>(lc) * kTmaChunkUnits;
                         const size_t c_units =
                             (seg_units - c_u_off) < kTmaChunkUnits ? (seg_units - c_u_off) : kTmaChunkUnits;
                         const uint32_t gi = g_chunk + lidx;
                         const uint32_t st = gi % static_cast<uint32_t>(kStages);
-                        uint8_t* smem_stage = tma_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
+                        uint8_t* smem_stage = my_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
                         uint8_t* smem_load_dst =
                             (kInIsBF16 && !kWireBF16) ? (smem_stage + (kChunkBytes / 2)) : smem_stage;
                         const int in_bytes = static_cast<int>(c_units * kInUnitBytes);
-                        mbarrier_arrive_and_expect_tx(&mbar_v3->full[st], in_bytes);
+                        mbarrier_arrive_and_expect_tx(&my_mbar[st], in_bytes);
                         tma_v3_load_shard_chunk(target_rank, seg_u_off + c_u_off, c_units,
-                                                smem_load_dst, &mbar_v3->full[st]);
+                                                smem_load_dst, &my_mbar[st]);
                     };
 
                     uint32_t load_idx = 0;
-                    int load_r = 0;
+                    int load_s = 0;
                     uint32_t load_c = 0;
-                    if (p_lane == 0) {
-                        const uint32_t init_loads = (num_total < kLead) ? num_total : kLead;
+                    if (p_lane == 0 && my_total > 0) {
+                        const uint32_t init_loads = (my_total < kLoadLead) ? my_total : kLoadLead;
                         for (uint32_t i = 0; i < init_loads; ++i) {
-                            issue_load(load_r, load_c, load_idx);
+                            issue_load(load_s, load_c, load_idx);
                             ++load_idx;
                             if (++load_c == num_chunks) {
                                 load_c = 0;
-                                ++load_r;
+                                ++load_s;
                             }
                         }
                     }
 
                     uint32_t store_idx = 0;
                     const uint32_t shard_sig_base = m * static_cast<uint32_t>(kNumLocalRanks);
-                    for (int off_r = 0; off_r < kNumLocalRanks; ++off_r) {
+                    for (int ls = 0; ls < my_shards; ++ls) {
+                        const int off_r = pw + ls * kRsMmTmaProds;
                         const int r = kMmPerShardActive
                                           ? ((off_r + sm_id) % kNumLocalRanks)
                                           : ((local_rank + off_r) % kNumLocalRanks);
@@ -996,26 +1137,26 @@ pace_reduce_scatter_multimem(
                             const uint32_t st = gi % static_cast<uint32_t>(kStages);
                             const uint32_t ph = (gi / static_cast<uint32_t>(kStages)) & 1u;
                             uint8_t* smem_stage =
-                                tma_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
+                                my_smem + static_cast<size_t>(st) * static_cast<size_t>(kChunkBytes);
 
                             if constexpr (kPureTmaCopy) {
                                 if (p_lane == 0) {
-                                    mbarrier_wait_parity(&mbar_v3->full[st], ph);
+                                    mbarrier_wait_parity(&my_mbar[st], ph);
                                     tma_store_1d<true>(smem_stage, dst_sub + c_u_off * kWireUnitBytes,
                                                        wire_bytes, /*evict_first=*/false);
-                                    tma_store_wait<1>();
-                                    if (load_idx < num_total) {
-                                        issue_load(load_r, load_c, load_idx);
+                                    if (load_idx < my_total) {
+                                        tma_store_wait<static_cast<int>(kStoreLead)>();
+                                        issue_load(load_s, load_c, load_idx);
                                         ++load_idx;
                                         if (++load_c == num_chunks) {
                                             load_c = 0;
-                                            ++load_r;
+                                            ++load_s;
                                         }
                                     }
                                 }
                             } else {
                                 if (p_lane == 0) {
-                                    mbarrier_wait_parity(&mbar_v3->full[st], ph);
+                                    mbarrier_wait_parity(&my_mbar[st], ph);
                                 }
                                 __syncwarp();
                                 const int c_elems = static_cast<int>(c_units * kUnitElems);
@@ -1057,13 +1198,13 @@ pace_reduce_scatter_multimem(
                                 if (p_lane == 0) {
                                     tma_store_1d<true>(smem_stage, dst_sub + c_u_off * kWireUnitBytes,
                                                        wire_bytes, /*evict_first=*/false);
-                                    tma_store_wait<1>();
-                                    if (load_idx < num_total) {
-                                        issue_load(load_r, load_c, load_idx);
+                                    if (load_idx < my_total) {
+                                        tma_store_wait<static_cast<int>(kStoreLead)>();
+                                        issue_load(load_s, load_c, load_idx);
                                         ++load_idx;
                                         if (++load_c == num_chunks) {
                                             load_c = 0;
-                                            ++load_r;
+                                            ++load_s;
                                         }
                                     }
                                 }
@@ -1085,11 +1226,31 @@ pace_reduce_scatter_multimem(
                         }
                     }
 
-                    g_chunk += num_total;
+                    g_chunk += my_total;
                     if constexpr (!kMmPerShardActive) {
-                        if (p_lane == 0) {
-                            rs_tma_drain_and_fence<false>();
-                            rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                        if constexpr (kRsMmTmaProds == 1) {
+                            if (p_lane == 0) {
+                                if constexpr (kMmMinPollActive) {
+                                    rs_tma_drain_and_fence<true>();
+                                    rs_mm_st_relaxed_sys_u64(local_prod_step, cur_step + 1ULL);
+                                } else {
+                                    rs_tma_drain_and_fence<false>();
+                                    rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                                }
+                            }
+                        } else {
+                            if (p_lane == 0 && my_total > 0) {
+                                rs_tma_drain_and_fence<false>();
+                            }
+                            rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+                            if (prod_tid == 0) {
+                                if constexpr (kMmMinPollActive) {
+                                    asm volatile("fence.acq_rel.sys;" ::: "memory");
+                                    rs_mm_st_relaxed_sys_u64(local_prod_step, cur_step + 1ULL);
+                                } else {
+                                    rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                                }
+                            }
                         }
                     }
                 };
@@ -1115,6 +1276,7 @@ pace_reduce_scatter_multimem(
                 }
             } else {
                 if constexpr (kNumNodes == 1) {
+                    uint64_t cached_prod_step = init_nvl_step;
                     for (size_t s = 0; s < sm_segs; ++s) {
                         const uint64_t cur_step = init_nvl_step + static_cast<uint64_t>(s);
                         const size_t seg_u_off = sm_u_start + s * eff_sub_units;
@@ -1125,19 +1287,30 @@ pace_reduce_scatter_multimem(
                         const uint64_t ep = cur_step / static_cast<uint64_t>(kMmNvlRing) + 1ULL;
 
                         if (cons_tid == 0) {
-                            const uint32_t data_target = static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
-                            if constexpr (kMmPerShardActive) {
-                                const uint32_t s_idx = m * static_cast<uint32_t>(kNumLocalRanks) +
-                                                       static_cast<uint32_t>(local_rank);
-                                rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
-                                    local_data_sig + s_idx, data_target, "mm_sdata",
-                                    devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
-                                    cuda_device_id);
+                            if constexpr (kMmMinPollActive) {
+                                const uint64_t need_prod = cur_step + 1ULL;
+                                if (cached_prod_step < need_prod) {
+                                    cached_prod_step = rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                                        mm_prod_step, need_prod, "mm_prod_min",
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                        cuda_device_id);
+                                }
                             } else {
-                                rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
-                                    local_data_sig + m, data_target, "mm_data",
-                                    devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
-                                    cuda_device_id);
+                                const uint32_t data_target =
+                                    static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                                if constexpr (kMmPerShardActive) {
+                                    const uint32_t s_idx = m * static_cast<uint32_t>(kNumLocalRanks) +
+                                                           static_cast<uint32_t>(local_rank);
+                                    rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                                        local_data_sig + s_idx, data_target, "mm_sdata",
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                        cuda_device_id);
+                                } else {
+                                    rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                                        local_data_sig + m, data_target, "mm_data",
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                        cuda_device_id);
+                                }
                             }
                         }
                         rs_mm_wg_sync<kRsMultimemConsThreads>(2);
@@ -1151,7 +1324,9 @@ pace_reduce_scatter_multimem(
 
                         rs_mm_wg_sync<kRsMultimemConsThreads>(2);
                         if (cons_tid == 0) {
-                            if constexpr (kMmPerShardActive) {
+                            if constexpr (kMmMinPollActive) {
+                                rs_mm_st_release_sys_u64(local_cons_step, cur_step + 1ULL);
+                            } else if constexpr (kMmPerShardActive) {
                                 const uint32_t s_idx = m * static_cast<uint32_t>(kNumLocalRanks) +
                                                        static_cast<uint32_t>(local_rank);
                                 rs_mm_red_release_sys_add_u32(mm_ack_sig + s_idx);
@@ -1252,7 +1427,14 @@ pace_reduce_scatter_multimem(
             if (threadIdx.x == 0) {
                 const uint64_t total_steps =
                     static_cast<uint64_t>(sm_segs) * static_cast<uint64_t>(kNumNodes);
-                wait_all_final_acks(total_steps);
+                if constexpr (kMmMinPollActive) {
+                    const uint64_t final_step = init_nvl_step + total_steps;
+                    rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                        mm_cons_step, final_step, "mm_final_min",
+                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                } else {
+                    wait_all_final_acks(total_steps);
+                }
                 if constexpr (kNumNodes > 1) {
                     ncclGin gin_rx = rs_make_gin_split<kGinOpt, pace_rs_cfg::kGinSplitCtx>(devComm, sm_id, true);
                     const uint64_t final_rdma_ack =
@@ -1264,7 +1446,7 @@ pace_reduce_scatter_multimem(
                 }
                 st_na_global(local_state_ptr + 0, init_nvl_step + total_steps);
                 #pragma unroll
-                for (int st = 0; st < kStages; ++st) {
+                for (int st = 0; st < kTmaTotalBars; ++st) {
                     mbarrier_inval(&mbar_v3->full[st]);
                 }
             }
@@ -1451,6 +1633,7 @@ pace_reduce_scatter_multimem(
             //   Producer: stages all Nlr shards into local L2/HBM
             //   Consumer: runs unrolled NVSwitch multimem.ld_reduce -> out
             if (is_prod) {
+                uint64_t cached_cons_step = init_nvl_step;
                 for (size_t s = 0; s < sm_segs; ++s) {
                     const uint64_t cur_step = init_nvl_step + static_cast<uint64_t>(s);
                     const size_t seg_u_off = sm_u_start + s * eff_sub_units;
@@ -1458,13 +1641,29 @@ pace_reduce_scatter_multimem(
                     const uint32_t m = static_cast<uint32_t>(cur_step % static_cast<uint64_t>(kMmNvlRing));
                     const uint64_t ep = cur_step / static_cast<uint64_t>(kMmNvlRing) + 1ULL;
 
-                    if (prod_tid == 0 && ep > 1ULL) {
-                        const uint32_t ack_target = static_cast<uint32_t>((ep - 1ULL) * static_cast<uint64_t>(kNumLocalRanks));
-                        rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
-                            local_ack_sig + m, ack_target, "mm_ack",
-                            devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                    if constexpr (kMmMinPollActive) {
+                        if (cur_step >= static_cast<uint64_t>(kMmNvlRing)) {
+                            if (prod_tid == 0) {
+                                const uint64_t need_cons = cur_step + 1ULL - static_cast<uint64_t>(kMmNvlRing);
+                                if (cached_cons_step < need_cons) {
+                                    cached_cons_step = rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                                        mm_cons_step, need_cons, "mm_cons_min",
+                                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                        cuda_device_id);
+                                }
+                            }
+                            rs_mm_wg_sync<kRsMultimemProdThreads>(1);
+                        }
+                    } else {
+                        if (prod_tid == 0 && ep > 1ULL) {
+                            const uint32_t ack_target =
+                                static_cast<uint32_t>((ep - 1ULL) * static_cast<uint64_t>(kNumLocalRanks));
+                            rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                                local_ack_sig + m, ack_target, "mm_ack",
+                                devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
+                        rs_mm_wg_sync<kRsMultimemProdThreads>(1);
                     }
-                    rs_mm_wg_sync<kRsMultimemProdThreads>(1);
 
                     const size_t slot_off = sm_nvl_base_off + static_cast<size_t>(m) * kFullSlotBytes;
                     uint8_t* local_slot_base = local_data_base + slot_off;
@@ -1477,10 +1676,16 @@ pace_reduce_scatter_multimem(
 
                     rs_mm_wg_sync<kRsMultimemProdThreads>(1);
                     if (prod_tid == 0) {
-                        rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                        if constexpr (kMmMinPollActive) {
+                            asm volatile("fence.acq_rel.sys;" ::: "memory");
+                            rs_mm_st_relaxed_sys_u64(local_prod_step, cur_step + 1ULL);
+                        } else {
+                            rs_mm_red_release_sys_add_u32(mm_data_sig + m);
+                        }
                     }
                 }
             } else {
+                uint64_t cached_prod_step = init_nvl_step;
                 for (size_t s = 0; s < sm_segs; ++s) {
                     const uint64_t cur_step = init_nvl_step + static_cast<uint64_t>(s);
                     const size_t seg_u_off = sm_u_start + s * eff_sub_units;
@@ -1490,10 +1695,21 @@ pace_reduce_scatter_multimem(
                     const uint64_t ep = cur_step / static_cast<uint64_t>(kMmNvlRing) + 1ULL;
 
                     if (cons_tid == 0) {
-                        const uint32_t data_target = static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
-                        rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
-                            local_data_sig + m, data_target, "mm_data",
-                            devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        if constexpr (kMmMinPollActive) {
+                            const uint64_t need_prod = cur_step + 1ULL;
+                            if (cached_prod_step < need_prod) {
+                                cached_prod_step = rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                                    mm_prod_step, need_prod, "mm_prod_min",
+                                    devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id,
+                                    cuda_device_id);
+                            }
+                        } else {
+                            const uint32_t data_target =
+                                static_cast<uint32_t>(ep * static_cast<uint64_t>(kNumLocalRanks));
+                            rs_mm_wait_sig_ge<kNumLocalRanks, kNumNodes>(
+                                local_data_sig + m, data_target, "mm_data",
+                                devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                        }
                     }
                     rs_mm_wg_sync<kRsMultimemConsThreads>(2);
 
@@ -1505,14 +1721,25 @@ pace_reduce_scatter_multimem(
 
                     rs_mm_wg_sync<kRsMultimemConsThreads>(2);
                     if (cons_tid == 0) {
-                        rs_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                        if constexpr (kMmMinPollActive) {
+                            rs_mm_st_release_sys_u64(local_cons_step, cur_step + 1ULL);
+                        } else {
+                            rs_mm_red_release_sys_add_u32(mm_ack_sig + m);
+                        }
                     }
                 }
             }
             __syncthreads();
             if (threadIdx.x == 0) {
-                wait_all_final_acks(static_cast<uint64_t>(sm_segs));
-                st_na_global(local_state_ptr + 0, init_nvl_step + static_cast<uint64_t>(sm_segs));
+                const uint64_t final_step = init_nvl_step + static_cast<uint64_t>(sm_segs);
+                if constexpr (kMmMinPollActive) {
+                    rs_mm_wait_min_u64_ge<kNumLocalRanks, kNumNodes>(
+                        mm_cons_step, final_step, "mm_final_min",
+                        devComm, local_rank, node_id, arrival_sig_base, round_n, rank, sm_id, cuda_device_id);
+                } else {
+                    wait_all_final_acks(static_cast<uint64_t>(sm_segs));
+                }
+                st_na_global(local_state_ptr + 0, final_step);
             }
             return;
         } else {

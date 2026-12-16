@@ -75,6 +75,18 @@ constexpr bool kRdmaRingThr = false;
 #ifndef PACE_RS_HAS_RDMA_RING_LEAD64
 constexpr bool kRdmaRingLead64 = false;
 #endif
+#ifndef PACE_RS_HAS_RDMA_DIRECT_SUB_KB
+constexpr int kRdmaDirectSubKb = 0;
+#endif
+#ifndef PACE_RS_HAS_RDMA_DIRECT_PIPE
+constexpr bool kRdmaDirectPipe = false;
+#endif
+#ifndef PACE_RS_HAS_RDMA_DIRECT_SMEM_BYTES
+constexpr int kRdmaDirectSmemBytes = 0;
+#endif
+#ifndef PACE_RS_HAS_RDMA_LEAD_KB
+constexpr int kRdmaLeadKb = 0;
+#endif
 }  // namespace pace_rs_cfg
 
 // Expects `namespace pace_rs_cfg` constexpr specialization constants injected
@@ -895,7 +907,32 @@ __device__ __forceinline__ void rs_rdma_ooo_fp32_to_bf16_first_slice(
     }
 }
 
-template <bool kInIsBF16, bool kWireBF16, bool kOutIsBF16, bool kMul, bool kNeedFinalScale, int kDirPeers, int kThreads>
+template <size_t kInUnitBytes, int kThreads>
+__device__ __forceinline__ void rs_dir_copy_raw_to_smem(
+    const uint8_t* src_in,
+    uint8_t* dst_smem,
+    size_t n_units,
+    size_t tid) {
+    if constexpr ((kInUnitBytes & 15ULL) == 0ULL) {
+        const size_t n_i4 = (n_units * kInUnitBytes) >> 4;
+        const auto* sv = reinterpret_cast<const int4*>(src_in);
+        auto* dv = reinterpret_cast<int4*>(dst_smem);
+        #pragma unroll 4
+        for (size_t i = tid; i < n_i4; i += static_cast<size_t>(kThreads)) {
+            dv[i] = ld_nc_global(sv + i);
+        }
+    } else {
+        const size_t n_i2 = (n_units * kInUnitBytes) >> 3;
+        const auto* sv = reinterpret_cast<const int2*>(src_in);
+        auto* dv = reinterpret_cast<int2*>(dst_smem);
+        #pragma unroll 4
+        for (size_t i = tid; i < n_i2; i += static_cast<size_t>(kThreads)) {
+            dv[i] = ld_nc_global(sv + i);
+        }
+    }
+}
+
+template <bool kInIsBF16, bool kWireBF16, bool kOutIsBF16, bool kMul, bool kNeedFinalScale, int kDirPeers, int kThreads, bool kSrcInSmem = false>
 __device__ __forceinline__ void rs_rdma_dir_nway_reduce_slice(
     const uint8_t* src_in,
     const uint8_t* recv_ring_base,
@@ -910,7 +947,8 @@ __device__ __forceinline__ void rs_rdma_dir_nway_reduce_slice(
         const auto* in_v = reinterpret_cast<const int4*>(src_in);
         auto* out_v = reinterpret_cast<int4*>(dst_out);
         for (size_t i = tid; i < slice_units; i += static_cast<size_t>(kThreads)) {
-            float8 acc = rs_bf16x8_to_f8(ld_nc_global(in_v + i));
+            const int4 raw_in = kSrcInSmem ? in_v[i] : ld_nc_global(in_v + i);
+            float8 acc = rs_bf16x8_to_f8(raw_in);
             if constexpr (kMul) {
                 acc = rs_f8_scale(acc, extra_mul);
             }
@@ -933,7 +971,8 @@ __device__ __forceinline__ void rs_rdma_dir_nway_reduce_slice(
         const auto* in_v = reinterpret_cast<const int4*>(src_in);
         auto* out_v = reinterpret_cast<float4*>(dst_out);
         for (size_t i = tid; i < slice_units; i += static_cast<size_t>(kThreads)) {
-            float8 acc = rs_bf16x8_to_f8(ld_nc_global(in_v + i));
+            const int4 raw_in = kSrcInSmem ? in_v[i] : ld_nc_global(in_v + i);
+            float8 acc = rs_bf16x8_to_f8(raw_in);
             if constexpr (kMul) {
                 acc = rs_f8_scale(acc, extra_mul);
             }
@@ -956,7 +995,7 @@ __device__ __forceinline__ void rs_rdma_dir_nway_reduce_slice(
         const auto* in_v = reinterpret_cast<const float4*>(src_in);
         auto* out_v = reinterpret_cast<float4*>(dst_out);
         for (size_t i = tid; i < slice_units; i += static_cast<size_t>(kThreads)) {
-            float4 acc = ld_nc_global(in_v + i);
+            float4 acc = kSrcInSmem ? in_v[i] : ld_nc_global(in_v + i);
             if constexpr (kMul) {
                 acc = rs_f4_scale(acc, extra_mul);
             }
@@ -977,8 +1016,8 @@ __device__ __forceinline__ void rs_rdma_dir_nway_reduce_slice(
         auto* out_v = reinterpret_cast<int4*>(dst_out);
         for (size_t i = tid; i < slice_units; i += static_cast<size_t>(kThreads)) {
             float8 acc;
-            acc.low = ld_nc_global(in_v + i * 2ULL + 0ULL);
-            acc.high = ld_nc_global(in_v + i * 2ULL + 1ULL);
+            acc.low = kSrcInSmem ? in_v[i * 2ULL + 0ULL] : ld_nc_global(in_v + i * 2ULL + 0ULL);
+            acc.high = kSrcInSmem ? in_v[i * 2ULL + 1ULL] : ld_nc_global(in_v + i * 2ULL + 1ULL);
             if constexpr (kMul) {
                 acc = rs_f8_scale(acc, extra_mul);
             }
@@ -1438,6 +1477,10 @@ pace_reduce_scatter_tma_ring(
         constexpr size_t kOutUnitBytes = kUnitElems * kOutElemBytes;
         constexpr size_t kWgStride = kUseWG ? static_cast<size_t>(kWG) : 1ULL;
         constexpr size_t kSmHalfBytes = kWgStride * static_cast<size_t>(kSafeRdmaRing) * kSlotBytes;
+        constexpr bool kStageL2Hot = !kRdmaDirectPipe;
+        constexpr size_t kLocalSmemCap = (kRdmaDirectPipe && kRdmaDirectSmemBytes > 0)
+                                             ? static_cast<size_t>(kRdmaDirectSmemBytes)
+                                             : 0ULL;
 
         ncclGin gin_tx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, false);
         ncclGin gin_rx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true);
@@ -1447,7 +1490,6 @@ pace_reduce_scatter_tma_ring(
         const uint32_t dir_ack_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
         uint64_t* dir_step_ptr = reinterpret_cast<uint64_t*>(
             reinterpret_cast<uint8_t*>(gmem_barrier) + kRsRdmaDirectSigOffset) + sm_id;
-        const uint64_t init_dir_step = __ldg(dir_step_ptr);
 
         const size_t sm_send_base_off = static_cast<size_t>(sm_id) * kSmHalfBytes;
         const size_t sm_recv_base_off = static_cast<size_t>(alloc_sms + sm_id) * kSmHalfBytes;
@@ -1468,6 +1510,17 @@ pace_reduce_scatter_tma_ring(
             dir_seg_units = max_peer_bytes / kWireUnitBytes;
             peer_stride_bytes = dir_seg_units * kWireUnitBytes;
         }
+        if constexpr (kRdmaDirectSubKb > 0) {
+            const size_t req_bytes = (static_cast<size_t>(kRdmaDirectSubKb) * 1024ULL) & ~size_t(31);
+            const size_t sub_cap_units = req_bytes / kWireUnitBytes;
+            if (sub_cap_units >= 16ULL && sub_cap_units < dir_seg_units) {
+                dir_seg_units = sub_cap_units;
+                peer_stride_bytes = align_up<size_t>(dir_seg_units * kWireUnitBytes, 32ULL);
+                dir_ring = (kSmHalfBytes >= 2ULL * static_cast<size_t>(kDirPeers) * peer_stride_bytes)
+                               ? 2ULL
+                               : 1ULL;
+            }
+        }
         const size_t ring_stride_bytes = static_cast<size_t>(kDirPeers) * peer_stride_bytes;
         const size_t num_segs = (sm_units > 0 && dir_seg_units > 0)
                                     ? ceil_div<size_t>(sm_units, dir_seg_units)
@@ -1478,7 +1531,7 @@ pace_reduce_scatter_tma_ring(
             if constexpr (kSingleTensor) {
                 const uint8_t* src_in =
                     in_base + static_cast<size_t>(dst_peer) * in_rank_stride_bytes + seg_u_off * kInUnitBytes;
-                rs_dir_copy_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, true, kRdmaDirThrEff, 4>(
+                rs_dir_copy_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kStageL2Hot, kRdmaDirThrEff, 4>(
                     src_in, dst_seg, seg_units, extra_mul, tid);
             } else {
                 int t = find_rs_tensor(seg_u_off);
@@ -1494,7 +1547,7 @@ pace_reduce_scatter_tma_ring(
                     const uint8_t* src_in = reinterpret_cast<const uint8_t*>(s_in_ptrs[t]) +
                                             static_cast<size_t>(dst_peer) * s_rank_stride_bytes[t] +
                                             (cur - t_lb) * kInUnitBytes;
-                    rs_dir_copy_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, true, kRdmaDirThrEff, 4>(
+                    rs_dir_copy_contiguous<kInIsBF16, kWireBF16, kOutIsBF16, kMul, kStageL2Hot, kRdmaDirThrEff, 4>(
                         src_in, dst_seg + dst_off, sub_u, extra_mul, tid);
                     cur += sub_u;
                     dst_off += sub_u * kWireUnitBytes;
@@ -1503,60 +1556,57 @@ pace_reduce_scatter_tma_ring(
             }
         };
 
-        for (size_t seg = 0; seg < num_segs; ++seg) {
-            const uint64_t gstep = init_dir_step + static_cast<uint64_t>(seg);
-            const size_t rslot = static_cast<size_t>(gstep % dir_ring);
-            const uint64_t ep = gstep + 1ULL;
-            const size_t seg_u_off = sm_u_start + seg * dir_seg_units;
-            const size_t seg_units =
-                (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
-            const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
-
-            if (gstep >= dir_ring) {
-                if (threadIdx.x == 0) {
-                    const uint64_t need_ack =
-                        (gstep + 1ULL - static_cast<uint64_t>(dir_ring)) * static_cast<uint64_t>(kDirPeers);
-                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                        gin_rx, dir_ack_sig_idx, need_ack, rank, rank, cuda_device_id, "rdir_ack", 0,
-                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+        auto preload_local_to_smem = [&](size_t seg_u_off, size_t seg_units) -> bool {
+            if constexpr (kLocalSmemCap == 0ULL) {
+                (void)seg_u_off;
+                (void)seg_units;
+                return false;
+            } else {
+                if (seg_units * kInUnitBytes > kLocalSmemCap) {
+                    return false;
                 }
-                __syncthreads();
-            }
-
-            // Phase 1: All threads blast in_buf[dst_peer] -> rdma_send[p] (v8.u32) and fire gin_tx.put immediately
-            for (int p = 0; p < kDirPeers; ++p) {
-                const int dst_peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
-                const int sender_slot_at_dst = (rank < dst_peer) ? rank : (rank - 1);
-                const size_t my_send_off =
-                    sm_send_base_off + rslot * ring_stride_bytes + static_cast<size_t>(p) * peer_stride_bytes;
-                const size_t peer_recv_off =
-                    sm_recv_base_off + rslot * ring_stride_bytes +
-                    static_cast<size_t>(sender_slot_at_dst) * peer_stride_bytes;
-                stage_peer_seg(dst_peer, seg_u_off, seg_units, gin_win_u8 + my_send_off);
-                __threadfence_system();
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
-                               seg_wire_bytes, ncclGin_SignalInc{dir_data_sig_idx});
+                if constexpr (kSingleTensor) {
+                    const uint8_t* src_in =
+                        in_base + static_cast<size_t>(rank) * in_rank_stride_bytes + seg_u_off * kInUnitBytes;
+                    rs_dir_copy_raw_to_smem<kInUnitBytes, kRdmaDirThrEff>(src_in, smem_dyn, seg_units, tid);
+                } else {
+                    int t = find_rs_tensor(seg_u_off);
+                    size_t cur = seg_u_off;
+                    size_t dst_off = 0;
+                    size_t rem = seg_units;
+                    while (rem > 0) {
+                        while (t < static_cast<int>(nargs) && cur >= s_prefix_units[t]) {
+                            ++t;
+                        }
+                        const size_t t_lb = (t == 0) ? 0ULL : s_prefix_units[t - 1];
+                        const size_t sub_u = (rem < (s_prefix_units[t] - cur)) ? rem : (s_prefix_units[t] - cur);
+                        const uint8_t* src_in = reinterpret_cast<const uint8_t*>(s_in_ptrs[t]) +
+                                                static_cast<size_t>(rank) * s_rank_stride_bytes[t] +
+                                                (cur - t_lb) * kInUnitBytes;
+                        rs_dir_copy_raw_to_smem<kInUnitBytes, kRdmaDirThrEff>(
+                            src_in, smem_dyn + dst_off, sub_u, tid);
+                        cur += sub_u;
+                        dst_off += sub_u * kInUnitBytes;
+                        rem -= sub_u;
+                    }
                 }
+                return true;
             }
+        };
 
-            // Phase 2: Wait for all N-1 peers to land, then zero-SMEM register N-way reduce -> out_buf
-            if (threadIdx.x == 0) {
-                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
-                    gin_tx, dir_data_sig_idx, ep * static_cast<uint64_t>(kDirPeers),
-                    rank, rank, cuda_device_id, "rdir_data", 0,
-                    devComm, local_rank, node_id, arrival_sig_base, round_n);
-            }
-            __syncthreads();
-
+        auto reduce_seg_out = [&](size_t seg_u_off, size_t seg_units, size_t rslot, bool local_in_smem) {
             const uint8_t* recv_ring_base = gin_win_u8 + sm_recv_base_off + rslot * ring_stride_bytes;
             uint8_t* dst_out_seg = out_base + seg_u_off * kOutUnitBytes;
-            if constexpr (kSingleTensor) {
+            if (local_in_smem) {
+                rs_rdma_dir_nway_reduce_slice<
+                    kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, kDirPeers, kRdmaDirThrEff, true>(
+                    smem_dyn, recv_ring_base, peer_stride_bytes, 0ULL, dst_out_seg,
+                    seg_units, extra_mul, post_scale, tid);
+            } else if constexpr (kSingleTensor) {
                 const uint8_t* src_in =
                     in_base + static_cast<size_t>(rank) * in_rank_stride_bytes + seg_u_off * kInUnitBytes;
                 rs_rdma_dir_nway_reduce_slice<
-                    kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, kDirPeers, kRdmaDirThrEff>(
+                    kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, kDirPeers, kRdmaDirThrEff, false>(
                     src_in, recv_ring_base, peer_stride_bytes, 0ULL, dst_out_seg,
                     seg_units, extra_mul, post_scale, tid);
             } else {
@@ -1575,7 +1625,7 @@ pace_reduce_scatter_tma_ring(
                                             static_cast<size_t>(rank) * s_rank_stride_bytes[t] +
                                             (cur - t_lb) * kInUnitBytes;
                     rs_rdma_dir_nway_reduce_slice<
-                        kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, kDirPeers, kRdmaDirThrEff>(
+                        kInIsBF16, kWireBF16, kOutIsBF16, kMul, kNeedFinalScale, kDirPeers, kRdmaDirThrEff, false>(
                         src_in, recv_ring_base, peer_stride_bytes, wire_off, dst_out_seg + out_off,
                         sub_u, extra_mul, post_scale, tid);
                     cur += sub_u;
@@ -1584,14 +1634,178 @@ pace_reduce_scatter_tma_ring(
                     rem -= sub_u;
                 }
             }
+        };
 
-            __syncthreads();
+        auto post_peer_puts = [&](size_t seg_u_off, size_t seg_units, size_t rslot, uint32_t data_sig) {
+            const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
+            for (int p = 0; p < kDirPeers; ++p) {
+                const int dst_peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
+                const int sender_slot_at_dst = (rank < dst_peer) ? rank : (rank - 1);
+                const size_t my_send_off =
+                    sm_send_base_off + rslot * ring_stride_bytes + static_cast<size_t>(p) * peer_stride_bytes;
+                const size_t peer_recv_off =
+                    sm_recv_base_off + rslot * ring_stride_bytes +
+                    static_cast<size_t>(sender_slot_at_dst) * peer_stride_bytes;
+                stage_peer_seg(dst_peer, seg_u_off, seg_units, gin_win_u8 + my_send_off);
+                if constexpr (kRdmaDirectPipe) {
+                    __threadfence_system();
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        const bool ring_now = (p == 0) || (p + 1 == kDirPeers);
+                        gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
+                                   seg_wire_bytes, ncclGin_SignalInc{data_sig},
+                                   ncclGin_None{}, ncclCoopThread{}, ncclGin_None{},
+                                   cuda::thread_scope_system, cuda::thread_scope_device,
+                                   ring_now ? ncclGinOptFlagsDefault : ncclGinOptFlagsAggregateRequests);
+                    }
+                } else {
+                    __threadfence_system();
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        gin_tx.put(world, dst_peer, gin_win, peer_recv_off, gin_win, my_send_off,
+                                   seg_wire_bytes, ncclGin_SignalInc{data_sig});
+                    }
+                }
+            }
+        };
+
+        auto post_peer_acks = [&](uint32_t ack_sig) {
             if (threadIdx.x == 0) {
                 for (int p = 0; p < kDirPeers; ++p) {
                     const int peer = (rank + 1 + ((p + sm_id) % kDirPeers)) % kNumNodes;
-                    gin_rx.signal(world, peer, ncclGin_SignalInc{dir_ack_sig_idx});
+                    if constexpr (kRdmaDirectPipe) {
+                        gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig},
+                                      ncclCoopThread{}, ncclGin_None{},
+                                      cuda::thread_scope_system, cuda::thread_scope_device,
+                                      (p + 1 == kDirPeers) ? ncclGinOptFlagsDefault
+                                                           : ncclGinOptFlagsAggregateRequests);
+                    } else {
+                        gin_rx.signal(world, peer, ncclGin_SignalInc{ack_sig});
+                    }
                 }
             }
+        };
+
+        const uint32_t pipe_sig_base =
+            static_cast<uint32_t>((kWG + 1) * 2 * alloc_sms + kNumNodes * alloc_sms + sm_id * 4);
+        const bool use_two_slot_pipe =
+            kRdmaDirectPipe && (kRdmaDirectSubKb > 0) && (dir_ring == 2ULL) && (num_segs >= 2ULL) &&
+            (devComm.ginSignalCount >= static_cast<int>(pipe_sig_base + 4u));
+
+        if (use_two_slot_pipe) {
+            const uint32_t pipe_data_sig[2] = {pipe_sig_base + 0u, pipe_sig_base + 1u};
+            const uint32_t pipe_ack_sig[2] = {pipe_sig_base + 2u, pipe_sig_base + 3u};
+            uint64_t* pipe_step_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 2ULL;
+            const uint64_t init_pipe_step = __ldg(pipe_step_ptr);
+
+            auto fire_seg = [&](size_t seg) {
+                const uint64_t gstep = init_pipe_step + static_cast<uint64_t>(seg);
+                const size_t sl = static_cast<size_t>(gstep & 1ULL);
+                const uint64_t sep = (gstep >> 1) + 1ULL;
+                const size_t seg_u_off = sm_u_start + seg * dir_seg_units;
+                const size_t seg_units =
+                    (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
+                if (sep > 1ULL) {
+                    if (threadIdx.x == 0) {
+                        rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                            gin_rx, pipe_ack_sig[sl], (sep - 1ULL) * static_cast<uint64_t>(kDirPeers),
+                            rank, rank, cuda_device_id, "rdir_pack", 0,
+                            devComm, local_rank, node_id, arrival_sig_base, round_n);
+                    }
+                    __syncthreads();
+                }
+                post_peer_puts(seg_u_off, seg_units, sl, pipe_data_sig[sl]);
+            };
+
+            auto finish_seg = [&](size_t seg, bool local_in_smem) {
+                const uint64_t gstep = init_pipe_step + static_cast<uint64_t>(seg);
+                const size_t sl = static_cast<size_t>(gstep & 1ULL);
+                const uint64_t sep = (gstep >> 1) + 1ULL;
+                const size_t seg_u_off = sm_u_start + seg * dir_seg_units;
+                const size_t seg_units =
+                    (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
+                if (threadIdx.x == 0) {
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_tx, pipe_data_sig[sl], sep * static_cast<uint64_t>(kDirPeers),
+                        rank, rank, cuda_device_id, "rdir_pdata", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                __syncthreads();
+                reduce_seg_out(seg_u_off, seg_units, sl, local_in_smem);
+                __syncthreads();
+                post_peer_acks(pipe_ack_sig[sl]);
+            };
+
+            fire_seg(0);
+            fire_seg(1);
+            for (size_t seg = 0; seg < num_segs; ++seg) {
+                if (seg >= 1 && (seg + 1) < num_segs) {
+                    fire_seg(seg + 1);
+                }
+                const size_t seg_u_off = sm_u_start + seg * dir_seg_units;
+                const size_t seg_units =
+                    (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
+                const bool local_in_smem = preload_local_to_smem(seg_u_off, seg_units);
+                finish_seg(seg, local_in_smem);
+            }
+
+            if (threadIdx.x == 0 && num_segs > 0) {
+                const uint64_t end_step = init_pipe_step + static_cast<uint64_t>(num_segs);
+                const uint64_t cnt0 = (end_step + 1ULL) >> 1;
+                const uint64_t cnt1 = end_step >> 1;
+                if (cnt0 > 0ULL) {
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, pipe_ack_sig[0], cnt0 * static_cast<uint64_t>(kDirPeers),
+                        rank, rank, cuda_device_id, "rdir_pfin0", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                if (cnt1 > 0ULL) {
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, pipe_ack_sig[1], cnt1 * static_cast<uint64_t>(kDirPeers),
+                        rank, rank, cuda_device_id, "rdir_pfin1", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                st_na_global(pipe_step_ptr, end_step);
+            }
+            return;
+        }
+
+        const uint64_t init_dir_step = __ldg(dir_step_ptr);
+        for (size_t seg = 0; seg < num_segs; ++seg) {
+            const uint64_t gstep = init_dir_step + static_cast<uint64_t>(seg);
+            const size_t rslot = static_cast<size_t>(gstep % dir_ring);
+            const uint64_t ep = gstep + 1ULL;
+            const size_t seg_u_off = sm_u_start + seg * dir_seg_units;
+            const size_t seg_units =
+                (sm_u_end - seg_u_off) < dir_seg_units ? (sm_u_end - seg_u_off) : dir_seg_units;
+
+            if (gstep >= dir_ring) {
+                if (threadIdx.x == 0) {
+                    const uint64_t need_ack =
+                        (gstep + 1ULL - static_cast<uint64_t>(dir_ring)) * static_cast<uint64_t>(kDirPeers);
+                    rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                        gin_rx, dir_ack_sig_idx, need_ack, rank, rank, cuda_device_id, "rdir_ack", 0,
+                        devComm, local_rank, node_id, arrival_sig_base, round_n);
+                }
+                __syncthreads();
+            }
+
+            post_peer_puts(seg_u_off, seg_units, rslot, dir_data_sig_idx);
+
+            const bool local_in_smem = preload_local_to_smem(seg_u_off, seg_units);
+
+            if (threadIdx.x == 0) {
+                rs_wait_gin_signal_ge<kNumLocalRanks, kNumNodes>(
+                    gin_tx, dir_data_sig_idx, ep * static_cast<uint64_t>(kDirPeers),
+                    rank, rank, cuda_device_id, "rdir_data", 0,
+                    devComm, local_rank, node_id, arrival_sig_base, round_n);
+            }
+            __syncthreads();
+
+            reduce_seg_out(seg_u_off, seg_units, rslot, local_in_smem);
+
+            __syncthreads();
+            post_peer_acks(dir_ack_sig_idx);
         }
 
         if (threadIdx.x == 0 && num_segs > 0) {
@@ -4186,7 +4400,22 @@ pace_reduce_scatter_tma_ring(
                 kRdmaMinBytes, rdma_cap_bytes, kEffRdmaSubKb);
             const size_t eff_rdma_slot_bytes = eff_slot_units * kWireUnitBytes;
             const bool use_wide_rdma_slot = (kTmaWG == 1) && (eff_slot_units > kSlotUnits);
-            const size_t mode3_seg_batch = (sm_units > 0) ? ceil_div<size_t>(sm_units, eff_slot_units) : 0ULL;
+            const size_t lead_raw_units =
+                (kRdmaLeadKb > 0 && kTmaWG == 1 && total_in_bytes >= 32ULL * 1024ULL * 1024ULL)
+                    ? align_up<size_t>(
+                          ceil_div<size_t>(static_cast<size_t>(kRdmaLeadKb) * 1024ULL, kWireUnitBytes),
+                          kChunkUnits)
+                    : 0ULL;
+            const size_t lead_units =
+                (lead_raw_units > 0ULL && lead_raw_units < eff_slot_units && sm_units > lead_raw_units)
+                    ? lead_raw_units
+                    : 0ULL;
+            const size_t mode3_seg_batch =
+                (sm_units == 0)
+                    ? 0ULL
+                    : ((lead_units > 0ULL)
+                           ? (1ULL + ceil_div<size_t>(sm_units - lead_units, eff_slot_units))
+                           : ceil_div<size_t>(sm_units, eff_slot_units));
 
             const size_t my_segs = (static_cast<size_t>(wg) < mode3_seg_batch)
                                        ? ((mode3_seg_batch - static_cast<size_t>(wg) + static_cast<size_t>(kTmaWG) - 1) /
@@ -4214,8 +4443,12 @@ pace_reduce_scatter_tma_ring(
                 gstart, my_segs,
                 [&](size_t s_idx, int _w, uint64_t rdma_push_seq, uint64_t rdma_recv_seq) {
                     const size_t s = static_cast<size_t>(wg) + s_idx * static_cast<size_t>(kTmaWG);
-                    const size_t seg_u_off = sm_u_start + s * eff_slot_units;
-                    const size_t seg_units = (sm_u_end - seg_u_off) < eff_slot_units ? (sm_u_end - seg_u_off) : eff_slot_units;
+                    const size_t seg_u_off =
+                        (lead_units > 0ULL)
+                            ? ((s == 0ULL) ? sm_u_start : (sm_u_start + lead_units + (s - 1ULL) * eff_slot_units))
+                            : (sm_u_start + s * eff_slot_units);
+                    const size_t seg_cap = (lead_units > 0ULL && s == 0ULL) ? lead_units : eff_slot_units;
+                    const size_t seg_units = (sm_u_end - seg_u_off) < seg_cap ? (sm_u_end - seg_u_off) : seg_cap;
                     const size_t seg_wire_bytes = seg_units * kWireUnitBytes;
                     uint8_t* dst_out_seg = out_base + seg_u_off * (kUnitElems * kOutElemBytes);
 

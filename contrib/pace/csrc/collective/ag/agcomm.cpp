@@ -81,10 +81,15 @@ AGComm::AGComm(int rank, int num_ranks, int num_local_ranks, int unroll, int nvl
         int eff_unroll = unroll;
         if (num_sms > 0 && comm.topo.nvl_local_ranks >= 4) {
             const char* mb_env = std::getenv("PACE_AG_MM_PER_SM_MB");
+            const char* sr_env = std::getenv("PACE_AG_SIMPLE_RING");
+            const bool sring_active = (num_nodes == 1)
+                && !(sr_env != nullptr && (std::strcmp(sr_env, "0") == 0
+                     || std::strcmp(sr_env, "false") == 0 || std::strcmp(sr_env, "FALSE") == 0
+                     || std::strcmp(sr_env, "off") == 0 || std::strcmp(sr_env, "OFF") == 0));
             const bool nlr4_nvls_active = (comm.topo.nvl_local_ranks >= 8)
                 || (!mm_env_off && (!mm_env_auto || nlr4_mm_on));
             int per_sm_mb = (num_nodes == 1)
-                ? (nlr4_nvls_active ? 4 : 0)
+                ? ((nlr4_nvls_active || sring_active) ? 4 : 0)
                 : ((comm.topo.nvl_local_ranks >= 8) ? 4 : 0);
             if (mb_env != nullptr && mb_env[0] != '\0'
                 && std::strcmp(mb_env, "auto") != 0 && std::strcmp(mb_env, "AUTO") != 0) {

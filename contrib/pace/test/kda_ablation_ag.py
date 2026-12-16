@@ -24,6 +24,7 @@ ALL_KDA_ENV_KEYS = [
     "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK",
     "PACE_AG_SIMPLE_RING_BIDIR",
     "PACE_AG_SIMPLE_RING_THREADS",
+    "PACE_AG_SIMPLE_RING_POST_WARP",
     "PACE_AG_MULTIMEM",
     "PACE_AG_INTERNAL_MM_AUTO_ON",
     "PACE_AG_NLR4_MM_AUTO",
@@ -282,8 +283,8 @@ def bench_algbw(
 def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
     if topo == "nvl16":
         return [
-            ("W7_auto", {}),
-            ("W7_nvls_128m_2w_minpoll", {
+            ("W8_auto", {}),
+            ("W8_nvls_128m_minpoll", {
                 "PACE_AG_SIMPLE_RING": "0",
                 "PACE_AG_MULTIMEM": "1",
                 "PACE_AG_MM_PER_SM_MB": "4",
@@ -299,107 +300,97 @@ def get_candidates(topo: str) -> List[Tuple[str, Dict[str, Optional[str]]]]:
                 "PACE_AG_MM_NO_BARRIER": "0",
                 "PACE_AG_MM_MIN_POLL": "1",
             }),
-            ("W7_sring_64k_uni", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "64",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_128k_uni", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_256k_uni", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_64k_bidir", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "64",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_128k_bidir", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_128k_spc2_uni", {
+            ("W8_sring_128k_spc2_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
             }),
-            ("W7_sring_64k_640t", {
+            ("W8_sring_256k_spc2_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "64",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+            }),
+            ("W8_sring_512k_spc1_pw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+            }),
+            ("W8_sring_256k_bidir_pw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "1",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+            }),
+            ("W8_sring_256k_640t_pw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "640",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
             }),
         ]
     if topo == "nvl4":
         return [
-            ("W7_auto", {}),
-            ("W7_sring_64k_uni", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "64",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_128k_uni", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "0",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_256k_uni", {
+            ("W8_auto", {}),
+            ("W8_sring_256k_spc2_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+            }),
+            ("W8_sring_512k_spc1_pw1", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
             }),
-            ("W7_sring_64k_bidir", {
+            ("W8_sring_512k_spc2_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "64",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "512",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
             }),
-            ("W7_sring_128k_bidir", {
-                "PACE_AG_SIMPLE_RING": "1",
-                "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
-                "PACE_AG_SIMPLE_RING_BIDIR": "1",
-                "PACE_AG_SIMPLE_RING_THREADS": "512",
-            }),
-            ("W7_sring_256k_bidir", {
+            ("W8_sring_256k_bidir_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
-                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "1",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "1",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
             }),
-            ("W7_sring_128k_spc2_uni", {
+            ("W8_sring_128k_spc2_pw1", {
                 "PACE_AG_SIMPLE_RING": "1",
                 "PACE_AG_SIMPLE_RING_SLICE_KB": "128",
                 "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
                 "PACE_AG_SIMPLE_RING_BIDIR": "0",
                 "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "1",
+            }),
+            ("W8_sring_256k_pw0", {
+                "PACE_AG_SIMPLE_RING": "1",
+                "PACE_AG_SIMPLE_RING_SLICE_KB": "256",
+                "PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK": "2",
+                "PACE_AG_SIMPLE_RING_BIDIR": "0",
+                "PACE_AG_SIMPLE_RING_THREADS": "512",
+                "PACE_AG_SIMPLE_RING_POST_WARP": "0",
             }),
         ]
     if topo == "rdma2x4":

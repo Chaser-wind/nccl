@@ -1054,9 +1054,11 @@ std::string build_tma_source(
 struct AgSimpleRingConfig {
     bool enabled = false;
     size_t slice_bytes = 65536ull;
-    int slices_per_chunk = 1;
+    int slices_per_chunk = 2;
     int bidir = 0;
     int threads = 512;
+    int post_warp = 1;
+    int imap = AGCOMM_INPUT_DTYPE_MAPPING_NONE;
 };
 
 AgSimpleRingConfig resolve_ag_simple_ring_config(
@@ -1067,7 +1069,8 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
 {
     AgSimpleRingConfig cfg{};
     if (!single_node || num_local_ranks < 2 || !single_tensor
-        || input_dtype_mapping != AGCOMM_INPUT_DTYPE_MAPPING_NONE
+        || (input_dtype_mapping != AGCOMM_INPUT_DTYPE_MAPPING_NONE
+            && input_dtype_mapping != AGCOMM_INPUT_DTYPE_MAPPING_FP32_TO_BF16)
         || arch_major < 9 || single_tensor_bytes == 0ull) {
         return cfg;
     }
@@ -1077,8 +1080,7 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
         return cfg;
     }
     const size_t nvl_recv_area = static_cast<size_t>(nvl_ring) * slot_bytes;
-    constexpr size_t kRingSlots = 8ull;
-    if (nvl_recv_area < kRingSlots * 4096ull) {
+    if (nvl_recv_area < 4ull * 4096ull) {
         return cfg;
     }
     const size_t sig_end =
@@ -1120,11 +1122,30 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
     }
 
     cfg.enabled = true;
+    cfg.imap = input_dtype_mapping;
 
-    const size_t max_slice = (nvl_recv_area / kRingSlots) & ~size_t(31);
-    size_t req_slice = (total_gathered_bytes <= (96ull * 1024ull * 1024ull))
-        ? 65536ull
-        : 131072ull;
+    const char* pw_env = std::getenv("PACE_AG_SIMPLE_RING_POST_WARP");
+    cfg.post_warp = (!env_is_auto(pw_env) && env_is_false(pw_env)) ? 0 : 1;
+
+    const size_t max_slice = (nvl_recv_area / 4ull) & ~size_t(31);
+    size_t req_slice = 262144ull;
+    if (num_local_ranks >= 8) {
+        if (total_gathered_bytes <= (32ull * 1024ull * 1024ull)) {
+            req_slice = 65536ull;
+        } else if (total_gathered_bytes <= (128ull * 1024ull * 1024ull)) {
+            req_slice = 131072ull;
+        } else {
+            req_slice = 262144ull;
+        }
+    } else {
+        if (total_gathered_bytes <= (32ull * 1024ull * 1024ull)) {
+            req_slice = 131072ull;
+        } else if (total_gathered_bytes <= (96ull * 1024ull * 1024ull)) {
+            req_slice = 262144ull;
+        } else {
+            req_slice = 524288ull;
+        }
+    }
     const char* sl_env = std::getenv("PACE_AG_SIMPLE_RING_SLICE_KB");
     if (!env_is_auto(sl_env)) {
         const int kb = parse_env_int(sl_env, 0);
@@ -1136,12 +1157,14 @@ AgSimpleRingConfig resolve_ag_simple_ring_config(
         4096ull,
         std::min<size_t>(max_slice, std::min<size_t>(524288ull, req_slice & ~size_t(31))));
 
+    const int slots = (nvl_recv_area >= 8ull * cfg.slice_bytes) ? 8 : 4;
+    const int max_spc = slots / 2;
     const char* spc_env = std::getenv("PACE_AG_SIMPLE_RING_SLICES_PER_CHUNK");
     if (env_is_auto(spc_env)) {
-        cfg.slices_per_chunk = 1;
+        cfg.slices_per_chunk = std::min(max_spc, cfg.post_warp ? 2 : 1);
     } else {
-        const int spc = parse_env_int(spc_env, 1);
-        cfg.slices_per_chunk = (spc >= 4) ? 4 : ((spc >= 2) ? 2 : 1);
+        const int spc = parse_env_int(spc_env, 2);
+        cfg.slices_per_chunk = std::clamp(spc, 1, max_spc);
     }
 
     const char* bi_env = std::getenv("PACE_AG_SIMPLE_RING_BIDIR");
@@ -1167,6 +1190,8 @@ std::string build_simple_ring_source(
         "#define PACE_AG_SRING_SPC {}\n"
         "#define PACE_AG_SRING_BIDIR {}\n"
         "#define PACE_AG_SRING_THREADS {}\n"
+        "#define PACE_AG_SRING_POST_WARP {}\n"
+        "#define PACE_AG_SRING_IMAP {}\n"
         "constexpr int kNumLocalRanks = {};\n"
         "constexpr int kNumRanks = {};\n"
         "constexpr int kNumNodes = 1;\n"
@@ -1179,6 +1204,8 @@ std::string build_simple_ring_source(
         cfg.slices_per_chunk,
         cfg.bidir,
         cfg.threads,
+        cfg.post_warp,
+        cfg.imap,
         num_local_ranks,
         num_ranks,
         nvl_ring,
@@ -1449,20 +1476,22 @@ void allgather_ring_func(
         total_gathered_bytes);
     if (sring_cfg.enabled) {
         const std::string tag = std::format(
-            "pace_ag_sring_v1_nl{}_nr{}_r{}_sb{}_sl{}_spc{}_bi{}_th{}",
-            num_local_ranks, num_ranks, nvl_ring, slot_bytes,
+            "pace_ag_sring_v2_nl{}_nr{}_im{}_r{}_sb{}_sl{}_spc{}_bi{}_th{}_pw{}",
+            num_local_ranks, num_ranks, sring_cfg.imap, nvl_ring, slot_bytes,
             sring_cfg.slice_bytes, sring_cfg.slices_per_chunk,
-            sring_cfg.bidir, sring_cfg.threads);
+            sring_cfg.bidir, sring_cfg.threads, sring_cfg.post_warp);
         const std::string src = build_simple_ring_source(
             num_local_ranks, num_ranks, nvl_ring, rdma_ring, slot_bytes, sring_cfg);
         const auto kernel = rt.compile(tag, src);
+        const unsigned int total_threads = static_cast<unsigned int>(
+            sring_cfg.threads + (sring_cfg.post_warp ? 32 : 0));
         rt.launch(
             kernel,
             deep_jit::cuda::LaunchOptions{
                 .stream = static_cast<CUstream>(stream),
                 .num_smem_bytes = 0,
                 .grid_dim = dim3(static_cast<unsigned int>(num_blocks), 1, 1),
-                .block_dim = dim3(static_cast<unsigned int>(sring_cfg.threads), 1, 1),
+                .block_dim = dim3(total_threads, 1, 1),
                 .cooperative = false,
             },
             single_in_ptr,

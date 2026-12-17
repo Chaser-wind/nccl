@@ -11,6 +11,7 @@ This `contrib/` entry provides four communication engines:
 * **Reduce-Scatter (`RSComm`)** — FSDP/FSDP2 gradient reduce-scatter (multi-tensor list, `fp32`/`bf16` input/output conversion, `SUM`/`AVG`/`PREMUL_SUM` + pre/post scaling, NVLS hardware `multimem.ld_reduce`, and pipelined TMA/ThreadCopy Ring).
 * **Scatter-Gather (`SGComm`)** — Ulysses-CP All-to-All (`(S, H, D) ↔ (S/P, H·P, D)`) with a 4-warp hardware **3-D TMA** kernel supporting arbitrary 16-byte-aligned 3-D strided inputs (e.g. `qkv[:, 0, :, :]`, `qkv[:, :, 0, :]`, `(H, S, D).transpose(0, 1)`) at zero copy-in/copy-out overhead, plus 0-SM Copy-Engine + Host IB Verbs.
 * **Pipeline Parallelism & RL Weight Resharding (`PPComm`)** — True one-sided P2P (`send`, `recv`, `isend`, `irecv`, `send_recv`, `batch_isend_irecv`) over self-managed ring buffers (zero `ncclSend`/`ncclRecv`), supporting both **0-SM** (Copy-Engine + Host IB Verbs) and **SM-resident** (TMA/ThreadCopy + GPU-initiated one-sided GIN RDMA) modes, plus a deterministic **cross-parallelism RL weight resharding planner & executor** (`plan_reshard`, `reshard`).
+* **Unified Communicator (`PaceComm`, `PaceCap`)** — Single communicator initialized with a selectable capability subset (`PaceCap.AG | RS | SG | PP` or `("ag", "rs", ...)`), sharing ONE data buffer (`max` across enabled capabilities — saving **55%–67% HBM** vs separate comms), ONE `ncclComm`/`ncclWindow_t`/`multimem_ptr`/`ncclDevComm`, disjoint per-capability signal arenas & GIN signal bases, and automatic GPU-stream-resident drain + cross-rank `barrier()` on cross-collective buffer reuse (`6.5 μs` on `1×4 NVLink`, `22.4 μs` on `2×4 IB`, `48.8 μs` on `2×4 Pure RDMA`, zero overhead on same-collective calls).
 
 ## Maintainers
 
@@ -250,6 +251,34 @@ All four communicators inherit from `BaseComm` and expose:
 * Inspection properties: `p2p_domain_size`, `num_p2p_domains`, `nccl_lsa_team_size`, `get_stream()`, `capture()`, `destroy()`.
 
 ### Collective APIs
+
+#### 0. Unified `PaceComm` (`pace`)
+```python
+from pace import PaceComm, PaceCap
+from pace.pp import P2POp
+
+# Select any non-empty subset of {"ag", "rs", "sg", "pp"} or PaceCap flags.
+# Shares ONE data buffer (max across enabled caps, saving 55%–67% HBM),
+# ONE ncclComm / ncclWindow_t / multimem_ptr / ncclDevComm, and disjoint signal arenas.
+comm = PaceComm(
+    group,
+    num_local_ranks,
+    capabilities=PaceCap.ALL,   # or ("ag", "rs"), ("sg", "pp"), PaceCap.AG | PaceCap.RS
+    # Optional per-capability CommConfig overrides (defaults match standalone recommended configs):
+    # ag_config=..., rs_config=..., sg_config=..., pp_config=...
+)
+
+out_ag, _ = comm.all_gather(param_shard)
+# Switching collective (AG -> RS -> SG) automatically drains any no-exit-ack state
+# and runs a GPU-stream-resident cross-rank barrier before reusing the shared data buffer.
+out_rs, _ = comm.reduce_scatter(grad_full, red_op=dist.ReduceOp.AVG, out_dtype=torch.bfloat16)
+out_sg, _ = comm.scatter_gather(qkv, scatter_dim=0, gather_dim=1)
+
+# Explicit GPU barrier (also avoids double-barrier before the next collective or before PP P2P):
+comm.barrier()  # 6.5 us (1x4 NVL), 22.4 us (2x4 IB), 48.8 us (2x4 Pure RDMA)
+comm.batch_isend_irecv([P2POp("send", act, next_rank), P2POp("recv", recv_buf, prev_rank)])
+```
+Inspection properties: `capabilities`, `has_capability(cap)`, `shared_buffer_bytes`, `signal_arena_bytes`, `total_shared_memory_bytes`, `cap_buffer_bytes(cap)`, `barrier_count`, `active_capability`, `ag_num_sms`/`rs_num_sms`/`sg_num_sms`/`pp_num_sms`, `p2p_domain_size`, `gin_ctx_count`. Disabled capabilities raise `RuntimeError` immediately.
 
 #### 1. `AGComm` (`pace.ag`)
 ```python

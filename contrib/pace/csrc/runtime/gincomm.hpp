@@ -76,7 +76,10 @@ struct Transport {
     uint32_t gin_sigs = 0, gin_qps = 0;
     bool request_multimem = false;
     const char* multimem_env_name = nullptr;
+    std::string multimem_env_name_alt;  // Optional secondary env override (e.g. PACE_RS_MULTIMEM when primary is PACE_AG_MULTIMEM)
     bool gin_connection_full = false;
+    bool gin_full_optional = false;
+    bool gin_connection_full_granted = false;
     bool gin_optional = false;
     bool gin_allow_shared_ctx = false;
     bool gin_active = false;
@@ -100,6 +103,8 @@ struct CommBuffer {
     void *data_buffer = nullptr, *signal_buffer = nullptr;
     void *multimem_ptr = nullptr;
     size_t buffer_bytes = 0;
+    size_t signal_arena_bytes = SIGNAL_BYTES;           // Total signal bytes after buffer_bytes (default 4 MiB)
+    std::vector<size_t> extra_p2p_header_offsets;       // Extra byte offsets inside signal_arena_bytes that also receive p2p_ptrs[0..nvl_local_ranks-1]
     size_t scratch_bytes = 0;  // optional trailing area after signals; does not move ring or signal offsets
     ncclWindow_t gin_win = nullptr;
     void **p2p_ptrs = nullptr;
@@ -190,7 +195,7 @@ public:
     std::tuple<int64_t, int64_t, int64_t> GetStream() const;
 
     // Single symmetric allocation per rank: [data rings | signals | optional scratch].
-    size_t GetSharedMemoryBytes() const { return buffer.buffer_bytes + SIGNAL_BYTES + buffer.scratch_bytes; }
+    size_t GetSharedMemoryBytes() const { return buffer.buffer_bytes + buffer.signal_arena_bytes + buffer.scratch_bytes; }
 
     int Connect(pybind11::bytearray head_info);
 

@@ -117,6 +117,7 @@ def get_extension_gin_cpp():
         'csrc/collective/pp/ppcomm.cpp',
         'csrc/collective/pp/pp_ib_backend.cpp',
         'csrc/collective/pp/pp_sm.cpp',
+        'csrc/collective/pacecomm.cpp',
         'csrc/device/sync.cpp',
     ]
     include_dirs = [

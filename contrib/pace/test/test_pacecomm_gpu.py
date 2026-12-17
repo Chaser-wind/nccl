@@ -602,7 +602,10 @@ def run_test_3_interleaved_stress(
         rs_f32_shard = _aligned_shard_elems(nbytes, 4, world_size, align)
         rs_f32_in = torch.randn((world_size, rs_f32_shard), dtype=torch.float32, device="cuda", generator=gen)
         rs_f32_ref = torch.empty(rs_f32_shard, dtype=torch.float32, device="cuda")
-        dist.reduce_scatter_tensor(rs_f32_ref, rs_f32_in.view(-1), op=dist.ReduceOp.AVG, group=group)
+        # Compute SUM / world_size for reference (NCCL_P2P_DISABLE=1 + SHM_DISABLE=1 has a known
+        # NCCL ReduceOp.AVG quirk on small FP32 tensors where NCCL returns unscaled SUM).
+        dist.reduce_scatter_tensor(rs_f32_ref, rs_f32_in.view(-1), op=dist.ReduceOp.SUM, group=group)
+        rs_f32_ref.div_(float(world_size))
         rs_f32_out, evt = comm.reduce_scatter(
             rs_f32_in,
             red_op=dist.ReduceOp.AVG,
@@ -768,7 +771,10 @@ def run_test_4_barrier_and_latency(
         f"[rank {rank}] DOUBLE BARRIER detected on AG->barrier()->RS! count={comm.barrier_count} vs {c0 + 5}"
     )
 
-    # 5. Cross-cap RS -> PP (+1) and PP -> AG (+1)
+    # 5. Cross-cap RS -> barrier() -> PP (+1, zero auto-barrier on PP so subset-rank P2P cannot deadlock)
+    #    and PP -> AG (+1 automatic barrier when returning to a full collective)
+    comm.barrier()
+    assert int(comm.barrier_count) == c0 + 6
     comm.batch_isend_irecv([
         P2POp("send", s_fwd, nxt),
         P2POp("recv", r_prv, prv),

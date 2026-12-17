@@ -173,16 +173,44 @@ bool nccl_nvls_disabled_by_env() {
     return env != nullptr && std::strcmp(env, "0") == 0;
 }
 
-bool single_node_policy_wants_multimem(const char* env_name, int num_ranks) {
-    const char* env = (env_name != nullptr) ? std::getenv(env_name) : nullptr;
+enum class MultimemEnvState { Auto, On, Off };
+
+MultimemEnvState parse_multimem_env_state(const char* env_name) {
+    const char* env = (env_name != nullptr && env_name[0] != '\0') ? std::getenv(env_name) : nullptr;
     if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
-        return num_ranks >= 8;
+        return MultimemEnvState::Auto;
     }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0 ||
         std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return MultimemEnvState::On;
+    }
+    return MultimemEnvState::Off;
+}
+
+bool multimem_disabled_by_cap_envs(const char* env_name, const std::string& alt_env_name) {
+    const MultimemEnvState primary = parse_multimem_env_state(env_name);
+    if (alt_env_name.empty()) {
+        return primary == MultimemEnvState::Off;
+    }
+    const MultimemEnvState alt = parse_multimem_env_state(alt_env_name.c_str());
+    return primary == MultimemEnvState::Off && alt == MultimemEnvState::Off;
+}
+
+bool single_node_policy_wants_multimem(const char* env_name, const std::string& alt_env_name, int num_ranks) {
+    const MultimemEnvState primary = parse_multimem_env_state(env_name);
+    if (alt_env_name.empty()) {
+        if (primary == MultimemEnvState::On) return true;
+        if (primary == MultimemEnvState::Off) return false;
+        return num_ranks >= 8;
+    }
+    const MultimemEnvState alt = parse_multimem_env_state(alt_env_name.c_str());
+    if (primary == MultimemEnvState::On || alt == MultimemEnvState::On) {
         return true;
     }
-    return false;
+    if (primary == MultimemEnvState::Off && alt == MultimemEnvState::Off) {
+        return false;
+    }
+    return num_ranks >= 8;
 }
 
 int resolve_positive_int_env(const char* name, int default_val) {
@@ -387,7 +415,6 @@ int Comm::Connect(pybind11::bytearray head_info) {
     // in the IPC path). Don't assert > 0 here — it's still 0 at this point.
     const int num_nodes = topo.num_ranks / topo.num_local_ranks;
     const int local_rank = topo.rank % topo.num_local_ranks;
-    constexpr size_t signal_bytes = SIGNAL_BYTES;
 
     // Buffer allocation policy: use the cheap cudaMalloc + cudaIpc path ONLY on
     // a single physical node with no sub-node p2p_domain_size override AND when
@@ -403,7 +430,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
         (topo.num_ranks >= 2) &&
         !multimem_disabled_by_env() &&
         !nccl_nvls_disabled_by_env() &&
-        single_node_policy_wants_multimem(transport.multimem_env_name, topo.num_ranks) &&
+        single_node_policy_wants_multimem(transport.multimem_env_name, transport.multimem_env_name_alt, topo.num_ranks) &&
         device_supports_multicast(topo.cuda_device_id);
     buffer.use_ipc_path = single_node_no_override && !single_node_wants_nvls;
 
@@ -419,6 +446,9 @@ int Comm::Connect(pybind11::bytearray head_info) {
         topo.nvl_local_ranks = topo.num_ranks;
         topo.n_lsa_teams = 1;
         if (post_connect_fn) post_connect_fn();
+        if (buffer.signal_arena_bytes < SIGNAL_BYTES) {
+            buffer.signal_arena_bytes = SIGNAL_BYTES;
+        }
 
         CUDACHECK(cudaMalloc(&buffer.data_buffer, GetSharedMemoryBytes()));
         buffer.signal_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(buffer.data_buffer) + buffer.buffer_bytes);
@@ -547,6 +577,9 @@ int Comm::Connect(pybind11::bytearray head_info) {
         // are authoritative. Sizes buffer_bytes + gin_sigs + host_cord_mode
         // based on the real values.
         if (post_connect_fn) post_connect_fn();
+        if (buffer.signal_arena_bytes < SIGNAL_BYTES) {
+            buffer.signal_arena_bytes = SIGNAL_BYTES;
+        }
 
         const ZeroSmRdmaBackend eff_backend =
             resolve_zero_sm_rdma_backend(transport.zero_sm_rdma_backend_req);
@@ -558,12 +591,15 @@ int Comm::Connect(pybind11::bytearray head_info) {
         bool wants_gin =
             (topo.n_lsa_teams > 1) &&
             (transport.gin_sigs > 0 || transport.gin_qps > 0);
+        bool effective_gin_full = transport.gin_connection_full;
+        transport.gin_connection_full_granted = false;
         const bool wants_multimem =
             transport.request_multimem &&
             props_supports_multimem(props) &&
             (topo.nvl_local_ranks == topo.nccl_lsa_team_size) &&
             (topo.nvl_local_ranks >= 2) &&
-            !multimem_disabled_by_env();
+            !multimem_disabled_by_env() &&
+            !multimem_disabled_by_cap_envs(transport.multimem_env_name, transport.multimem_env_name_alt);
 
         // Pre-validate GIN stride compatibility before allocating / registering
         // memory when GIN is definitely going to be used (not skipped by
@@ -573,9 +609,24 @@ int Comm::Connect(pybind11::bytearray head_info) {
             try {
                 configure_gin_connection(
                     props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
-                    transport.gin_connection_full);
+                    effective_gin_full);
             } catch (...) {
-                if (transport.gin_optional) {
+                if (effective_gin_full && transport.gin_full_optional) {
+                    effective_gin_full = false;
+                    try {
+                        configure_gin_connection(
+                            props, gin_reqs_probe, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
+                            false);
+                    } catch (...) {
+                        if (transport.gin_optional) {
+                            wants_gin = false;
+                        } else {
+                            NcclCommRegistry::instance().release(topo.topo_key);
+                            transport.global_comm = nullptr;
+                            throw;
+                        }
+                    }
+                } else if (transport.gin_optional) {
                     wants_gin = false;
                 } else {
                     NcclCommRegistry::instance().release(topo.topo_key);
@@ -749,7 +800,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 try {
                     configure_gin_connection(
                         props, reqs, topo.nvl_local_ranks, topo.nccl_lsa_team_size,
-                        transport.gin_connection_full);
+                        effective_gin_full);
                 } catch (...) {
                     free(buffer.p2p_ptrs);
                     buffer.p2p_ptrs = nullptr;
@@ -808,6 +859,7 @@ int Comm::Connect(pybind11::bytearray head_info) {
                 }
                 if (create_gin) {
                     transport.gin_active = true;
+                    transport.gin_connection_full_granted = effective_gin_full;
                     if (transport.dev_comm.ginSignalCount < signal_count) {
                         printf("[rank %d]: ginSignalCount %d is less than signal_count %lu\n", topo.rank, transport.dev_comm.ginSignalCount, signal_count);
                         HOST_ASSERT(transport.dev_comm.ginSignalCount >= signal_count);
@@ -835,8 +887,16 @@ int Comm::Connect(pybind11::bytearray head_info) {
     // target the same signal_buffer and must not race. Synchronize launch.kstream
     // before Connect() returns so an immediate synchronous collective launched on
     // compute_stream never races against signal_buffer / p2p_ptrs initialization.
+    const size_t signal_bytes = buffer.signal_arena_bytes;
+    const size_t p2p_bytes = static_cast<size_t>(topo.nvl_local_ranks) * sizeof(void*);
+    HOST_ASSERT(p2p_bytes <= signal_bytes);
     CUDACHECK(cudaMemsetAsync(buffer.signal_buffer, 0, signal_bytes, launch.kstream));
-    CUDACHECK(cudaMemcpyAsync(buffer.signal_buffer, buffer.p2p_ptrs, topo.nvl_local_ranks * sizeof(void*), cudaMemcpyHostToDevice, launch.kstream));
+    CUDACHECK(cudaMemcpyAsync(buffer.signal_buffer, buffer.p2p_ptrs, p2p_bytes, cudaMemcpyHostToDevice, launch.kstream));
+    for (size_t off : buffer.extra_p2p_header_offsets) {
+        HOST_ASSERT(off + p2p_bytes <= signal_bytes);
+        void* dst = reinterpret_cast<uint8_t*>(buffer.signal_buffer) + off;
+        CUDACHECK(cudaMemcpyAsync(dst, buffer.p2p_ptrs, p2p_bytes, cudaMemcpyHostToDevice, launch.kstream));
+    }
     CUDACHECK(cudaStreamSynchronize(launch.kstream));
 
     // Kernel-arg marshaling buffers (skipped for comms that drive kernels

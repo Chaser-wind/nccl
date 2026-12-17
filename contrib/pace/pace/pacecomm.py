@@ -708,7 +708,7 @@ class PaceComm(BaseComm):
     # Scatter-Gather (SG)
     # ------------------------------------------------------------------
 
-    _STRIDE_ALIGN = SGComm._STRIDE_ALIGN
+    _STRIDE_ALIGN = getattr(SGComm, "_STRIDE_ALIGN", 16)
 
     def _validate_sg_input(self, t: torch.Tensor, idx: int) -> None:
         if t.is_contiguous():

@@ -275,11 +275,12 @@ def _load_pacecap_from_source(src_path: Path) -> Tuple[Any, Callable[[Any], Any]
         rs_mod = _FlexStubModule("pace.rs")
         rs_mod.RSComm = type("RSComm", (), {})
         sg_mod = _FlexStubModule("pace.sg")
-        sg_mod.SGComm = type("SGComm", (), {})
+        sg_mod.SGComm = type("SGComm", (), {"_STRIDE_ALIGN": 16})
         pp_mod = _FlexStubModule("pace.pp")
         pp_mod.PPComm = type("PPComm", (), {})
         pp_mod.P2POp = type("P2POp", (), {})
         pp_mod.ReshardPlan = type("ReshardPlan", (), {})
+        pp_mod.LoadBalanceMode = type("LoadBalanceMode", (), {"NODE_AWARE": "node_aware", "UNIFORM": "uniform"})
 
         sys.modules["torch"] = torch_mod
         sys.modules["torch.cuda"] = cuda_mod
@@ -1091,6 +1092,7 @@ def _write_cpp_stub_headers(stub: Path) -> None:
         "CUresult cuGetErrorName(CUresult, const char**);\n"
         "CUresult cuDeviceGet(CUdevice*, int);\n"
         "CUresult cuDeviceGetAttribute(int*, CUdevice_attribute, CUdevice);\n"
+        "struct CUtensorMap { unsigned long long opaque[16]; };\n"
         "CUresult cuStreamBatchMemOp(CUstream, unsigned int, CUstreamBatchMemOpParams*, unsigned int);\n"
     )
     (stub / "cuda_runtime_api.h").write_text(

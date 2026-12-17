@@ -173,7 +173,8 @@ void scattergather_drain_ack_func(
     ncclDevComm dev_comm,
     int num_sms,
     cudaStream_t stream,
-    int gin_split_ctx_override = -1);
+    int gin_split_ctx_override = -1,
+    uint32_t gin_sig_base = 0);
 
 void scattergatherfunc(
     std::vector<TensorLayout> layouts,
@@ -203,7 +204,8 @@ void scattergatherfunc(
     void* peer_scratch = nullptr,
     ZeroSmHostCord* host_cord = nullptr,
     cudaStream_t host_sync_stream = nullptr,
-    cudaStream_t c2_ack_relay_stream = nullptr);
+    cudaStream_t c2_ack_relay_stream = nullptr,
+    uint32_t gin_sig_base = 0);
 
 void scattergather_kernel_func(
     uint64_t* args_host,
@@ -228,7 +230,8 @@ void scattergather_kernel_func(
     uint64_t in_D_bytes = 0,
     int gin_split_ctx_override = -1,
     SgNoExitAckState* no_exit_ack_state = nullptr,
-    SgHostCache* host_cache = nullptr);
+    SgHostCache* host_cache = nullptr,
+    uint32_t gin_sig_base = 0);
 
 }  // namespace pace
 

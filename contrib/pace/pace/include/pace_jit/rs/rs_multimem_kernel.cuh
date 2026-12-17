@@ -876,8 +876,10 @@ pace_reduce_scatter_multimem(
     const int rdma_prev_node = (node_id == 0) ? (kNumNodes - 1) : (node_id - 1);
     const int rdma_next_peer = rdma_next_node * kNumLocalRanks + local_rank;
     const int rdma_prev_peer = rdma_prev_node * kNumLocalRanks + local_rank;
-    const uint32_t rdma_data_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
-    const uint32_t rdma_ack_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
+    const uint32_t rdma_data_sig_idx =
+        static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
+    const uint32_t rdma_ack_sig_idx =
+        static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
 
     auto wait_all_final_acks = [&](uint64_t total_steps) {
         const uint64_t drain_cnt = (total_steps < static_cast<uint64_t>(kMmNvlRing))

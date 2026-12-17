@@ -12,6 +12,10 @@
 #include <pace_jit/mem.cuh>
 #include <pace_jit/comm.cuh>
 
+#ifndef PACE_AG_GIN_SIG_BASE
+#define PACE_AG_GIN_SIG_BASE 0u
+#endif
+
 namespace pace_jit::ag {
 
 // Device-side layout mirror of ag_zero_sm.cpp's mem_layout.
@@ -133,7 +137,7 @@ pace_ag_zero_sm_cord_kernel(
                     for (int node = 0; node < num_nodes; ++node) {
                         if (node == node_id) continue;
                         LOOP_READ_GIN_SIGNAL_64GE(
-                            wait_slot, gin.readSignal(num_nodes + node),
+                            wait_slot, gin.readSignal(static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(num_nodes + node)),
                             node * num_local_ranks + local_rank, lane_id);
                     }
                 }
@@ -149,14 +153,14 @@ pace_ag_zero_sm_cord_kernel(
                     gin.put(world, next_node * num_local_ranks + local_rank,
                             gin_win, layout.rdma_recv_offset(node_id, pending_slot - 1) + qp_offset,
                             gin_win, layout.rdma_send_offset(pending_slot - 1) + qp_offset,
-                            per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(node_id)});
+                            per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(node_id)});
                 } else {
                     for (int node = 0; node < num_nodes; ++node) {
                         if (node == node_id) continue;
                         gin.put(world, node * num_local_ranks + local_rank,
                                 gin_win, layout.rdma_recv_offset(node_id, pending_slot - 1) + qp_offset,
                                 gin_win, layout.rdma_send_offset(pending_slot - 1) + qp_offset,
-                                per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(node_id)});
+                                per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(node_id)});
                     }
                 }
             }
@@ -179,7 +183,7 @@ pace_ag_zero_sm_cord_kernel(
                     const int node = (node_id - hop + num_nodes) % num_nodes;
                     if (lane_id < GIN_QPS) {
                         LOOP_READ_GIN_SIGNAL_64GE(
-                            wait_slot, gin.readSignal(node),
+                            wait_slot, gin.readSignal(static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(node)),
                             node * num_local_ranks + local_rank, lane_id);
                     }
                     __syncwarp();
@@ -188,7 +192,7 @@ pace_ag_zero_sm_cord_kernel(
                             gin.put(world, next_node * num_local_ranks + local_rank,
                                     gin_win, layout.rdma_recv_offset(node, wait_slot - 1) + qp_offset,
                                     gin_win, layout.rdma_recv_offset(node, wait_slot - 1) + qp_offset,
-                                    per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(node)});
+                                    per_qp_bytes, ncclGin_SignalInc{static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(node)});
                         }
                         __syncwarp();
                     }
@@ -198,7 +202,7 @@ pace_ag_zero_sm_cord_kernel(
                     if (node == node_id) continue;
                     if (lane_id < GIN_QPS) {
                         LOOP_READ_GIN_SIGNAL_64GE(
-                            wait_slot, gin.readSignal(node),
+                            wait_slot, gin.readSignal(static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(node)),
                             node * num_local_ranks + local_rank, lane_id);
                     }
                     __syncwarp();
@@ -222,7 +226,7 @@ pace_ag_zero_sm_cord_kernel(
                     for (int node = 0; node < num_nodes; ++node) {
                         if (node == node_id) continue;
                         LOOP_READ_GIN_SIGNAL_64GE(
-                            wait_slot, gin.readSignal(num_nodes + node),
+                            wait_slot, gin.readSignal(static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(num_nodes + node)),
                             node * num_local_ranks + local_rank, lane_id);
                     }
                 }
@@ -256,7 +260,7 @@ pace_ag_zero_sm_cord_kernel(
                 for (int node = 0; node < num_nodes; ++node) {
                     if (node == node_id) continue;
                     gin.signal(world, node * num_local_ranks + local_rank,
-                               ncclGin_SignalInc{static_cast<uint32_t>(num_nodes + node_id)});
+                               ncclGin_SignalInc{static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + static_cast<uint32_t>(num_nodes + node_id)});
                 }
             }
             __syncwarp();

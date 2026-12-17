@@ -181,6 +181,8 @@ struct PPBatchParams {
     uint64_t* gin_req_buf = nullptr;
     uint64_t inter_eff_sub_slot_bytes = 0;
     uint64_t inter_slot_bytes = 0;
+    uint32_t gin_sig_base = 0;
+    uint32_t _pad_gin_sig_base = 0;
 };
 
 // Compute SM intra-domain sub-slot layout ensuring sub_slot_bytes is 32B-aligned,
@@ -249,6 +251,7 @@ struct PPSmBatchInput {
     ncclWindow_t gin_win = nullptr;
     uint64_t* gin_seq_buf = nullptr;
     uint64_t* gin_req_buf = nullptr;
+    uint32_t gin_sig_base = 0;
 
     std::vector<uint64_t>* inter_send_seq = nullptr;
     std::vector<uint64_t>* inter_recv_seq = nullptr;

@@ -207,10 +207,10 @@ pace_sg_thread_multinode_kernel(
                static_cast<size_t>(sm_id) * num_nodes + N;
     };
 
-    auto rdma_ready_sig_w_index = [&]() { return static_cast<uint32_t>(sm_id * num_nodes + node_id); };
-    auto rdma_ready_sig_r_index = [&](const int& src_node) { return static_cast<uint32_t>(sm_id * num_nodes + src_node); };
-    auto rdma_picked_sig_w_index = [&]() { return static_cast<uint32_t>(num_sms * num_nodes + sm_id * num_nodes + node_id); };
-    auto rdma_picked_sig_r_index = [&](const int& dst_node) { return static_cast<uint32_t>(num_sms * num_nodes + sm_id * num_nodes + dst_node); };
+    auto rdma_ready_sig_w_index = [&]() { return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(sm_id * num_nodes + node_id); };
+    auto rdma_ready_sig_r_index = [&](const int& src_node) { return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(sm_id * num_nodes + src_node); };
+    auto rdma_picked_sig_w_index = [&]() { return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_sms * num_nodes + sm_id * num_nodes + node_id); };
+    auto rdma_picked_sig_r_index = [&](const int& dst_node) { return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_sms * num_nodes + sm_id * num_nodes + dst_node); };
 
     auto peer_send_st_ptr = [&](const size_t& slot, const int& dst_rank) -> float4* {
         const int dst_node = dst_rank / num_local_ranks;

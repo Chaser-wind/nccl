@@ -1037,6 +1037,7 @@ struct SGZeroSmGraphKey {
     int num_local_ranks = 0;
     int num_ranks = 0;
     bool uses_host_cord = false;
+    uint32_t gin_sig_base = 0;
     // Per-tensor geometry: [src_X, src_Y, src_Z, dst_X, dst_Y, dst_Z, src_row_stride]
     std::vector<size_t> geom;
 
@@ -1050,6 +1051,7 @@ struct SGZeroSmGraphKey {
                num_local_ranks == o.num_local_ranks &&
                num_ranks == o.num_ranks &&
                uses_host_cord == o.uses_host_cord &&
+               gin_sig_base == o.gin_sig_base &&
                geom == o.geom;
     }
 };
@@ -1068,6 +1070,7 @@ struct SGZeroSmGraphKeyHash {
         mix(h, std::hash<int>()(k.num_local_ranks));
         mix(h, std::hash<int>()(k.num_ranks));
         mix(h, std::hash<bool>()(k.uses_host_cord));
+        mix(h, std::hash<uint32_t>()(k.gin_sig_base));
         for (size_t g : k.geom) mix(h, std::hash<size_t>()(g));
         return h;
     }
@@ -1125,7 +1128,8 @@ static SGZeroSmGraphKey make_sg_zero_sm_graph_key(
     int rdma_ring,
     int num_local_ranks,
     int num_ranks,
-    bool uses_host_cord) {
+    bool uses_host_cord,
+    uint32_t gin_sig_base) {
     SGZeroSmGraphKey key;
     key.signal_buffer = signal_buffer;
     key.peer_scratch = peer_scratch;
@@ -1136,6 +1140,7 @@ static SGZeroSmGraphKey make_sg_zero_sm_graph_key(
     key.num_local_ranks = num_local_ranks;
     key.num_ranks = num_ranks;
     key.uses_host_cord = uses_host_cord;
+    key.gin_sig_base = gin_sig_base;
     key.geom.reserve(static_cast<size_t>(key.num_tensors) * 7);
     for (int i = 0; i < key.num_tensors; ++i) {
         key.geom.push_back(layouts[i].get_X());
@@ -1149,11 +1154,18 @@ static SGZeroSmGraphKey make_sg_zero_sm_graph_key(
     return key;
 }
 
-static std::shared_ptr<deep_jit::cuda::Kernel> compile_sg_zero_sm_cord_kernel() {
+static std::shared_ptr<deep_jit::cuda::Kernel> compile_sg_zero_sm_cord_kernel(uint32_t gin_sig_base) {
     auto& rt = pace::jit::get_runtime();
-    return rt.compile(
-        "pace_sg_zero_sm_cord",
-        "#include <pace_jit/sg/sg_zero_sm_cord_kernel.cuh>\n");
+    if (gin_sig_base == 0u) {
+        return rt.compile(
+            "pace_sg_zero_sm_cord",
+            "#include <pace_jit/sg/sg_zero_sm_cord_kernel.cuh>\n");
+    }
+    const std::string tag = "pace_sg_zero_sm_cord_gb" + std::to_string(gin_sig_base);
+    const std::string src =
+        "#define PACE_SG_GIN_SIG_BASE " + std::to_string(gin_sig_base) + "u\n"
+        "#include <pace_jit/sg/sg_zero_sm_cord_kernel.cuh>\n";
+    return rt.compile(tag, src);
 }
 
 static void launch_sg_zero_sm_cord_kernel(
@@ -1214,13 +1226,14 @@ static SGZeroSmGraphCache* capture_sg_zero_sm_graph(
     cudaStream_t c2_stream,
     ZeroSmHostCord* host_cord,
     cudaStream_t host_sync_stream,
-    cudaStream_t c2_ack_relay_stream) {
+    cudaStream_t c2_ack_relay_stream,
+    uint32_t gin_sig_base) {
     auto cache = std::make_unique<SGZeroSmGraphCache>();
     const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
 
     // Compile cord kernel BEFORE entering CUDA stream capture (gin_cord fallback only).
     if (!sched.is_single_node && !use_host_cord) {
-        cache->cord_kernel = compile_sg_zero_sm_cord_kernel();
+        cache->cord_kernel = compile_sg_zero_sm_cord_kernel(gin_sig_base);
         static thread_local cudaStream_t cap_stream = nullptr;
         if (!cap_stream) {
             CUDACHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
@@ -1409,7 +1422,8 @@ static void execute_sg_zero_sm_direct(
     cudaStream_t c2_stream,
     ZeroSmHostCord* host_cord,
     cudaStream_t host_sync_stream,
-    cudaStream_t c2_ack_relay_stream) {
+    cudaStream_t c2_ack_relay_stream,
+    uint32_t gin_sig_base) {
     const size_t base_gslot = total_send_slots;
     const bool use_host_cord = (host_cord != nullptr) && !sched.is_single_node;
     if (!sched.is_single_node) {
@@ -1422,7 +1436,7 @@ static void execute_sg_zero_sm_direct(
                 (void)sg_walk_c2_ack_relay(emit_ack, sched, ml, host_cord, base_gslot);
             }
         } else {
-            auto cord_kernel = compile_sg_zero_sm_cord_kernel();
+            auto cord_kernel = compile_sg_zero_sm_cord_kernel(gin_sig_base);
             launch_sg_zero_sm_cord_kernel(
                 cord_kernel, stream, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring,
                 base_gslot, static_cast<size_t>(sched.send_times), sched.last_slot_bytes,
@@ -1473,7 +1487,8 @@ void scattergatherfunc(
     void* peer_scratch,
     ZeroSmHostCord* host_cord,
     cudaStream_t host_sync_stream,
-    cudaStream_t c2_ack_relay_stream) {
+    cudaStream_t c2_ack_relay_stream,
+    uint32_t gin_sig_base) {
     (void)gin_buffer;
     if (num_sms > 0) {
         printf("[rank %d]: scattergatherfunc num_sms > 0 is not implemented yet\n", rank);
@@ -1505,7 +1520,8 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+            gin_sig_base);
         return;
     }
 
@@ -1515,7 +1531,8 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+            gin_sig_base);
         return;
     }
     CUDACHECK(cudaStreamIsCapturing(c1_stream, &cs_status));
@@ -1523,7 +1540,8 @@ void scattergatherfunc(
         execute_sg_zero_sm_direct(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+            gin_sig_base);
         return;
     }
     if (sched.dual_stream) {
@@ -1532,7 +1550,8 @@ void scattergatherfunc(
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                gin_sig_base);
             return;
         }
     }
@@ -1542,7 +1561,8 @@ void scattergatherfunc(
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                gin_sig_base);
             return;
         }
         CUDACHECK(cudaStreamIsCapturing(c2_ack_relay_stream, &cs_status));
@@ -1550,7 +1570,8 @@ void scattergatherfunc(
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                gin_sig_base);
             return;
         }
     }
@@ -1560,19 +1581,22 @@ void scattergatherfunc(
         SGZeroSmGraphCache* fresh = capture_sg_zero_sm_graph(
             sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
             capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-            c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+            c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+            gin_sig_base);
         if (!fresh) {
             execute_sg_zero_sm_direct(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                gin_sig_base);
             return;
         }
         active.reset(fresh);
     } else {
         SGZeroSmGraphKey key = make_sg_zero_sm_graph_key(
             layouts, rlayouts, src_row_strides, signal_buffer, peer_scratch,
-            unroll, nvl_ring, rdma_ring, num_local_ranks, num_ranks, use_host_cord);
+            unroll, nvl_ring, rdma_ring, num_local_ranks, num_ranks, use_host_cord,
+            gin_sig_base);
         {
             std::lock_guard<std::mutex> lock(g_sg_zero_sm_graph_cache_mutex);
             auto it = g_sg_zero_sm_graph_cache.find(key);
@@ -1582,12 +1606,14 @@ void scattergatherfunc(
             SGZeroSmGraphCache* fresh = capture_sg_zero_sm_graph(
                 sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, base_gslot,
                 capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                gin_sig_base);
             if (!fresh) {
                 execute_sg_zero_sm_direct(
                     sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                     capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                    gin_sig_base);
                 return;
             }
             std::shared_ptr<SGZeroSmGraphCache> ours(fresh);
@@ -1608,7 +1634,8 @@ void scattergatherfunc(
                     execute_sg_zero_sm_direct(
                         sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                         capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                        stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                        stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                        gin_sig_base);
                     return;
                 }
             }
@@ -1633,7 +1660,8 @@ void scattergatherfunc(
                 execute_sg_zero_sm_direct(
                     sched, ml, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring, total_send_slots,
                     capture_round_n, rank, num_local_ranks, num_ranks, mparam, dev_comm,
-                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream);
+                    stream, c1_stream, c2_stream, host_cord, host_sync_stream, c2_ack_relay_stream,
+                    gin_sig_base);
                 return;
             }
         }
@@ -1667,7 +1695,8 @@ void scattergather_drain_ack_func(
     ncclDevComm dev_comm,
     int num_sms,
     cudaStream_t stream,
-    int gin_split_ctx_override) {
+    int gin_split_ctx_override,
+    uint32_t gin_sig_base) {
     if (num_sms <= 0 || num_ranks <= 1 || gin_buffer == nullptr || signal_buffer == nullptr) {
         return;
     }
@@ -1697,10 +1726,16 @@ void scattergather_drain_ack_func(
     if (gin_split_ctx != 0) {
         tag << "_sc1";
     }
+    if (gin_sig_base > 0u) {
+        tag << "_gb" << gin_sig_base;
+    }
     const std::string tag_str = tag.str();
     HOST_ASSERT(tag_str.size() < 140);
 
     std::ostringstream src;
+    if (gin_sig_base > 0u) {
+        src << "#define PACE_SG_GIN_SIG_BASE " << gin_sig_base << "u\n";
+    }
     src << "#define PACE_SG_DRAIN_NLR " << num_local_ranks << "\n"
         << "#define PACE_SG_DRAIN_NUM_NODES " << num_nodes << "\n"
         << "#define PACE_SG_DRAIN_GIN_OPT " << gin_opt << "\n"
@@ -1858,7 +1893,8 @@ void scattergather_kernel_func(
     uint64_t in_D_bytes,
     int gin_split_ctx_override,
     SgNoExitAckState* no_exit_ack_state,
-    SgHostCache* host_cache) {
+    SgHostCache* host_cache,
+    uint32_t gin_sig_base) {
     if (num_tensors == 0) return;
 
     const int num_nodes = num_ranks / num_local_ranks;
@@ -1958,7 +1994,7 @@ void scattergather_kernel_func(
              no_exit_ack_state->last_layout_tag != next_layout_tag)) {
             scattergather_drain_ack_func(
                 gin_buffer, signal_buffer, rank, num_local_ranks, num_ranks,
-                dev_comm, num_sms, stream, gin_split_ctx_override);
+                dev_comm, num_sms, stream, gin_split_ctx_override, gin_sig_base);
             no_exit_ack_state->dirty = false;
         }
         no_exit_ack_state->last_mode = next_mode;
@@ -2220,10 +2256,16 @@ void scattergather_kernel_func(
                 if (ack_coalesce > 1) {
                     tag << "_ac" << ack_coalesce;
                 }
+                if (gin_sig_base > 0u) {
+                    tag << "_gb" << gin_sig_base;
+                }
                 const std::string dt_tag_str = tag.str();
-                HOST_ASSERT(dt_tag_str.size() < 96);
+                HOST_ASSERT(dt_tag_str.size() < 140);
 
                 std::ostringstream src;
+                if (gin_sig_base > 0u) {
+                    src << "#define PACE_SG_GIN_SIG_BASE " << gin_sig_base << "u\n";
+                }
                 src << "#define PACE_SG_DT_NLR " << num_local_ranks << "\n"
                     << "#define PACE_SG_DT_NUM_NODES " << num_nodes << "\n"
                     << "#define PACE_SG_DT_SCATTER_DIM " << scatter_dim << "\n"
@@ -3040,9 +3082,15 @@ void scattergather_kernel_func(
                             tag << "_" << rdma_shard_slot_kb;
                         }
                     }
+                    if (gin_sig_base > 0u) {
+                        tag << "_gb" << gin_sig_base;
+                    }
                     const std::string tma_tag_str = tag.str();
-                    HOST_ASSERT(tma_tag_str.size() < 96);
+                    HOST_ASSERT(tma_tag_str.size() < 140);
                     std::ostringstream src;
+                    if (gin_sig_base > 0u) {
+                        src << "#define PACE_SG_GIN_SIG_BASE " << gin_sig_base << "u\n";
+                    }
                     src << "#define PACE_SG_TMA3D_NLR " << num_local_ranks << "\n"
                         << "#define PACE_SG_TMA3D_NUM_NODES " << num_nodes << "\n"
                         << "#define PACE_SG_TMA3D_SCATTER_DIM " << scatter_dim << "\n"
@@ -3167,7 +3215,13 @@ void scattergather_kernel_func(
                     << "_sd" << scatter_dim
                     << "_m" << tma_mode
                     << "_s" << flat_stages;
+                if (gin_sig_base > 0u) {
+                    tag << "_gb" << gin_sig_base;
+                }
                 std::ostringstream src;
+                if (gin_sig_base > 0u) {
+                    src << "#define PACE_SG_GIN_SIG_BASE " << gin_sig_base << "u\n";
+                }
                 src << "#define PACE_SG_TMA_NLR " << num_local_ranks << "\n"
                     << "#define PACE_SG_TMA_NUM_NODES " << num_nodes << "\n"
                     << "#define PACE_SG_TMA_SCATTER_DIM " << scatter_dim << "\n"
@@ -3311,8 +3365,14 @@ void scattergather_kernel_func(
         << "_lz" << (mn_log_z ? 1 : 0)
         << "_sd" << scatter_dim
         << "_gsh" << (any_general_strided_h ? 1 : 0);
+    if (gin_sig_base > 0u) {
+        tag << "_gb" << gin_sig_base;
+    }
 
     std::ostringstream src;
+    if (gin_sig_base > 0u) {
+        src << "#define PACE_SG_GIN_SIG_BASE " << gin_sig_base << "u\n";
+    }
     src << "#define PACE_SG_F8 " << (f8_aligned ? 1 : 0) << "\n"
         << "#define PACE_SG_SINGLE_NODE " << (is_single_node ? 1 : 0) << "\n"
         << "#define PACE_SG_FLAT " << flat_mode << "\n"

@@ -76,7 +76,8 @@ void allgather_ring_func(
     cudaStream_t stream,
     int arrival_sig_base = 0, int cuda_device_id = 0,
     int kernel_backend = 0,
-    void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
+    void* multimem_ptr = nullptr, size_t buffer_bytes = 0,
+    uint32_t gin_sig_base = 0);
 
 bool drain_ag_sring_if_dirty(
     void* gin_buffer,

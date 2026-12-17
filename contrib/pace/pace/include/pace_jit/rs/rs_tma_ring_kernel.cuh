@@ -1750,8 +1750,10 @@ pace_reduce_scatter_tma_ring(
         ncclGin gin_rx = rs_make_gin_split<kGinOpt, kGinSplitCtx>(devComm, sm_id, true);
         ncclTeam world = ncclTeamWorld(devComm);
 
-        const uint32_t dir_data_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
-        const uint32_t dir_ack_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
+        const uint32_t dir_data_sig_idx =
+            static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
+        const uint32_t dir_ack_sig_idx =
+            static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
         uint64_t* dir_step_ptr = reinterpret_cast<uint64_t*>(
             reinterpret_cast<uint8_t*>(gmem_barrier) + kRsRdmaDirectSigOffset) + sm_id;
 
@@ -1802,8 +1804,10 @@ pace_reduce_scatter_tma_ring(
 
             const size_t tid = static_cast<size_t>(threadIdx.x);
             const uint32_t dir_ooo_base =
+                static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) +
                 static_cast<uint32_t>(alloc_sms * (kWG + 1) * 2 + sm_id * kNumNodes);
             const uint32_t dir_slot_ack_base =
+                static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) +
                 static_cast<uint32_t>(alloc_sms * ((kWG + 1) * 2 + kNumNodes) + sm_id * 4);
             uint64_t* ooo_step_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms);
             uint64_t* ooo_layout_ptr = dir_step_ptr + static_cast<size_t>(alloc_sms) * 4ULL;
@@ -2310,6 +2314,7 @@ pace_reduce_scatter_tma_ring(
         };
 
         const uint32_t pipe_sig_base =
+            static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) +
             static_cast<uint32_t>((kWG + 1) * 2 * alloc_sms + kNumNodes * alloc_sms + sm_id * 4);
         const bool use_two_slot_pipe =
             kRdmaDirectPipe && (kRdmaDirectSubKb > 0) && (dir_ring == 2ULL) && (num_segs >= 2ULL) &&
@@ -5009,9 +5014,12 @@ pace_reduce_scatter_tma_ring(
             static_assert(!kRdmaDirect || (kNumNodes > 1 && kNumLocalRanks == 1 && kNumNodes <= 16 && kTmaWG == 1),
                           "RS 1-Hop Direct-Push RDMA requires pure RDMA with N <= 16 and kTmaWG == 1");
             constexpr int kDirPeers = (kNumNodes > 1) ? (kNumNodes - 1) : 1;
-            const uint32_t dir_data_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
-            const uint32_t dir_ack_sig_idx = static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
+            const uint32_t dir_data_sig_idx =
+                static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2);
+            const uint32_t dir_ack_sig_idx =
+                static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((alloc_sms * kWG + sm_id) * 2 + 1);
             const uint32_t dir_ooo_base =
+                static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) +
                 static_cast<uint32_t>(alloc_sms * (kWG + 1) * 2 + sm_id * kNumNodes);
             const uint32_t dir_ooo_ack_idx = dir_ooo_base + static_cast<uint32_t>(kDirPeers);
             const uint32_t eff_ack_sig_idx = kRdmaOoo ? dir_ooo_ack_idx : dir_ack_sig_idx;

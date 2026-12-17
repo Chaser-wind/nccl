@@ -10,6 +10,10 @@
 #include <pace_jit/math.cuh>
 #include <pace_jit/mem.cuh>
 
+#ifndef PACE_SG_GIN_SIG_BASE
+#define PACE_SG_GIN_SIG_BASE 0u
+#endif
+
 namespace pace_sg_cord {
 
 class SgCordMemLayout {
@@ -137,7 +141,7 @@ pace_sg_zero_sm_cord_kernel(
                         const size_t qp_offset = static_cast<size_t>(lane_id) * per_qp_bytes;
                         gin.put(world, target, gin_win, dst_base + qp_offset,
                                 gin_win, src_base + qp_offset, per_qp_bytes,
-                                ncclGin_SignalInc{static_cast<uint32_t>(node_id)});
+                                ncclGin_SignalInc{static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(node_id)});
                     } else {
                         const size_t per_qp_bytes = clamped_sub_bytes / GIN_QPS;
                         const size_t qp_offset = static_cast<size_t>(lane_id) * per_qp_bytes;
@@ -149,7 +153,7 @@ pace_sg_zero_sm_cord_kernel(
                             } else {
                                 gin.put(world, target, gin_win, dst_base + sub_off,
                                         gin_win, src_base + sub_off, per_qp_bytes,
-                                        ncclGin_SignalInc{static_cast<uint32_t>(node_id)});
+                                        ncclGin_SignalInc{static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(node_id)});
                             }
                         }
                     }
@@ -164,7 +168,8 @@ pace_sg_zero_sm_cord_kernel(
             if (lane_id < GIN_QPS) {
                 for (int N = 0; N < num_nodes; ++N) {
                     if (N == node_id) continue;
-                    LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(num_nodes + N),
+                    LOOP_READ_GIN_SIGNAL_64GE(wait_slot,
+                                              gin.readSignal(static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_nodes + N)),
                                               N * num_local_ranks + local_rank, lane_id);
                 }
             }
@@ -184,7 +189,8 @@ pace_sg_zero_sm_cord_kernel(
             if (lane_id < GIN_QPS) {
                 for (int N = 0; N < num_nodes; ++N) {
                     if (N == node_id) continue;
-                    LOOP_READ_GIN_SIGNAL_64GE(wait_slot, gin.readSignal(N),
+                    LOOP_READ_GIN_SIGNAL_64GE(wait_slot,
+                                              gin.readSignal(static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(N)),
                                               N * num_local_ranks + local_rank, lane_id);
                 }
             }
@@ -212,7 +218,7 @@ pace_sg_zero_sm_cord_kernel(
                 for (int N = 0; N < num_nodes; ++N) {
                     if (N == node_id) continue;
                     gin.signal(world, N * num_local_ranks + local_rank,
-                               ncclGin_SignalInc{static_cast<uint32_t>(num_nodes + node_id)});
+                               ncclGin_SignalInc{static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_nodes + node_id)});
                 }
             }
             __syncwarp();

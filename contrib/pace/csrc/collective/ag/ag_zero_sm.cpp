@@ -75,11 +75,18 @@ static int estimate_ag_zero_sm_graph_nodes(
     return cord + send_times * batch_per_slot + pieces * memcpys_per_piece;
 }
 
-static std::shared_ptr<deep_jit::cuda::Kernel> compile_ag_zero_sm_cord_kernel() {
+static std::shared_ptr<deep_jit::cuda::Kernel> compile_ag_zero_sm_cord_kernel(uint32_t gin_sig_base) {
     auto& rt = pace::jit::get_runtime();
-    return rt.compile(
-        "pace_ag_zero_sm_cord",
-        "#include <pace_jit/ag/ag_zero_sm_cord_kernel.cuh>\n");
+    if (gin_sig_base == 0u) {
+        return rt.compile(
+            "pace_ag_zero_sm_cord",
+            "#include <pace_jit/ag/ag_zero_sm_cord_kernel.cuh>\n");
+    }
+    const std::string tag = "pace_ag_zero_sm_cord_gb" + std::to_string(gin_sig_base);
+    const std::string src =
+        "#define PACE_AG_GIN_SIG_BASE " + std::to_string(gin_sig_base) + "u\n"
+        "#include <pace_jit/ag/ag_zero_sm_cord_kernel.cuh>\n";
+    return rt.compile(tag, src);
 }
 
 static void launch_ag_zero_sm_cord_kernel(
@@ -136,6 +143,7 @@ struct AGZeroSmGraphKey {
     int num_ranks;
     bool use_ring;
     bool uses_host_cord;
+    uint32_t gin_sig_base;
     std::vector<size_t> tensor_bytes;
 
     bool operator==(const AGZeroSmGraphKey& o) const {
@@ -149,6 +157,7 @@ struct AGZeroSmGraphKey {
             && num_ranks == o.num_ranks
             && use_ring == o.use_ring
             && uses_host_cord == o.uses_host_cord
+            && gin_sig_base == o.gin_sig_base
             && tensor_bytes == o.tensor_bytes;
     }
 };
@@ -168,6 +177,7 @@ struct AGZeroSmGraphKeyHash {
         mix(h, std::hash<int>()(k.num_ranks));
         mix(h, std::hash<bool>()(k.use_ring));
         mix(h, std::hash<bool>()(k.uses_host_cord));
+        mix(h, std::hash<uint32_t>()(k.gin_sig_base));
         for (size_t b : k.tensor_bytes) mix(h, std::hash<size_t>()(b));
         return h;
     }
@@ -219,7 +229,7 @@ static AGZeroSmGraphKey make_ag_zero_sm_graph_key(
     uint64_t* args_cpu, int num_tensors, void* signal_buffer,
     int unroll, int nvl_ring, int rdma_ring,
     int num_local_ranks, int num_ranks, bool use_ring, void* peer_scratch,
-    bool uses_host_cord) {
+    bool uses_host_cord, uint32_t gin_sig_base) {
     AGZeroSmGraphKey key;
     key.peer_scratch = peer_scratch;
     key.signal_buffer = signal_buffer;
@@ -231,6 +241,7 @@ static AGZeroSmGraphKey make_ag_zero_sm_graph_key(
     key.num_ranks = num_ranks;
     key.use_ring = use_ring;
     key.uses_host_cord = uses_host_cord;
+    key.gin_sig_base = gin_sig_base;
     key.tensor_bytes.resize(num_tensors);
     for (int i = 0; i < num_tensors; ++i) {
         key.tensor_bytes[i] = static_cast<size_t>(args_cpu[4 * i + 1]);
@@ -246,7 +257,8 @@ static void execute_ag_zero_sm_without_graph(
     CUstreamBatchMemOpParams* mparam, ncclDevComm dev_comm,
     cudaStream_t stream, cudaStream_t copy_stream, bool use_ring,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream);
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base);
 
 class mem_layout {
     void** ptrs;
@@ -332,7 +344,8 @@ static AGZeroSmGraphCache* capture_ag_zero_sm_graph(
     CUstreamBatchMemOpParams* mparam, ncclDevComm dev_comm,
     cudaStream_t stream, cudaStream_t copy_stream, bool use_ring,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream);
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base);
 
 static CUresult update_ag_zero_sm_exec(
     uint64_t* args_cpu, int num_tensors,
@@ -351,7 +364,8 @@ void allgather_zero_sm_func(
     cudaStream_t stream, cudaStream_t copy_stream, bool use_ring, bool use_graph,
     bool force_graph_capture, int min_graph_nodes, void* peer_scratch,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream) {
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base) {
     (void)gin_buffer;
     const int send_times = ag_zero_sm_send_times(args_cpu, num_tensors, unroll);
     if (send_times <= 0) return;
@@ -387,13 +401,13 @@ void allgather_zero_sm_func(
             args_cpu, num_tensors, gin_win, peer_scratch, signal_buffer, p2p_ptrs,
             unroll, nvl_ring, rdma_ring, total_send_slots, capture_round_n, rank,
             num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream, use_ring,
-            host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream);
+            host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream, gin_sig_base);
         if (!fresh) goto default_call;
         active.reset(fresh);
     } else {
         key = make_ag_zero_sm_graph_key(
             args_cpu, num_tensors, signal_buffer, unroll, nvl_ring, rdma_ring,
-            num_local_ranks, num_ranks, use_ring, peer_scratch, use_host_cord);
+            num_local_ranks, num_ranks, use_ring, peer_scratch, use_host_cord, gin_sig_base);
         {
             std::lock_guard<std::mutex> lock(g_ag_zero_sm_graph_cache_mutex);
             auto it = g_ag_zero_sm_graph_cache.find(key);
@@ -405,7 +419,7 @@ void allgather_zero_sm_func(
                 args_cpu, num_tensors, gin_win, peer_scratch, signal_buffer, p2p_ptrs,
                 unroll, nvl_ring, rdma_ring, total_send_slots, capture_round_n, rank,
                 num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream, use_ring,
-                host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream);
+                host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream, gin_sig_base);
             if (!fresh) goto default_call;
             std::shared_ptr<AGZeroSmGraphCache> ours(fresh);
             std::lock_guard<std::mutex> lock(g_ag_zero_sm_graph_cache_mutex);
@@ -453,7 +467,7 @@ default_call:
         args_cpu, num_tensors, gin_win, peer_scratch, signal_buffer, p2p_ptrs,
         unroll, nvl_ring, rdma_ring, total_send_slots, capture_round_n, rank,
         num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream, use_ring,
-        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream);
+        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream, gin_sig_base);
 }
 
 struct AgZeroSmWorkPiece {
@@ -804,7 +818,8 @@ static void execute_ag_zero_sm_core(
     CUstreamBatchMemOpParams* mparam, ncclDevComm dev_comm,
     cudaStream_t stream, cudaStream_t copy_stream, bool launch_cord_kernel, bool use_ring,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream) {
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base) {
 
     const bool is_single_node = (num_local_ranks == num_ranks);
     const bool use_host_cord = (host_cord != nullptr) && !is_single_node;
@@ -826,7 +841,7 @@ static void execute_ag_zero_sm_core(
                 (void)ag_zero_sm_walk_recv_relay(emit_recv, layout, host_cord, base_slot, send_times, node_id, local_rank, num_nodes);
             }
         } else {
-            const auto cord_kernel = compile_ag_zero_sm_cord_kernel();
+            const auto cord_kernel = compile_ag_zero_sm_cord_kernel(gin_sig_base);
             launch_ag_zero_sm_cord_kernel(
                 cord_kernel, stream, gin_win, signal_buffer, unroll, nvl_ring, rdma_ring,
                 base_slot, send_times, capture_round_n, rank, num_local_ranks, num_ranks,
@@ -922,7 +937,8 @@ static AGZeroSmGraphCache* capture_ag_zero_sm_graph(
     CUstreamBatchMemOpParams* mparam, ncclDevComm dev_comm,
     cudaStream_t stream, cudaStream_t copy_stream, bool use_ring,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream) {
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base) {
 
     auto cache = std::make_unique<AGZeroSmGraphCache>();
     const bool is_single_node = (num_local_ranks == num_ranks);
@@ -932,7 +948,7 @@ static AGZeroSmGraphCache* capture_ag_zero_sm_graph(
     if (!is_single_node && !use_host_cord) {
         // Compile the JIT cord kernel BEFORE beginning stream capture so NVCC /
         // cuLibraryLoadData never run while a stream is in capture mode.
-        cache->cord_kernel = compile_ag_zero_sm_cord_kernel();
+        cache->cord_kernel = compile_ag_zero_sm_cord_kernel(gin_sig_base);
 
         static thread_local cudaStream_t cap_stream = nullptr;
         if (!cap_stream) {
@@ -984,7 +1000,7 @@ static AGZeroSmGraphCache* capture_ag_zero_sm_graph(
         unroll, nvl_ring, rdma_ring, total_send_slots, send_times, capture_round_n,
         rank, num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream,
         false /* launch_cord_kernel */, use_ring,
-        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream);
+        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream, gin_sig_base);
 
     CUDACHECK(cudaStreamEndCapture(copy_stream, &cache->graph));
     if (cache->graph) {
@@ -1039,7 +1055,8 @@ static void execute_ag_zero_sm_without_graph(
     CUstreamBatchMemOpParams* mparam, ncclDevComm dev_comm,
     cudaStream_t stream, cudaStream_t copy_stream, bool use_ring,
     ZeroSmHostCord* host_cord, cudaStream_t host_sync_stream,
-    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream) {
+    cudaStream_t ack_relay_stream, cudaStream_t recv_relay_stream,
+    uint32_t gin_sig_base) {
 
     const int send_times = ag_zero_sm_send_times(args_cpu, num_tensors, unroll);
 
@@ -1048,7 +1065,7 @@ static void execute_ag_zero_sm_without_graph(
         unroll, nvl_ring, rdma_ring, total_send_slots, send_times, capture_round_n,
         rank, num_local_ranks, num_ranks, mparam, dev_comm, stream, copy_stream,
         true /* launch_cord_kernel */, use_ring,
-        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream);
+        host_cord, host_sync_stream, ack_relay_stream, recv_relay_stream, gin_sig_base);
     total_send_slots += static_cast<size_t>(send_times);
 }
 

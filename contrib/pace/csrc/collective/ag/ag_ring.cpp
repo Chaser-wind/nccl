@@ -390,7 +390,7 @@ size_t resolve_ag_rdma_direct_max_bytes(bool single_node, int num_local_ranks, i
 
 bool ag_rdma_direct_fits(
     int num_nodes, int rdma_ring, size_t slot_bytes, int num_blocks, int active_sms,
-    int arrival_sig_base, int gin_signal_count, size_t& out_slot_bytes)
+    int arrival_sig_base, int gin_signal_count, uint32_t gin_sig_base, size_t& out_slot_bytes)
 {
     if (num_nodes < 2 || num_nodes > AG_RDMA_DIRECT_MAX_NODES || rdma_ring < 1 || active_sms < 1) {
         return false;
@@ -410,8 +410,10 @@ bool ag_rdma_direct_fits(
         static_cast<size_t>(num_blocks) * 2ull * static_cast<size_t>(AG_RING_MAX_WG);
     const size_t direct_sigs =
         static_cast<size_t>(active_sms) * static_cast<size_t>(2 * num_nodes);
-    const size_t need_sigs = base_ring_sigs + direct_sigs;
-    if (arrival_sig_base > 0 && static_cast<size_t>(arrival_sig_base) < need_sigs) {
+    const size_t need_sigs = static_cast<size_t>(gin_sig_base) + base_ring_sigs + direct_sigs;
+    if (arrival_sig_base > 0
+        && static_cast<size_t>(arrival_sig_base) >= static_cast<size_t>(gin_sig_base)
+        && static_cast<size_t>(arrival_sig_base) < need_sigs) {
         return false;
     }
     if (gin_signal_count < 0 || static_cast<size_t>(gin_signal_count) < need_sigs) {
@@ -895,9 +897,13 @@ AgMmConfig resolve_ag_mm_config(
 std::string build_multimem_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
     bool single_tensor, int imap, int nvl_ring, int rdma_ring, size_t slot_bytes,
-    const AgMmConfig& mm_cfg)
+    const AgMmConfig& mm_cfg, uint32_t gin_sig_base)
 {
-    return std::format(
+    std::string prefix;
+    if (gin_sig_base > 0u) {
+        prefix = std::format("#define PACE_AG_GIN_SIG_BASE {}u\n", gin_sig_base);
+    }
+    return prefix + std::format(
         "#include <cstddef>\n"
         "#define PACE_AG_MM_IMAP {}\n"
         "#define PACE_AG_MM_TMA {}\n"
@@ -1017,9 +1023,13 @@ std::string build_tma_source(
     bool use_hypernode_direct, size_t direct_slot_cap_bytes, int direct_opt,
     int ring_l2_hot, int ring_bidir_dual, int rdma_gin_opt,
     int direct_batch, int ring_win, bool use_rdma_direct, int rdma_direct_sig_base,
-    bool use_peer_pull, int peer_pull_cwg)
+    bool use_peer_pull, int peer_pull_cwg, uint32_t gin_sig_base)
 {
-    return std::format(
+    std::string prefix;
+    if (gin_sig_base > 0u) {
+        prefix = std::format("#define PACE_AG_GIN_SIG_BASE {}u\n", gin_sig_base);
+    }
+    return prefix + std::format(
         "#include <cstddef>\n"
         "#define PACE_AG_HAS_SINGLE_TENSOR 1\n"
         "#define PACE_AG_HAS_HYPERNODE_DIRECT 1\n"
@@ -1511,9 +1521,13 @@ std::string build_thread_source(
     int num_local_ranks, int num_ranks, int num_nodes, bool single_node,
     bool single_tensor, int imap, int nvl_ring, int rdma_ring,
     size_t slot_bytes, bool aligned16, bool use_f8, bool use_bidirectional, int wg,
-    bool use_hypernode_direct)
+    bool use_hypernode_direct, uint32_t gin_sig_base)
 {
-    return std::format(
+    std::string prefix;
+    if (gin_sig_base > 0u) {
+        prefix = std::format("#define PACE_AG_GIN_SIG_BASE {}u\n", gin_sig_base);
+    }
+    return prefix + std::format(
         "#include <cstddef>\n"
         "#define PACE_AG_HAS_HYPERNODE_DIRECT 1\n"
         "constexpr int kNumLocalRanks = {};\n"
@@ -1607,7 +1621,8 @@ void allgather_ring_func(
     int num_sms, cudaStream_t stream,
     int arrival_sig_base, int cuda_device_id,
     int kernel_backend,
-    void* multimem_ptr, size_t buffer_bytes)
+    void* multimem_ptr, size_t buffer_bytes,
+    uint32_t gin_sig_base)
 {
     HOST_ASSERT(num_local_ranks >= 1);
     HOST_ASSERT(num_ranks >= 1 && (num_ranks % num_local_ranks) == 0);
@@ -1777,7 +1792,7 @@ void allgather_ring_func(
             arch_major, single_node, single_tensor, input_dtype_mapping,
             num_local_ranks, nvl_ring, slot_bytes, avail_smem, total_f4,
             mm_active_sms, dev_comm.ginContextCount);
-        const std::string tag = std::format(
+        std::string tag = std::format(
             "pace_ag_multimem_v10_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_tma{}_cm{}_ck{}_ps{}_cs{}_mr{}_gr{}_po{}_l2{}_go{}_nb{}_mp{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes,
@@ -1785,9 +1800,12 @@ void allgather_ring_func(
             mm_cfg.prod_stages, mm_cfg.cons_stages, mm_cfg.mm_ring,
             mm_cfg.gray, mm_cfg.prod_out, mm_cfg.l2_hot, mm_cfg.gin_opt,
             mm_cfg.no_barrier, mm_cfg.min_poll);
+        if (gin_sig_base > 0u) {
+            tag += std::format("_gb{}", gin_sig_base);
+        }
         const std::string src = build_multimem_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
-            input_dtype_mapping, nvl_ring, rdma_ring, slot_bytes, mm_cfg);
+            input_dtype_mapping, nvl_ring, rdma_ring, slot_bytes, mm_cfg, gin_sig_base);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -1952,7 +1970,7 @@ void allgather_ring_func(
         const bool use_rdma_direct = want_rdma_direct
             && ag_rdma_direct_fits(
                 num_nodes, rdma_ring, slot_bytes, num_blocks, active_sms,
-                arrival_sig_base, dev_comm.ginSignalCount, rdma_direct_slot_bytes);
+                arrival_sig_base, dev_comm.ginSignalCount, gin_sig_base, rdma_direct_slot_bytes);
         const int rdma_direct_sig_base = use_rdma_direct
             ? (num_blocks * 2 * AG_RING_MAX_WG)
             : 0;
@@ -2015,20 +2033,23 @@ void allgather_ring_func(
                 tma_wg, ring_bidir_dual != 0, ring_win, slot_f4, active_per_sm_f4_max);
         }
 
-        const std::string tag = std::format(
+        std::string tag = std::format(
             "pace_ag_tma_ring_v7_nl{}_nr{}_st{}_r{}_{}_sb{}_cb{}_stg{}_wg{}_bi{}_hd{}_dsc{}_do{}_db{}_l2{}_bd{}_rw{}_go{}_rd{}_rsb{}_pp{}_pcwg{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, nvl_ring, rdma_ring, slot_bytes,
             chunk_bytes, stages, tma_wg, use_bidirectional ? 1 : 0, use_hypernode_direct ? 1 : 0,
             direct_slot_cap_bytes, direct_opt, direct_batch, ring_l2_hot, ring_bidir_dual,
             ring_win, rdma_gin_opt, use_rdma_direct ? 1 : 0, rdma_direct_sig_base,
             use_peer_pull ? 1 : 0, peer_pull_cwg);
+        if (gin_sig_base > 0u) {
+            tag += std::format("_gb{}", gin_sig_base);
+        }
         const std::string src = build_tma_source(
             num_local_ranks, num_ranks, num_nodes, single_node, single_tensor,
             nvl_ring, rdma_ring, slot_bytes, chunk_bytes, stages, tma_wg,
             use_bidirectional, use_hypernode_direct, direct_slot_cap_bytes, direct_opt,
             ring_l2_hot, ring_bidir_dual, rdma_gin_opt,
             direct_batch, ring_win, use_rdma_direct, rdma_direct_sig_base,
-            use_peer_pull, peer_pull_cwg);
+            use_peer_pull, peer_pull_cwg, gin_sig_base);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,
@@ -2073,17 +2094,20 @@ void allgather_ring_func(
             ? 1
             : (use_hypernode_direct ? 2 : (single_node ? 4 : rdma_wg));
 
-        const std::string tag = std::format(
+        std::string tag = std::format(
             "pace_ag_thread_ring_v2_nl{}_nr{}_st{}_im{}_r{}_{}_sb{}_a{}_f8{}_bi{}_wg{}_hd{}",
             num_local_ranks, num_ranks, single_tensor ? 1 : 0, input_dtype_mapping,
             nvl_ring, rdma_ring, slot_bytes,
             aligned16 ? 1 : 0, use_f8 ? 1 : 0, use_bidirectional ? 1 : 0, wg,
             use_hypernode_direct ? 1 : 0);
+        if (gin_sig_base > 0u) {
+            tag += std::format("_gb{}", gin_sig_base);
+        }
         const std::string src = build_thread_source(
             num_local_ranks, num_ranks, num_nodes, single_node,
             single_tensor, input_dtype_mapping, nvl_ring, rdma_ring,
             slot_bytes, aligned16, use_f8, use_bidirectional, wg,
-            use_hypernode_direct);
+            use_hypernode_direct, gin_sig_base);
         const auto kernel = rt.compile(tag, src);
         rt.launch(
             kernel,

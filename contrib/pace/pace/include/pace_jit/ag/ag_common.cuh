@@ -37,25 +37,33 @@ constexpr int kAgImapFp32ToBf16 = 1;
 // consecutive calls on the same AGComm can freely switch backends without mismatch.
 constexpr int kAgMaxWG = 4;
 
+#ifndef PACE_AG_GIN_SIG_BASE
+#define PACE_AG_GIN_SIG_BASE 0u
+#endif
+
 // Per-(SM, WG) GIN signal indices for multi-node rail-aligned RDMA ring.
 constexpr uint32_t kAgGinSigsPerWg = 2;
 
 __device__ __forceinline__ uint32_t rdma_data_sig_idx(uint32_t sm_id, uint32_t wg = 0u) {
-    return (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 0u;
+    return static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE)
+        + (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 0u;
 }
 
 __device__ __forceinline__ uint32_t rdma_ack_sig_idx(uint32_t sm_id, uint32_t wg = 0u) {
-    return (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 1u;
+    return static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE)
+        + (sm_id * static_cast<uint32_t>(kAgMaxWG) + wg) * kAgGinSigsPerWg + 1u;
 }
 
 __device__ __forceinline__ uint32_t rdma_direct_data_sig_idx(
     uint32_t sig_base, uint32_t sm_id, int num_nodes, int sender_rank) {
-    return sig_base + sm_id * static_cast<uint32_t>(2 * num_nodes) + static_cast<uint32_t>(sender_rank);
+    return static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + sig_base
+        + sm_id * static_cast<uint32_t>(2 * num_nodes) + static_cast<uint32_t>(sender_rank);
 }
 
 __device__ __forceinline__ uint32_t rdma_direct_ack_sig_idx(
     uint32_t sig_base, uint32_t sm_id, int num_nodes, int peer_rank) {
-    return sig_base + sm_id * static_cast<uint32_t>(2 * num_nodes)
+    return static_cast<uint32_t>(PACE_AG_GIN_SIG_BASE) + sig_base
+        + sm_id * static_cast<uint32_t>(2 * num_nodes)
         + static_cast<uint32_t>(num_nodes) + static_cast<uint32_t>(peer_rank);
 }
 

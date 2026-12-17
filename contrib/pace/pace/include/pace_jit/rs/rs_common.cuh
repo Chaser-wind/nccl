@@ -322,14 +322,18 @@ __device__ __forceinline__ uint64_t* rs_ring_layout_ptr(
     return base + 3 * num_sms * kWG + (sm_id * kWG + wg);
 }
 
+#ifndef PACE_RS_GIN_SIG_BASE
+#define PACE_RS_GIN_SIG_BASE 0u
+#endif
+
 template <int kWG>
 __device__ __forceinline__ uint32_t rs_inter_data_sig_idx(int sm_id, int wg) {
-    return static_cast<uint32_t>((sm_id * kWG + wg) * 2);
+    return static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((sm_id * kWG + wg) * 2);
 }
 
 template <int kWG>
 __device__ __forceinline__ uint32_t rs_inter_ack_sig_idx(int sm_id, int wg) {
-    return static_cast<uint32_t>((sm_id * kWG + wg) * 2 + 1);
+    return static_cast<uint32_t>(PACE_RS_GIN_SIG_BASE) + static_cast<uint32_t>((sm_id * kWG + wg) * 2 + 1);
 }
 
 template <size_t kSlotBytes, int kNvlRing, bool kUseWG, int kWG>

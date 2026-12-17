@@ -20,6 +20,10 @@
 
 #define SG_MAX_TENSORS 64
 
+#ifndef PACE_SG_GIN_SIG_BASE
+#define PACE_SG_GIN_SIG_BASE 0u
+#endif
+
 #define SG_DEBUG_RECORD_TS_AND_BATCH(batch) \
     do { \
         if (debug_buf != nullptr && blockIdx.x == 0 && threadIdx.x < 2) { \

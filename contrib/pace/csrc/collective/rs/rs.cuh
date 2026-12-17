@@ -41,7 +41,22 @@ void reduce_scatter_func(const int& type, const int& red_op,
     ncclDevComm devComm, const int num_sms, cudaStream_t stream,
     int arrival_sig_base = 0, int cuda_device_id = 0,
     int kernel_backend = 0,
-    void* multimem_ptr = nullptr, size_t buffer_bytes = 0);
+    void* multimem_ptr = nullptr, size_t buffer_bytes = 0,
+    uint32_t gin_sig_base = 0);
+
+bool drain_rs_if_dirty(
+    void* gin_win_ptr,
+    int* gmem_barrier,
+    int round_n,
+    int rank,
+    int num_local_ranks,
+    int num_ranks,
+    ncclDevComm dev_comm,
+    int cuda_device_id,
+    cudaStream_t stream,
+    uint32_t gin_sig_base = 0);
+
+void clear_rs_dirty(void* gmem_barrier);
 
 }
 

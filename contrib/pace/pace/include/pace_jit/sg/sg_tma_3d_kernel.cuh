@@ -762,16 +762,16 @@ pace_sg_tma_3d_kernel(
     };
 
     auto rdma_ready_sig_w_index = [&]() -> uint32_t {
-        return static_cast<uint32_t>(sm_id * kNumNodes + node_id);
+        return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(sm_id * kNumNodes + node_id);
     };
     auto rdma_ready_sig_r_index = [&](int src_node) -> uint32_t {
-        return static_cast<uint32_t>(sm_id * kNumNodes + src_node);
+        return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(sm_id * kNumNodes + src_node);
     };
     auto rdma_picked_sig_w_index = [&]() -> uint32_t {
-        return static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + node_id);
+        return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + node_id);
     };
     auto rdma_picked_sig_r_index = [&](int dst_node) -> uint32_t {
-        return static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + dst_node);
+        return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + dst_node);
     };
 
     auto peer_send_st_ptr = [&](int dst_node, size_t slot, int dst_local, size_t sub_stride = 0) -> uint8_t* {
@@ -2113,10 +2113,10 @@ pace_sg_tma_3d_kernel(
                     return reinterpret_cast<const uint8_t*>(gin_win_ptr) + send_area + my_sm_base +
                            (gslot_v % static_cast<size_t>(R)) * shard_slot_stride;
                 };
-                const uint32_t sig_ready_w = remote_sm_id * kNumNodes + static_cast<uint32_t>(node_id);
-                const uint32_t sig_ready_r = sm_id * kNumNodes + static_cast<uint32_t>(peer_node);
-                const uint32_t sig_picked_w = num_sms * kNumNodes + remote_sm_id * kNumNodes + static_cast<uint32_t>(node_id);
-                const uint32_t sig_picked_r = num_sms * kNumNodes + sm_id * kNumNodes + static_cast<uint32_t>(peer_node);
+                const uint32_t sig_ready_w = static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + remote_sm_id * kNumNodes + static_cast<uint32_t>(node_id);
+                const uint32_t sig_ready_r = static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + sm_id * kNumNodes + static_cast<uint32_t>(peer_node);
+                const uint32_t sig_picked_w = static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + num_sms * kNumNodes + remote_sm_id * kNumNodes + static_cast<uint32_t>(node_id);
+                const uint32_t sig_picked_r = static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) + num_sms * kNumNodes + sm_id * kNumNodes + static_cast<uint32_t>(peer_node);
 
                 if (warp_id == 0) {
                     if (lane_id == 0) {

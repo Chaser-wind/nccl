@@ -516,6 +516,8 @@ void PPSmExecutor::launch_batch(const PPSmBatchInput& in, const at::cuda::CUDASt
     params.inter_slot_bytes = static_cast<uint64_t>(eff_inter_slot_bytes);
     params.rank = static_cast<int32_t>(in.rank);
     params.intra_active_sms = static_cast<int32_t>(in.intra_active_sms);
+    params.gin_sig_base = in.gin_sig_base;
+    params._pad_gin_sig_base = 0u;
 
     if (use_inline_send) {
         const auto& op = (*in.intra_sends)[0];

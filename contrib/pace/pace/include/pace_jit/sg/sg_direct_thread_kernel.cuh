@@ -432,17 +432,21 @@ extern "C" __global__ __launch_bounds__(pace_sg_dt::kNumThreads, 1) void pace_sg
     };
 
     auto rdma_ready_sig_w_index = [&]() -> ncclGinSignal_t {
-        return static_cast<ncclGinSignal_t>(sm_id * static_cast<uint32_t>(kNumNodes) + static_cast<uint32_t>(node_id));
+        return static_cast<ncclGinSignal_t>(PACE_SG_GIN_SIG_BASE) +
+               static_cast<ncclGinSignal_t>(sm_id * static_cast<uint32_t>(kNumNodes) + static_cast<uint32_t>(node_id));
     };
     auto rdma_ready_sig_r_index = [&](int src_node) -> ncclGinSignal_t {
-        return static_cast<ncclGinSignal_t>(sm_id * static_cast<uint32_t>(kNumNodes) + static_cast<uint32_t>(src_node));
+        return static_cast<ncclGinSignal_t>(PACE_SG_GIN_SIG_BASE) +
+               static_cast<ncclGinSignal_t>(sm_id * static_cast<uint32_t>(kNumNodes) + static_cast<uint32_t>(src_node));
     };
     auto rdma_picked_sig_w_index = [&]() -> ncclGinSignal_t {
-        return static_cast<ncclGinSignal_t>((num_sms + sm_id) * static_cast<uint32_t>(kNumNodes) +
+        return static_cast<ncclGinSignal_t>(PACE_SG_GIN_SIG_BASE) +
+               static_cast<ncclGinSignal_t>((num_sms + sm_id) * static_cast<uint32_t>(kNumNodes) +
                                             static_cast<uint32_t>(node_id));
     };
     auto rdma_picked_sig_r_index = [&](int dst_node) -> ncclGinSignal_t {
-        return static_cast<ncclGinSignal_t>((num_sms + sm_id) * static_cast<uint32_t>(kNumNodes) +
+        return static_cast<ncclGinSignal_t>(PACE_SG_GIN_SIG_BASE) +
+               static_cast<ncclGinSignal_t>((num_sms + sm_id) * static_cast<uint32_t>(kNumNodes) +
                                             static_cast<uint32_t>(dst_node));
     };
 

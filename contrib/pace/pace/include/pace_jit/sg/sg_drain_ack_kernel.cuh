@@ -122,7 +122,8 @@ pace_sg_drain_ack_kernel(
                (static_cast<size_t>(sm_id) * kNumNodes + N) * kNlr + dst_peer;
     };
     auto rdma_picked_sig_r_index = [&](int dst_node) -> uint32_t {
-        return static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + dst_node);
+        return static_cast<uint32_t>(PACE_SG_GIN_SIG_BASE) +
+               static_cast<uint32_t>(num_sms * kNumNodes + sm_id * kNumNodes + dst_node);
     };
 
     if constexpr (kNumNodes == 1 && kNlr >= 2) {

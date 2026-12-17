@@ -207,6 +207,8 @@ struct PPBatchParams {
     uint64_t* gin_req_buf;
     uint64_t inter_eff_sub_slot_bytes;
     uint64_t inter_slot_bytes;
+    uint32_t gin_sig_base;
+    uint32_t _pad_gin_sig_base;
 };
 
 struct alignas(16) PPWorkItem {
@@ -287,14 +289,16 @@ __device__ __forceinline__ void pp_gin_unlock(int* lock_ptr)
 #endif
 }
 
-__device__ __forceinline__ uint32_t pp_gin_data_sig_idx(int sm_id, int num_inter_peers, int dense_peer)
+__device__ __forceinline__ uint32_t pp_gin_data_sig_idx(
+    int sm_id, int num_inter_peers, int dense_peer, uint32_t gin_sig_base = 0u)
 {
-    return static_cast<uint32_t>((sm_id * num_inter_peers + dense_peer) * 2 + 0);
+    return gin_sig_base + static_cast<uint32_t>((sm_id * num_inter_peers + dense_peer) * 2 + 0);
 }
 
-__device__ __forceinline__ uint32_t pp_gin_ack_sig_idx(int sm_id, int num_inter_peers, int dense_peer)
+__device__ __forceinline__ uint32_t pp_gin_ack_sig_idx(
+    int sm_id, int num_inter_peers, int dense_peer, uint32_t gin_sig_base = 0u)
 {
-    return static_cast<uint32_t>((sm_id * num_inter_peers + dense_peer) * 2 + 1);
+    return gin_sig_base + static_cast<uint32_t>((sm_id * num_inter_peers + dense_peer) * 2 + 1);
 }
 
 template <bool kGinSplitCtx>
@@ -321,27 +325,29 @@ __device__ __forceinline__ int pp_gin_ack_ctx(const ncclDevComm& dev_comm, int s
 
 template <bool kGinSplitCtx>
 __device__ __forceinline__ uint32_t pp_gin_data_sig(
-    const ncclDevComm& dev_comm, int sm_id, int inter_gin_sms, int num_inter_peers, int dense_peer)
+    const ncclDevComm& dev_comm, int sm_id, int inter_gin_sms, int num_inter_peers, int dense_peer,
+    uint32_t gin_sig_base = 0u)
 {
     if constexpr (kGinSplitCtx) {
-        return static_cast<uint32_t>(dense_peer);
+        return gin_sig_base + static_cast<uint32_t>(dense_peer);
     } else if (static_cast<int>(dev_comm.ginContextCount) >= inter_gin_sms) {
-        return static_cast<uint32_t>(dense_peer * 2 + 0);
+        return gin_sig_base + static_cast<uint32_t>(dense_peer * 2 + 0);
     } else {
-        return pp_gin_data_sig_idx(sm_id, num_inter_peers, dense_peer);
+        return pp_gin_data_sig_idx(sm_id, num_inter_peers, dense_peer, gin_sig_base);
     }
 }
 
 template <bool kGinSplitCtx>
 __device__ __forceinline__ uint32_t pp_gin_ack_sig(
-    const ncclDevComm& dev_comm, int sm_id, int inter_gin_sms, int num_inter_peers, int dense_peer)
+    const ncclDevComm& dev_comm, int sm_id, int inter_gin_sms, int num_inter_peers, int dense_peer,
+    uint32_t gin_sig_base = 0u)
 {
     if constexpr (kGinSplitCtx) {
-        return static_cast<uint32_t>(dense_peer);
+        return gin_sig_base + static_cast<uint32_t>(dense_peer);
     } else if (static_cast<int>(dev_comm.ginContextCount) >= inter_gin_sms) {
-        return static_cast<uint32_t>(dense_peer * 2 + 1);
+        return gin_sig_base + static_cast<uint32_t>(dense_peer * 2 + 1);
     } else {
-        return pp_gin_ack_sig_idx(sm_id, num_inter_peers, dense_peer);
+        return pp_gin_ack_sig_idx(sm_id, num_inter_peers, dense_peer, gin_sig_base);
     }
 }
 
@@ -790,7 +796,7 @@ struct PPSendScheduler {
                         const uint64_t next_seq = gin_state[b].seq + 1ull;
                         const uint32_t local_ack_sig = pp_gin_ack_sig<kGinSplitCtx>(
                             params->dev_comm, sm_id, params->inter_gin_sms,
-                            params->num_inter_peers, bkt.dense_peer);
+                            params->num_inter_peers, bkt.dense_peer, params->gin_sig_base);
 
                         if (next_seq > static_cast<uint64_t>(params->inter_ring)) {
                             const uint64_t need_ack = next_seq - static_cast<uint64_t>(params->inter_ring);
@@ -844,7 +850,7 @@ struct PPSendScheduler {
                             static_cast<uint64_t>(sm_id) * params->inter_sub_slot_bytes;
                         const uint32_t remote_data_sig = pp_gin_data_sig<kGinSplitCtx>(
                             params->dev_comm, sm_id, params->inter_gin_sms,
-                            params->num_inter_peers, bkt.my_dense_at_peer);
+                            params->num_inter_peers, bkt.my_dense_at_peer, params->gin_sig_base);
 
                         out.src_addr = op.ptr + slot_byte_off + slice_off;
                         out.dst_addr = reinterpret_cast<uint64_t>(params->data_buffer) + local_send_off;
@@ -1199,7 +1205,7 @@ struct PPRecvScheduler {
                         const uint64_t next_seq = gin_state[b].seq + 1ull;
                         const uint32_t local_data_sig = pp_gin_data_sig<kGinSplitCtx>(
                             params->dev_comm, sm_id, params->inter_gin_sms,
-                            params->num_inter_peers, bkt.dense_peer);
+                            params->num_inter_peers, bkt.dense_peer, params->gin_sig_base);
 
                         if (gin.readSignal(local_data_sig) < next_seq) {
                             continue;
@@ -1220,7 +1226,7 @@ struct PPRecvScheduler {
                             static_cast<uint64_t>(sm_id) * params->inter_sub_slot_bytes;
                         const uint32_t remote_ack_sig = pp_gin_ack_sig<kGinSplitCtx>(
                             params->dev_comm, sm_id, params->inter_gin_sms,
-                            params->num_inter_peers, bkt.my_dense_at_peer);
+                            params->num_inter_peers, bkt.my_dense_at_peer, params->gin_sig_base);
 
                         out.src_addr = reinterpret_cast<uint64_t>(params->data_buffer) + local_recv_off;
                         out.dst_addr = op.ptr + slot_byte_off + slice_off;
